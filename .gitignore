@@ -1,0 +1,8 @@
+target/
+.tooling/
+output/
+.env
+*.log
+.idea/
+*.iml
+__pycache__/

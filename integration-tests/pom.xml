@@ -1,0 +1,19 @@
+<project xmlns="http://maven.apache.org/POM/4.0.0">
+    <modelVersion>4.0.0</modelVersion>
+    <parent><groupId>com.etldsl</groupId><artifactId>etl-dsl</artifactId><version>0.1.0-SNAPSHOT</version></parent>
+    <artifactId>integration-tests</artifactId>
+    <dependencies>
+        <dependency><groupId>org.junit.jupiter</groupId><artifactId>junit-jupiter</artifactId><version>${junit.version}</version><scope>test</scope></dependency>
+        <dependency><groupId>org.apache.commons</groupId><artifactId>commons-csv</artifactId><version>1.14.1</version><scope>test</scope></dependency>
+        <dependency><groupId>org.postgresql</groupId><artifactId>postgresql</artifactId><version>${postgresql.version}</version><scope>test</scope></dependency>
+    </dependencies>
+
+    <build><plugins><plugin>
+        <artifactId>maven-failsafe-plugin</artifactId>
+        <configuration><systemPropertyVariables>
+            <etl.root>${maven.multiModuleProjectDirectory}</etl.root>
+            <etl.version>${project.version}</etl.version>
+        </systemPropertyVariables></configuration>
+        <executions><execution><goals><goal>integration-test</goal><goal>verify</goal></goals></execution></executions>
+    </plugin></plugins></build>
+</project>

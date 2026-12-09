@@ -1,0 +1,369 @@
+package com.etldsl.semantic;
+
+import com.etldsl.ast.Ast;
+import com.etldsl.diagnostics.CompilationException;
+import com.etldsl.diagnostics.Position;
+import com.etldsl.ir.Plan;
+import com.etldsl.parser.AstParser;
+import com.etldsl.types.Schema;
+import com.etldsl.types.Schema.Field;
+import com.etldsl.types.Type;
+
+import java.math.BigDecimal;
+import java.math.RoundingMode;
+import java.util.ArrayList;
+import java.util.HashSet;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+
+public final class EtlCompiler {
+    public Plan compile(String source) {
+        return new Analysis().compile(new AstParser().parse(source));
+    }
+
+    private static CompilationException error(Position position, String detail) {
+        return new CompilationException("Semantic", position, detail);
+    }
+
+    private static final class Analysis {
+        private final Map<String, Plan.Dataset> datasets = new LinkedHashMap<>();
+        private final List<Plan.Output> outputs = new ArrayList<>();
+        private final Set<Plan.Endpoint> destinations = new HashSet<>();
+
+        Plan compile(Ast.Program program) {
+            for (var statement : program.statements()) {
+                switch (statement) {
+                    case Ast.Source source -> define(source.name(), source.position(), source(source));
+                    case Ast.Transform transform -> define(transform.name(), transform.position(), transform(transform));
+                    case Ast.Output output -> {
+                        var input = dataset(output.dataset(), output.position());
+                        var endpoint = endpoint(output.endpoint());
+                        if (!destinations.add(endpoint)) {
+                            throw error(output.position(), "Duplicate output destination '" + endpoint.location() + "'.");
+                        }
+                        outputs.add(new Plan.Output(input.name(), input.schema(), endpoint, output.position()));
+                    }
+                }
+            }
+            if (outputs.isEmpty()) throw error(new Position(1, 1), "Pipeline requires at least one OUTPUT.");
+            return new Plan(program.name(), List.copyOf(datasets.values()), outputs);
+        }
+
+        private void define(String name, Position position, Plan.Dataset dataset) {
+            if (datasets.putIfAbsent(name, dataset) != null) {
+                throw error(position, "Duplicate dataset '" + name + "'.");
+            }
+        }
+
+        private Plan.Dataset dataset(String name, Position position) {
+            var result = datasets.get(name);
+            if (result == null) throw error(position, "Unknown dataset '" + name + "'. Declare it before use.");
+            return result;
+        }
+
+        private Plan.Endpoint endpoint(Ast.Endpoint ast) {
+            var location = ast.location();
+            if (ast.format() == Ast.Format.POSTGRESQL) {
+                if (!location.matches("[A-Za-z_][A-Za-z_0-9]*(\\.[A-Za-z_][A-Za-z_0-9]*)?")) {
+                    throw error(ast.position(), "PostgreSQL location must be table or schema.table.");
+                }
+                if (!location.contains(".")) location = "public." + location;
+            } else if (location.isBlank() || location.chars().anyMatch(c -> c < 32)
+                    || location.contains("{") || location.contains("}") || location.contains("*")
+                    || location.contains("?") || location.contains("[") || location.contains("]")) {
+                throw error(ast.position(), "CSV location must be a nonempty local path without glob characters.");
+            }
+            return new Plan.Endpoint(Plan.Format.valueOf(ast.format().name()), location);
+        }
+
+        private Plan.Source source(Ast.Source source) {
+            var fields = new LinkedHashMap<String, Field>();
+            for (var field : source.fields()) {
+                addField(fields, field.name(), field.type(), field.position());
+            }
+            return new Plan.Source(source.name(), schema(fields), endpoint(source.endpoint()), source.position());
+        }
+
+        private Plan.Dataset transform(Ast.Transform transform) {
+            var name = transform.name();
+            var pos = transform.position();
+            return switch (transform.operation()) {
+                case Ast.Filter filter -> {
+                    var input = dataset(filter.input(), pos);
+                    var predicate = resolved(expression(filter.predicate(), input), Type.BOOLEAN);
+                    require(Type.BOOLEAN, predicate, filter.predicate().position(), "FILTER predicate");
+                    yield new Plan.Filter(name, input.schema(), input.name(), predicate, pos);
+                }
+                case Ast.Select select -> project(transform, dataset(select.input(), pos), select.columns(), false);
+                case Ast.MapColumns map -> project(transform, dataset(map.input(), pos), map.columns(), true);
+                case Ast.Rename rename -> rename(transform, dataset(rename.input(), pos), rename.columns());
+                case Ast.Distinct distinct -> {
+                    var input = dataset(distinct.input(), pos);
+                    yield new Plan.Distinct(name, input.schema(), input.name(), pos);
+                }
+                case Ast.Join join -> join(transform, dataset(join.left(), pos), dataset(join.right(), pos), join.on());
+                case Ast.Group group -> group(transform, dataset(group.input(), pos), group);
+            };
+        }
+
+        private Plan.Projection project(Ast.Transform transform, Plan.Dataset input,
+                                        List<Ast.Projection> projections, boolean append) {
+            var fields = new LinkedHashMap<String, Field>();
+            var selections = new ArrayList<Plan.Selection>();
+            if (append) {
+                for (var field : input.schema().fields()) {
+                    fields.put(field.name(), field);
+                    selections.add(new Plan.Selection(field.name(), new Plan.Column(field.name(), field.type())));
+                }
+            }
+            for (var projection : projections) {
+                var value = expression(projection.expr(), input);
+                String alias = projection.alias();
+                if (alias == null && !append && projection.expr() instanceof Ast.Column column) alias = column.name();
+                if (alias == null) throw error(projection.position(), "Use AS to name the calculated column.");
+                if (value.type() == null) throw error(projection.position(), "Use CAST to give NULL a type.");
+                addField(fields, alias, value.type(), projection.position());
+                selections.add(new Plan.Selection(alias, value));
+            }
+            return new Plan.Projection(transform.name(), schema(fields), input.name(), selections, transform.position());
+        }
+
+        private Plan.Projection rename(Ast.Transform transform, Plan.Dataset input, List<Ast.Renaming> renamings) {
+            var aliases = new LinkedHashMap<String, Ast.Renaming>();
+            for (var rename : renamings) {
+                find(input, rename.column(), rename.position());
+                if (aliases.putIfAbsent(rename.column(), rename) != null) {
+                    throw error(rename.position(), "Column '" + rename.column() + "' is renamed twice.");
+                }
+            }
+            var fields = new LinkedHashMap<String, Field>();
+            var selections = new ArrayList<Plan.Selection>();
+            for (var field : input.schema().fields()) {
+                var rename = aliases.get(field.name());
+                String alias = rename == null ? field.name() : rename.alias();
+                addField(fields, alias, field.type(), rename == null ? transform.position() : rename.position());
+                selections.add(new Plan.Selection(alias, new Plan.Column(field.name(), field.type())));
+            }
+            return new Plan.Projection(transform.name(), schema(fields), input.name(), selections, transform.position());
+        }
+
+        private Plan.Join join(Ast.Transform transform, Plan.Dataset left, Plan.Dataset right, Ast.Expr on) {
+            if (left.name().equals(right.name())) {
+                throw error(on.position(), "Use separately named datasets for the two JOIN inputs.");
+            }
+            var keys = new ArrayList<Plan.JoinKey>();
+            joinKeys(on, left, right, keys);
+            var fields = new LinkedHashMap<String, Field>();
+            left.schema().fields().forEach(field -> fields.put(field.name(), field));
+            var originalNames = new HashSet<String>();
+            left.schema().names().forEach(name -> originalNames.add(name.toLowerCase(java.util.Locale.ROOT)));
+            right.schema().names().forEach(name -> originalNames.add(name.toLowerCase(java.util.Locale.ROOT)));
+            for (var field : right.schema().fields()) {
+                var name = field.name();
+                if (containsField(fields, name)) {
+                    name = right.name() + "_" + name;
+                    while (containsField(fields, name) || originalNames.contains(name.toLowerCase(java.util.Locale.ROOT))) {
+                        name = "_" + name;
+                    }
+                }
+                fields.put(name, new Field(name, field.type()));
+            }
+            return new Plan.Join(transform.name(), schema(fields), left.name(), right.name(), keys, transform.position());
+        }
+
+        private void joinKeys(Ast.Expr expr, Plan.Dataset left, Plan.Dataset right, List<Plan.JoinKey> keys) {
+            if (expr instanceof Ast.Binary and && and.operator().equals("AND")) {
+                joinKeys(and.left(), left, right, keys);
+                joinKeys(and.right(), left, right, keys);
+                return;
+            }
+            if (!(expr instanceof Ast.Binary equals) || !equals.operator().equals("=")
+                    || !(equals.left() instanceof Ast.Column a) || !(equals.right() instanceof Ast.Column b)) {
+                throw error(expr.position(), "JOIN ON requires qualified column equalities combined with AND.");
+            }
+            if (right.name().equals(a.qualifier()) && left.name().equals(b.qualifier())) {
+                var oldLeft = a;
+                a = b;
+                b = oldLeft;
+            }
+            if (!left.name().equals(a.qualifier()) || !right.name().equals(b.qualifier())) {
+                throw error(expr.position(), "Each JOIN key must match a qualified column from opposite inputs.");
+            }
+            var leftField = find(left, a.name(), a.position());
+            var rightField = find(right, b.name(), b.position());
+            if (leftField.type() != rightField.type()) {
+                throw error(expr.position(), "Incompatible JOIN key types. '" + a.name() + "' has type "
+                        + leftField.type() + ", '" + b.name() + "' has type " + rightField.type() + ".");
+            }
+            var key = new Plan.JoinKey(a.name(), b.name());
+            if (keys.contains(key)) throw error(expr.position(), "Duplicate JOIN key equality.");
+            keys.add(key);
+        }
+
+        private Plan.Group group(Ast.Transform transform, Plan.Dataset input, Ast.Group group) {
+            var fields = new LinkedHashMap<String, Field>();
+            var keys = new ArrayList<String>();
+            var aggregates = new ArrayList<Plan.Aggregate>();
+            for (var key : group.keys()) {
+                var field = column(key, input);
+                addField(fields, field.name(), field.type(), key.position());
+                keys.add(field.name());
+            }
+            for (var aggregate : group.aggregates()) {
+                var argument = aggregate.column() == null ? null : column(aggregate.column(), input);
+                if (aggregate.function() != Ast.Function.COUNT && (argument == null || !argument.type().numeric())) {
+                    throw error(aggregate.position(), aggregate.function() + " requires a numeric column.");
+                }
+                var type = aggregate.function() == Ast.Function.COUNT ? Type.LONG : Type.DECIMAL;
+                addField(fields, aggregate.alias(), type, aggregate.position());
+                aggregates.add(new Plan.Aggregate(Plan.Function.valueOf(aggregate.function().name()),
+                        argument == null ? null : argument.name(), aggregate.alias(), type));
+            }
+            return new Plan.Group(transform.name(), schema(fields), input.name(), keys, aggregates, transform.position());
+        }
+
+        private Plan.Expr expression(Ast.Expr ast, Plan.Dataset input) {
+            return switch (ast) {
+                case Ast.Column column -> column(column, input);
+                case Ast.Literal literal -> literal(literal);
+                case Ast.Cast cast -> {
+                    var value = resolved(expression(cast.operand(), input), cast.type());
+                    if (value.type() == Type.BOOLEAN && cast.type().numeric()
+                            || value.type().numeric() && cast.type() == Type.BOOLEAN) {
+                        throw error(cast.position(), "Cannot cast " + value.type() + " to " + cast.type() + ".");
+                    }
+                    yield new Plan.Cast(value, cast.type());
+                }
+                case Ast.Binary binary -> binary(binary, input);
+                case Ast.Unary unary -> unary(unary, input);
+            };
+        }
+
+        private Plan.Expr unary(Ast.Unary unary, Plan.Dataset input) {
+            var operator = unary.operator();
+            if (operator.equals("-") && unary.operand() instanceof Ast.Literal literal
+                    && literal.kind() == Ast.LiteralKind.NUMBER) {
+                return number("-" + literal.value(), unary.position());
+            }
+            var value = expression(unary.operand(), input);
+            if (operator.startsWith("IS ")) return new Plan.Unary(operator, resolved(value, Type.STRING), Type.BOOLEAN);
+            if (operator.equals("NOT")) {
+                value = resolved(value, Type.BOOLEAN);
+                require(Type.BOOLEAN, value, unary.position(), "NOT operand");
+                return new Plan.Unary(operator, value, Type.BOOLEAN);
+            }
+            value = resolved(value, Type.LONG);
+            if (!value.type().numeric()) throw error(unary.position(), operator + " requires a numeric operand.");
+            return new Plan.Unary(operator, value, value.type() == Type.DECIMAL ? Type.DECIMAL : Type.LONG);
+        }
+
+        private Plan.Binary binary(Ast.Binary binary, Plan.Dataset input) {
+            var left = expression(binary.left(), input);
+            var right = expression(binary.right(), input);
+            var operator = binary.operator();
+            var pos = binary.position();
+            if (operator.equals("AND") || operator.equals("OR")) {
+                left = resolved(left, Type.BOOLEAN);
+                right = resolved(right, Type.BOOLEAN);
+                require(Type.BOOLEAN, left, pos, operator + " operand");
+                require(Type.BOOLEAN, right, pos, operator + " operand");
+                return new Plan.Binary(operator, left, right, Type.BOOLEAN);
+            }
+
+            boolean arithmetic = List.of("+", "-", "*", "/").contains(operator);
+            left = resolved(left, right.type() != null ? right.type() : arithmetic ? Type.LONG : Type.STRING);
+            right = resolved(right, left.type());
+            boolean numeric = left.type().numeric() && right.type().numeric();
+            if (arithmetic) {
+                if (!numeric) throw incompatible(binary, left, right);
+                var result = left.type() == Type.DECIMAL || right.type() == Type.DECIMAL || operator.equals("/")
+                        ? Type.DECIMAL : Type.LONG;
+                return new Plan.Binary(operator, left, right, result);
+            }
+            boolean equality = List.of("=", "!=", "<>").contains(operator);
+            if (!numeric && !(equality && left.type() == right.type())) throw incompatible(binary, left, right);
+            return new Plan.Binary(operator, left, right, Type.BOOLEAN);
+        }
+
+        private CompilationException incompatible(Ast.Binary ast, Plan.Expr left, Plan.Expr right) {
+            return error(ast.position(), "Incompatible operand types for '" + ast.operator() + "'. "
+                    + describe(left) + " has type " + left.type() + ". "
+                    + describe(right) + " has type " + right.type() + ".");
+        }
+
+        private String describe(Plan.Expr expression) {
+            return switch (expression) {
+                case Plan.Column column -> "Column '" + column.name() + "'";
+                case Plan.Literal ignored -> "The literal";
+                default -> "The expression";
+            };
+        }
+
+        private Plan.Expr resolved(Plan.Expr value, Type fallback) {
+            return value.type() == null ? new Plan.Literal(null, fallback) : value;
+        }
+
+        private void require(Type expected, Plan.Expr value, Position position, String role) {
+            if (value.type() != expected) {
+                throw error(position, role + " requires " + expected + ", got " + value.type() + ".");
+            }
+        }
+
+        private Plan.Column column(Ast.Column column, Plan.Dataset input) {
+            if (column.qualifier() != null && !column.qualifier().equals(input.name())) {
+                throw error(column.position(), "Expected a column of dataset '" + input.name() + "'.");
+            }
+            var field = find(input, column.name(), column.position());
+            return new Plan.Column(field.name(), field.type());
+        }
+
+        private Field find(Plan.Dataset dataset, String name, Position position) {
+            var field = dataset.schema().field(name);
+            if (field == null) throw error(position, "Unknown column '" + name + "' in '" + dataset.name() + "'.");
+            return field;
+        }
+
+        private void addField(Map<String, Field> fields, String name, Type type, Position position) {
+            if (containsField(fields, name)) {
+                throw error(position, "Duplicate column '" + name + "'.");
+            }
+            fields.put(name, new Field(name, type));
+        }
+
+        private boolean containsField(Map<String, Field> fields, String name) {
+            return fields.keySet().stream().anyMatch(name::equalsIgnoreCase);
+        }
+
+        private Schema schema(Map<String, Field> fields) {
+            return new Schema(List.copyOf(fields.values()));
+        }
+
+        private Plan.Expr literal(Ast.Literal ast) {
+            return switch (ast.kind()) {
+                case NULL -> new Plan.Literal(null, null);
+                case BOOLEAN -> new Plan.Literal(Boolean.parseBoolean(ast.value()), Type.BOOLEAN);
+                case STRING -> new Plan.Literal(ast.value().isEmpty() ? null : ast.value(), Type.STRING);
+                case NUMBER -> number(ast.value(), ast.position());
+            };
+        }
+
+        private Plan.Literal number(String text, Position position) {
+            try {
+                if (text.contains(".")) {
+                    var decimal = new BigDecimal(text).setScale(Type.DECIMAL_SCALE, RoundingMode.HALF_UP);
+                    if (decimal.precision() > Type.DECIMAL_PRECISION) throw new ArithmeticException();
+                    return new Plan.Literal(decimal, Type.DECIMAL);
+                }
+                long value = Long.parseLong(text);
+                if (value >= Integer.MIN_VALUE && value <= Integer.MAX_VALUE) {
+                    return new Plan.Literal((int) value, Type.INTEGER);
+                }
+                return new Plan.Literal(value, Type.LONG);
+            } catch (NumberFormatException | ArithmeticException e) {
+                throw error(position, "Numeric literal is outside its supported range.");
+            }
+        }
+    }
+}

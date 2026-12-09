@@ -1,0 +1,142 @@
+package com.etldsl.cli;
+
+import com.etldsl.backend.Backend;
+import com.etldsl.backend.ExecutionContext;
+import com.etldsl.backend.PgSettings;
+import com.etldsl.diagnostics.CompilationException;
+import com.etldsl.ir.Plan;
+import com.etldsl.semantic.EtlCompiler;
+
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.Locale;
+import java.util.ServiceLoader;
+import java.util.concurrent.Callable;
+import picocli.CommandLine;
+import picocli.CommandLine.Command;
+import picocli.CommandLine.Option;
+import picocli.CommandLine.Parameters;
+import picocli.CommandLine.Spec;
+
+@Command(name = "etl", mixinStandardHelpOptions = true, version = "etl 0.1.0-SNAPSHOT",
+        description = "Compile and run schema-aware ETL pipelines.",
+        subcommands = {Etl.Validate.class, Etl.Explain.class, Etl.Compile.class, Etl.Run.class})
+public final class Etl implements Runnable {
+    @Spec CommandLine.Model.CommandSpec command;
+    @Override public void run() { command.commandLine().usage(command.commandLine().getOut()); }
+
+    public static void main(String[] args) {
+        var cli = new CommandLine(new Etl());
+        cli.setExecutionExceptionHandler((failure, command, parsed) -> {
+            String message = failure.getMessage();
+            if (failure instanceof CompilationException) {
+                command.getErr().println(message);
+                return 2;
+            }
+            if (failure instanceof CommandLine.ParameterException) {
+                command.getErr().println(message);
+                return 2;
+            }
+            command.getErr().println("Execution error: " + (message == null ? failure : message));
+            return 1;
+        });
+        System.exit(cli.execute(args));
+    }
+
+    abstract static class SourceCommand implements Callable<Integer> {
+        @Parameters(index = "0", paramLabel = "DSL_FILE", description = "Path to the .etl program.")
+        Path file;
+
+        @Spec CommandLine.Model.CommandSpec command;
+
+        Plan plan() throws IOException {
+            return new EtlCompiler().compile(Files.readString(file));
+        }
+    }
+
+    @Command(name = "validate", mixinStandardHelpOptions = true, description = "Check syntax and schema semantics.")
+    static final class Validate extends SourceCommand {
+        @Override public Integer call() throws IOException {
+            var plan = plan();
+            command.commandLine().getOut().printf("%s is valid (%d datasets, %d outputs).%n",
+                    plan.name(), plan.datasets().size(), plan.outputs().size());
+            return 0;
+        }
+    }
+
+    @Command(name = "explain", mixinStandardHelpOptions = true, description = "Print the framework-independent plan.")
+    static final class Explain extends SourceCommand {
+        @Override public Integer call() throws IOException {
+            var plan = plan();
+            var out = command.commandLine().getOut();
+            out.println("PIPELINE " + plan.name());
+            for (var dataset : plan.datasets()) {
+                var operator = switch (dataset) {
+                    case Plan.Source source -> "SOURCE " + source.endpoint();
+                    case Plan.Filter filter -> "FILTER " + filter.predicate();
+                    case Plan.Projection projection -> "PROJECT " + projection.selections();
+                    case Plan.Distinct ignored -> "DISTINCT";
+                    case Plan.Join join -> "INNER JOIN " + join.keys();
+                    case Plan.Group group -> "GROUP " + group.keys() + " " + group.aggregates();
+                };
+                out.printf("  %s <- %s %s%n    %s%n", dataset.name(), dataset.inputs(), operator, dataset.schema().fields());
+            }
+            for (var output : plan.outputs()) {
+                out.printf("  OUTPUT %s -> %s%n", output.dataset(), output.endpoint());
+            }
+            return 0;
+        }
+    }
+
+    abstract static class BackendCommand extends SourceCommand {
+        @Option(names = "--backend", required = true, paramLabel = "NAME", description = "Backend name (hop or spark).")
+        String name;
+
+        @Option(names = "--artifacts", paramLabel = "DIR", defaultValue = "output/hop",
+                description = "Hop artifact directory. Default: ${DEFAULT-VALUE}.")
+        Path artifacts;
+
+        Backend backend() {
+            String requested = name.toLowerCase(Locale.ROOT);
+            if (!requested.equals("hop") && !requested.equals("spark")) {
+                throw new CommandLine.ParameterException(command.commandLine(), "Unknown backend '" + name + "'.");
+            }
+            return ServiceLoader.load(Backend.class).stream().map(ServiceLoader.Provider::get)
+                    .filter(candidate -> candidate.name().equals(requested)).findFirst()
+                    .orElseThrow(() -> new CommandLine.ParameterException(command.commandLine(),
+                            "Backend '" + name + "' is unavailable. Package with Maven and use the provided launcher."));
+        }
+
+        ExecutionContext context() {
+            return new ExecutionContext(file.toAbsolutePath().normalize().getParent(), artifacts.toAbsolutePath().normalize(),
+                    PgSettings.fromEnvironment(System.getenv()));
+        }
+    }
+
+    @Command(name = "compile", mixinStandardHelpOptions = true, description = "Generate native Hop pipeline artifacts.")
+    static final class Compile extends BackendCommand {
+        @Override public Integer call() throws Exception {
+            if (!(backend() instanceof Backend.NativeCompiler compiler)) {
+                throw new CommandLine.ParameterException(command.commandLine(),
+                        "Spark supports run, but does not emit a native pipeline file. Use --backend hop for compile.");
+            }
+            var plan = plan();
+            var artifact = compiler.compile(plan, context());
+            command.commandLine().getOut().println(artifact);
+            return 0;
+        }
+    }
+
+    @Command(name = "run", mixinStandardHelpOptions = true, description = "Execute the pipeline using Hop or Spark.")
+    static final class Run extends BackendCommand {
+        @Override public Integer call() throws Exception {
+            var plan = plan();
+            var backend = backend();
+            backend.run(plan, context());
+            command.commandLine().getOut().printf("Executed %s with %s (%d outputs).%n",
+                    plan.name(), backend.name(), plan.outputs().size());
+            return 0;
+        }
+    }
+}

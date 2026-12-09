@@ -1,0 +1,19 @@
+services:
+  postgres:
+    image: postgres:17.7
+    environment:
+      POSTGRES_DB: ${ETL_PG_DATABASE:-etl}
+      POSTGRES_USER: ${ETL_PG_USER:-etl}
+      POSTGRES_PASSWORD: ${ETL_PG_PASSWORD:?Set ETL_PG_PASSWORD in .env or your environment}
+    ports:
+      - "127.0.0.1:${ETL_PG_PORT:-5433}:5432"
+    volumes:
+      - data:/var/lib/postgresql/data
+      - ./config/init.sql:/docker-entrypoint-initdb.d/01-etl.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U \"$$POSTGRES_USER\" -d \"$$POSTGRES_DB\""]
+      interval: 3s
+      timeout: 3s
+      retries: 15
+volumes:
+  data:

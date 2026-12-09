@@ -1,0 +1,5 @@
+PIPELINE Invalid
+SOURCE orders FROM CSV "../datasets/orders.csv"
+SCHEMA (order_id INTEGER, customer_id INTEGER, amount DECIMAL)
+TRANSFORM invalid AS FILTER orders WHERE order_id > "twenty"
+OUTPUT invalid TO CSV "../output/invalid.csv"

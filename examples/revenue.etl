@@ -1,0 +1,11 @@
+PIPELINE RevenueReport
+SOURCE customers FROM CSV "../datasets/customers.csv"
+SCHEMA (id INTEGER, name STRING, country STRING)
+SOURCE orders FROM CSV "../datasets/orders.csv"
+SCHEMA (order_id INTEGER, customer_id INTEGER, amount DECIMAL)
+
+TRANSFORM valid_orders AS FILTER orders WHERE amount >= 0
+TRANSFORM customer_orders AS JOIN valid_orders WITH customers ON valid_orders.customer_id = customers.id
+TRANSFORM summary AS GROUP customer_orders BY country
+    AGGREGATE SUM(amount) AS total_revenue, COUNT(order_id) AS total_orders
+OUTPUT summary TO CSV "../output/revenue.csv"

@@ -1,0 +1,45 @@
+package com.etldsl.ast;
+
+import com.etldsl.diagnostics.Position;
+import com.etldsl.types.Type;
+import java.util.List;
+
+public final class Ast {
+    private Ast() {}
+
+    public enum Format { CSV, POSTGRESQL }
+    public enum Function { SUM, COUNT, AVG }
+    public enum LiteralKind { NUMBER, STRING, BOOLEAN, NULL }
+
+    public record Program(String name, List<Statement> statements) {}
+    public sealed interface Statement permits Source, Transform, Output {
+        Position position();
+    }
+    public record Endpoint(Format format, String location, Position position) {}
+    public record Field(String name, Type type, Position position) {}
+    public record Source(String name, Endpoint endpoint, List<Field> fields, Position position)
+            implements Statement {}
+    public record Transform(String name, Operation operation, Position position) implements Statement {}
+    public record Output(String dataset, Endpoint endpoint, Position position) implements Statement {}
+
+    public sealed interface Operation permits Filter, Select, MapColumns, Rename, Distinct, Join, Group {}
+    public record Filter(String input, Expr predicate) implements Operation {}
+    public record Select(String input, List<Projection> columns) implements Operation {}
+    public record MapColumns(String input, List<Projection> columns) implements Operation {}
+    public record Rename(String input, List<Renaming> columns) implements Operation {}
+    public record Distinct(String input) implements Operation {}
+    public record Join(String left, String right, Expr on) implements Operation {}
+    public record Group(String input, List<Column> keys, List<Aggregate> aggregates) implements Operation {}
+    public record Renaming(String column, String alias, Position position) {}
+    public record Projection(Expr expr, String alias, Position position) {}
+    public record Aggregate(Function function, Column column, String alias, Position position) {}
+
+    public sealed interface Expr permits Column, Literal, Binary, Unary, Cast {
+        Position position();
+    }
+    public record Column(String qualifier, String name, Position position) implements Expr {}
+    public record Literal(LiteralKind kind, String value, Position position) implements Expr {}
+    public record Binary(String operator, Expr left, Expr right, Position position) implements Expr {}
+    public record Unary(String operator, Expr operand, Position position) implements Expr {}
+    public record Cast(Expr operand, Type type, Position position) implements Expr {}
+}

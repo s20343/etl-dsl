@@ -1,0 +1,10 @@
+PIPELINE AdjustedOrders
+SOURCE orders FROM CSV "../datasets/orders.csv"
+SCHEMA (order_id INTEGER, customer_id INTEGER, amount DECIMAL)
+TRANSFORM valid AS FILTER orders WHERE NOT (amount < 0 OR amount IS NULL)
+TRANSFORM calculated AS MAP valid ADD CAST(amount * 1.10 AS LONG) AS rounded_units
+TRANSFORM projected AS SELECT calculated COLUMNS customer_id, rounded_units
+TRANSFORM renamed AS RENAME projected COLUMNS customer_id TO customer
+TRANSFORM deduplicated AS DISTINCT renamed
+TRANSFORM stats AS GROUP deduplicated BY customer AGGREGATE AVG(rounded_units) AS average_units, COUNT(*) AS order_count
+OUTPUT stats TO CSV "../output/adjusted-orders.csv"

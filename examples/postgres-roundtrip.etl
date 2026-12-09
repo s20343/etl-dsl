@@ -1,0 +1,5 @@
+PIPELINE SalesReportCopy
+SOURCE report FROM POSTGRESQL "sales_report"
+SCHEMA (country STRING, total_revenue DECIMAL, total_orders LONG)
+TRANSFORM filtered AS FILTER report WHERE total_orders >= 1
+OUTPUT filtered TO POSTGRESQL "sales_report_copy"

@@ -1,0 +1,5 @@
+PIPELINE ValidOrders
+SOURCE orders FROM CSV "../datasets/orders.csv"
+SCHEMA (order_id INTEGER, customer_id INTEGER, amount DECIMAL)
+TRANSFORM valid AS FILTER orders WHERE amount >= 0
+OUTPUT valid TO CSV "../output/valid-orders.csv"
