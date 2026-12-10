@@ -41,6 +41,32 @@ public final class AstParser {
         return text.toUpperCase(Locale.ROOT);
     }
 
+    private static Ast.FormatClause format(EtlDslParser.TextFormatContext ctx) {
+        return ctx == null ? null : new Ast.FormatClause(unquote(ctx.TEXT()), position(ctx.TEXT().getSymbol()));
+    }
+
+    private static Type type(EtlDslParser.TypeContext ctx) {
+        String name = keyword(ctx.getStart().getText());
+        var args = ctx.typeParameter();
+        try {
+            return switch (name) {
+                case "STRING" -> args.isEmpty() ? Type.STRING : Type.string(Integer.parseInt(args.getFirst().getText()));
+                case "DECIMAL" -> args.isEmpty() ? Type.DECIMAL : Type.decimal(
+                        Integer.parseInt(args.get(0).getText()), Integer.parseInt(args.get(1).getText()));
+                case "INTEGER" -> Type.INTEGER;
+                case "LONG" -> Type.LONG;
+                case "BOOLEAN" -> Type.BOOLEAN;
+                case "DATE" -> Type.DATE;
+                case "TIMESTAMP" -> Type.TIMESTAMP;
+                default -> throw new IllegalStateException(name);
+            };
+        } catch (NumberFormatException invalid) {
+            throw new CompilationException("Semantic", position(ctx), name + " parameters must be whole integers.");
+        } catch (IllegalArgumentException invalid) {
+            throw new CompilationException("Semantic", position(ctx), invalid.getMessage());
+        }
+    }
+
     private static String unquote(TerminalNode node) {
         String text = node.getText();
         var result = new StringBuilder();
@@ -66,15 +92,19 @@ public final class AstParser {
         @Override public Ast.Program visitProgram(EtlDslParser.ProgramContext ctx) {
             var statements = new ArrayList<Ast.Statement>();
             for (ParseTree child : ctx.children) {
-                if (child instanceof ParserRuleContext) statements.add((Ast.Statement) visit(child));
+                if (child instanceof EtlDslParser.SourceContext || child instanceof EtlDslParser.TransformContext
+                        || child instanceof EtlDslParser.OutputContext) {
+                    statements.add((Ast.Statement) visit(child));
+                }
             }
-            return new Ast.Program(ctx.ID().getText(), List.copyOf(statements));
+            return new Ast.Program(ctx.identifier().getText(), List.copyOf(statements));
         }
 
         @Override public Ast.Source visitSource(EtlDslParser.SourceContext ctx) {
-            var fields = ctx.field().stream().map(f -> new Ast.Field(f.ID().getText(),
-                    Type.valueOf(keyword(f.type().getText())), position(f))).toList();
-            return new Ast.Source(ctx.ID().getText(), visitEndpoint(ctx.endpoint()), fields, position(ctx));
+            var fields = ctx.field().stream().map(f -> new Ast.Field(f.identifier().getText(),
+                    type(f.type()), format(f.textFormat()), position(f))).toList();
+            return new Ast.Source(ctx.identifier().getText(), visitEndpoint(ctx.endpoint()), ctx.INFER() != null,
+                    fields, position(ctx));
         }
 
         @Override public Ast.Endpoint visitEndpoint(EtlDslParser.EndpointContext ctx) {
@@ -83,56 +113,60 @@ public final class AstParser {
         }
 
         @Override public Ast.Transform visitTransform(EtlDslParser.TransformContext ctx) {
-            return new Ast.Transform(ctx.ID().getText(), (Ast.Operation) visit(ctx.operation()), position(ctx));
+            return new Ast.Transform(ctx.identifier().getText(), (Ast.Operation) visit(ctx.operation()), position(ctx));
         }
 
         @Override public Ast.Output visitOutput(EtlDslParser.OutputContext ctx) {
-            return new Ast.Output(ctx.ID().getText(), visitEndpoint(ctx.endpoint()), position(ctx));
+            return new Ast.Output(ctx.identifier().getText(), visitEndpoint(ctx.endpoint()),
+                    ctx.rename().stream().map(this::renaming).toList(), position(ctx));
         }
 
         @Override public Ast.Filter visitFilterOp(EtlDslParser.FilterOpContext ctx) {
-            return new Ast.Filter(ctx.ID().getText(), expression(ctx.expr()));
+            return new Ast.Filter(ctx.identifier().getText(), expression(ctx.expr()));
         }
 
         @Override public Ast.Select visitSelectOp(EtlDslParser.SelectOpContext ctx) {
-            return new Ast.Select(ctx.ID().getText(), ctx.projection().stream().map(this::visitProjection).toList());
+            return new Ast.Select(ctx.identifier().getText(), ctx.projection().stream().map(this::visitProjection).toList());
         }
 
         @Override public Ast.MapColumns visitMapOp(EtlDslParser.MapOpContext ctx) {
-            return new Ast.MapColumns(ctx.ID().getText(), ctx.projection().stream().map(this::visitProjection).toList());
+            return new Ast.MapColumns(ctx.identifier().getText(), ctx.projection().stream().map(this::visitProjection).toList());
         }
 
         @Override public Ast.Projection visitProjection(EtlDslParser.ProjectionContext ctx) {
-            return new Ast.Projection(expression(ctx.expr()), ctx.ID() == null ? null : ctx.ID().getText(), position(ctx));
+            return new Ast.Projection(expression(ctx.expr()), ctx.identifier() == null ? null : ctx.identifier().getText(), position(ctx));
         }
 
         @Override public Ast.Rename visitRenameOp(EtlDslParser.RenameOpContext ctx) {
-            return new Ast.Rename(ctx.ID().getText(), ctx.rename().stream().map(r ->
-                    new Ast.Renaming(r.ID(0).getText(), r.ID(1).getText(), position(r))).toList());
+            return new Ast.Rename(ctx.identifier().getText(), ctx.rename().stream().map(this::renaming).toList());
+        }
+
+        private Ast.Renaming renaming(EtlDslParser.RenameContext ctx) {
+            return new Ast.Renaming(ctx.identifier(0).getText(), ctx.identifier(1).getText(), position(ctx));
         }
 
         @Override public Ast.Distinct visitDistinctOp(EtlDslParser.DistinctOpContext ctx) {
-            return new Ast.Distinct(ctx.ID().getText());
+            return new Ast.Distinct(ctx.identifier().getText());
         }
 
         @Override public Ast.Join visitJoinOp(EtlDslParser.JoinOpContext ctx) {
-            return new Ast.Join(ctx.ID(0).getText(), ctx.ID(1).getText(), expression(ctx.expr()));
+            return new Ast.Join(ctx.identifier(0).getText(), ctx.identifier(1).getText(), expression(ctx.expr()));
         }
 
         @Override public Ast.Group visitGroupOp(EtlDslParser.GroupOpContext ctx) {
-            return new Ast.Group(ctx.ID().getText(), ctx.column().stream().map(this::visitColumn).toList(),
+            return new Ast.Group(ctx.identifier().getText(), ctx.column().stream().map(this::visitColumn).toList(),
                     ctx.aggregate().stream().map(this::visitAggregate).toList());
         }
 
         @Override public Ast.Aggregate visitAggregate(EtlDslParser.AggregateContext ctx) {
             var function = Ast.Function.valueOf(keyword(ctx.getStart().getText()));
             var column = ctx.column() == null ? null : visitColumn(ctx.column());
-            return new Ast.Aggregate(function, column, ctx.ID().getText(), position(ctx));
+            return new Ast.Aggregate(function, column, ctx.identifier().getText(), position(ctx));
         }
 
         @Override public Ast.Column visitColumn(EtlDslParser.ColumnContext ctx) {
-            if (ctx.ID().size() == 1) return new Ast.Column(null, ctx.ID(0).getText(), position(ctx));
-            return new Ast.Column(ctx.ID(0).getText(), ctx.ID(1).getText(), position(ctx));
+            if (ctx.identifier().size() == 1) return new Ast.Column(null, ctx.identifier(0).getText(), position(ctx));
+            return new Ast.Column(ctx.identifier(0).getText(), ctx.identifier(1).getText(), position(ctx));
         }
 
         private Ast.Expr expression(ParseTree tree) {
@@ -178,13 +212,18 @@ public final class AstParser {
         @Override public Ast.Expr visitAtom(EtlDslParser.AtomContext ctx) {
             if (ctx.column() != null) return visitColumn(ctx.column());
             if (ctx.NUMBER() != null) return new Ast.Literal(Ast.LiteralKind.NUMBER, ctx.getText(), position(ctx));
-            if (ctx.TEXT() != null) return new Ast.Literal(Ast.LiteralKind.STRING, unquote(ctx.TEXT()), position(ctx));
+            if (ctx.TEXT() != null) {
+                var kind = ctx.DATE() != null ? Ast.LiteralKind.DATE
+                        : ctx.TIMESTAMP() != null ? Ast.LiteralKind.TIMESTAMP : Ast.LiteralKind.STRING;
+                return new Ast.Literal(kind, unquote(ctx.TEXT()), position(ctx));
+            }
             if (ctx.NULL() != null) return new Ast.Literal(Ast.LiteralKind.NULL, null, position(ctx));
             if (ctx.TRUE() != null || ctx.FALSE() != null) {
                 return new Ast.Literal(Ast.LiteralKind.BOOLEAN, ctx.getText(), position(ctx));
             }
             var value = expression(ctx.expr());
-            return ctx.CAST() == null ? value : new Ast.Cast(value, Type.valueOf(keyword(ctx.type().getText())), position(ctx));
+            return ctx.CAST() == null ? value
+                    : new Ast.Cast(value, type(ctx.type()), format(ctx.textFormat()), ctx.TRUNCATE() != null, position(ctx));
         }
     }
 }

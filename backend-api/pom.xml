@@ -4,6 +4,8 @@
     <artifactId>backend-api</artifactId>
     <dependencies>
         <dependency><groupId>com.etldsl</groupId><artifactId>compiler-core</artifactId><version>${project.version}</version></dependency>
+        <dependency><groupId>org.apache.commons</groupId><artifactId>commons-csv</artifactId><version>1.14.1</version></dependency>
+        <dependency><groupId>org.postgresql</groupId><artifactId>postgresql</artifactId><version>${postgresql.version}</version><scope>runtime</scope></dependency>
     </dependencies>
 
 </project>

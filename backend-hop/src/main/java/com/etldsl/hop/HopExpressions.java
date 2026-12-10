@@ -1,7 +1,9 @@
 package com.etldsl.hop;
 
 import com.etldsl.ir.Plan;
+import com.etldsl.types.TextFormat;
 import com.etldsl.types.Type;
+import com.etldsl.types.TypeValues;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -16,9 +18,15 @@ final class HopExpressions {
     private static final String ROUND = "java.math.RoundingMode.HALF_UP";
     private final List<JaninoMetaFunction> functions = new ArrayList<>();
     private final List<String> columns;
+    private final String temporaryPrefix;
 
     HopExpressions(List<String> columns) {
+        this(columns, "__etl_expr_");
+    }
+
+    HopExpressions(List<String> columns, String temporaryPrefix) {
         this.columns = columns;
+        this.temporaryPrefix = temporaryPrefix;
     }
 
     JaninoMeta metadata() {
@@ -30,7 +38,7 @@ final class HopExpressions {
 
     String add(Type type, String formula) {
         var field = new JaninoMetaFunction();
-        String name = "__etl_expr_" + functions.size() + "_";
+        String name = temporaryPrefix + functions.size() + "_";
         field.setFieldName(name);
         field.setFormula(formula);
         field.setValueType(valueType(type));
@@ -44,58 +52,169 @@ final class HopExpressions {
         return switch (expr) {
             case Plan.Column column -> HopPipelineBuilder.field(columns.indexOf(column.name()));
             case Plan.Literal literal -> add(literal.type(), literal(literal));
-            case Plan.Cast cast -> cast(expression(cast.operand()), cast.operand().type(), cast.type());
+            case Plan.Cast cast -> cast(expression(cast.operand()), cast.operand().type(), cast.type(),
+                    cast.conversion() == Plan.Conversion.TRUNCATE, cast.format(), cast.label());
             case Plan.Unary unary -> unary(unary, expression(unary.operand()));
             case Plan.Binary binary -> binary(binary, expression(binary.left()), expression(binary.right()));
         };
     }
 
     String cast(String field, Type from, Type to) {
-        if (from == to) return field;
-        String calculation = switch (to) {
-            case STRING -> from == Type.DECIMAL ? field + ".toPlainString()" : field + ".toString()";
-            case INTEGER -> switch (from) {
-                case STRING -> "Integer.valueOf(" + field + ".trim()).longValue()";
-                case DECIMAL -> "(long) " + field + ".setScale(0, java.math.RoundingMode.DOWN).intValueExact()";
-                default -> "(long) Math.toIntExact(" + field + ")";
-            };
-            case LONG -> switch (from) {
-                case STRING -> "Long.valueOf(" + field + ".trim())";
-                case DECIMAL -> field + ".setScale(0, java.math.RoundingMode.DOWN).longValueExact()";
-                default -> field;
-            };
-            case DECIMAL -> from == Type.STRING
-                    ? "new " + BIG + "(" + field + ".trim())" : BIG + ".valueOf(" + field + ")";
-            case BOOLEAN -> field + ".trim().equalsIgnoreCase(\"true\") ? Boolean.TRUE : "
-                    + field + ".trim().equalsIgnoreCase(\"false\") ? Boolean.FALSE : Boolean.valueOf("
-                    + "Integer.parseInt(\"Invalid text for BOOLEAN\" + " + field + ") != 0)";
-        };
-        if (from == Type.STRING && to.numeric()) {
-            String pattern = to == Type.DECIMAL
-                    ? "[+-]?(?:[0-9]+(?:\\.[0-9]*)?|\\.[0-9]+)(?:[eE][+-]?[0-9]+)?"
-                    : "[+-]?[0-9]+";
-            String fail = to == Type.DECIMAL ? decimalFailure("Invalid text for DECIMAL")
-                    : "Long.valueOf(\"Invalid text for " + to + "\")";
-            calculation = field + ".trim().matches(" + string(pattern) + ") ? " + calculation + " : " + fail;
-        }
-        var result = add(to, field + " == null ? null : (" + calculation + ")");
-        return to == Type.DECIMAL ? decimal(result) : result;
+        return cast(field, from, to, false, null, "CAST from " + from + " to " + to);
     }
 
-    String decimal(String field) {
-        var rounded = add(Type.DECIMAL, field + " == null ? null : " + field + ".setScale("
-                + Type.DECIMAL_SCALE + ", " + ROUND + ")");
-        return add(Type.DECIMAL, rounded + " == null || " + rounded + ".precision() <= "
-                + Type.DECIMAL_PRECISION + " ? " + rounded + " : " + decimalFailure("DECIMAL overflow"));
+    String cast(String field, Type from, Type to, boolean truncate, TextFormat format, String label) {
+        if (from.equals(to) || from.equals(Type.INTEGER) && to.equals(Type.LONG)) return field;
+        if (to.temporal()) {
+            if (from.equals(Type.DATE)) {
+                return add(to, field + " == null ? null : " + field + " + " + string(TypeValues.MIDNIGHT));
+            }
+            if (from.equals(Type.TIMESTAMP)) {
+                return evaluate(to, "String", "String", field, (truncate ? "" :
+                        "if (!input.endsWith(" + string(TypeValues.MIDNIGHT) + ")) { "
+                        + fail(TypeValues.datePrecisionError(label)) + " } ") + "return input.substring(0, 10);");
+            }
+            return temporal(field, to, (TextFormat.Temporal) format, label);
+        }
+        if (to.isString()) {
+            String value = from.isString() || from.temporal() ? field
+                    : add(Type.STRING, field + " == null ? null : " + field
+                    + (from.isDecimal() ? ".toPlainString()" : ".toString()"));
+            if (format != null) value = format(value, from, format, label);
+            return to.length() == 0 ? value : boundedString(value, to.length(), label);
+        }
+        if (to.equals(Type.BOOLEAN)) {
+            return evaluate(to, "Boolean", "String", field, """
+                    if (input.trim().equalsIgnoreCase("true")) return Boolean.TRUE;
+                    if (input.trim().equalsIgnoreCase("false")) return Boolean.FALSE;
+                    """ + fail(label + ": invalid BOOLEAN (expected true or false)"));
+        }
+
+        String number = from.isString() ? parseNumber(field, to, (TextFormat.Number) format, label)
+                : from.isDecimal() ? field : add(Type.DECIMAL, field + " == null ? null : " + asDecimal(from, field));
+        if (to.isDecimal()) return decimal(number, to, label);
+        String read = to.equals(Type.INTEGER) ? "(long) whole.intValueExact()" : "whole.longValueExact()";
+        String guard = truncate ? "" : "if (input.stripTrailingZeros().scale() > 0) { "
+                + fail(TypeValues.integralPrecisionError(to, label)) + " } ";
+        return evaluate(to, "Long", BIG, number, guard
+                + "try { " + BIG + " whole = input.setScale(0, java.math.RoundingMode.DOWN); return " + read
+                + "; } catch (ArithmeticException overflow) { " + fail(label + ": numeric overflow for " + to) + " }");
+    }
+
+    private String parseNumber(String field, Type target, TextFormat.Number format, String label) {
+        String regex = format != null ? format.regex() : target.isDecimal() ? TypeValues.DECIMAL_TEXT : TypeValues.INTEGRAL_TEXT;
+        String invalid = TypeValues.numberError(target, format, label);
+        String normalize = format == null ? "" : "text = text.replace(" + string(format.grouping()) + ", \"\")"
+                + ".replace(" + string(format.decimal()) + ", \".\"); ";
+        return evaluate(Type.DECIMAL, BIG, "String", field, "String text = input.trim(); "
+                + "if (!text.matches(" + string(regex) + ")) { " + fail(invalid) + " } " + normalize
+                + "try { return new " + BIG + "(text); } catch (NumberFormatException ex) { " + fail(invalid) + " }");
+    }
+
+    private String temporal(String field, Type type, TextFormat.Temporal format, String label) {
+        boolean date = type.equals(Type.DATE);
+        String regex = format != null ? format.regex() : date ? TypeValues.DATE_TEXT : TypeValues.TIMESTAMP_TEXT;
+        String input = format != null ? "input, " + formatter(format.pattern(), true)
+                : date ? "input" : "input.replace(' ', 'T')";
+        String parse = date ? "java.time.LocalDate.parse(" + input + ").toString()"
+                : "java.time.LocalDateTime.parse(" + input + ").format(" + formatter(TypeValues.TIMESTAMP_FORMAT, false) + ")";
+        String invalid = TypeValues.temporalError(type, format, label);
+        return evaluate(type, "String", "String", field, "if (!input.matches(" + string(regex) + ")) { "
+                + fail(invalid) + " } try { return " + parse
+                + "; } catch (java.time.DateTimeException ex) { " + fail(invalid) + " }");
+    }
+
+    private String format(String field, Type type, TextFormat format, String label) {
+        if (format instanceof TextFormat.Temporal temporal) {
+            var date = type.equals(Type.DATE);
+            String checked = date ? field : timestampScale(field, temporal.fractionDigits(), label);
+            String parser = date ? "java.time.LocalDate" : "java.time.LocalDateTime";
+            return add(Type.STRING, checked + " == null ? null : " + parser + ".parse(" + checked + ").format("
+                    + formatter(temporal.pattern(), false) + ")");
+        }
+        var number = (TextFormat.Number) format;
+        return evaluate(Type.STRING, "String", "String", field, "int dot = input.indexOf('.'); "
+                + "String whole = dot < 0 ? input : input.substring(0, dot); "
+                + "String grouped = whole.replaceAll(" + string(TypeValues.GROUPING_POSITIONS) + ", "
+                + string(java.util.regex.Matcher.quoteReplacement(number.grouping())) + "); "
+                + "return dot < 0 ? grouped : grouped + " + string(number.decimal()) + " + input.substring(dot + 1);");
+    }
+
+    private String formatter(String pattern, boolean strict) {
+        return "java.time.format.DateTimeFormatter.ofPattern(" + string(pattern) + ", java.util.Locale.ROOT)"
+                + (strict ? ".withResolverStyle(java.time.format.ResolverStyle.STRICT)" : "");
+    }
+
+    /** Keeps exported formulas self-contained while reporting domain errors at their field or CAST. */
+    private String evaluate(Type type, String returns, String argument, String field, String body) {
+        return add(type, "new Object() { public " + returns + " convert(" + argument
+                + " input) { if (input == null) return null; " + body + " } }.convert(" + field + ")");
+    }
+
+    private String fail(String message) {
+        return "throw new IllegalArgumentException(" + string(message) + ");";
+    }
+
+    String boundedString(String field, int length, String label) {
+        return add(Type.STRING, field + " == null || " + field + ".codePointCount(0, " + field + ".length()) <= "
+                + length + " ? " + field + " : " + textFailure(label + ": string truncation would exceed STRING(" + length + ")"));
+    }
+
+    String notNull(String field, Type type, String label) {
+        String returns = switch (type.kind()) {
+            case STRING, DATE, TIMESTAMP -> "String";
+            case INTEGER, LONG -> "Long";
+            case DECIMAL -> BIG;
+            case BOOLEAN -> "Boolean";
+        };
+        return add(type, field + " != null ? " + field + " : "
+                + reject(returns, label + ": NULL cannot be written to a NOT NULL column"));
+    }
+
+    String smallInt(String field, String label) {
+        return add(Type.INTEGER, field + " == null || (" + field + " >= -32768L && " + field + " <= 32767L) ? "
+                + field + " : " + reject("Long", label + ": numeric overflow for PostgreSQL SMALLINT"));
+    }
+
+    String timestampScale(String field, int scale, String label) {
+        return add(Type.TIMESTAMP, field + " == null || " + field + ".substring(" + (20 + scale)
+                + ").matches(\"0*\") ? " + field + " : " + textFailure(label + ": precision loss for TIMESTAMP(" + scale + ")"));
+    }
+
+    String decimal(String field, Type type, String label) {
+        return decimal(field, type.precision(), type.scale(), label, true);
+    }
+
+    String decimal(String field, int precision, int scale, String label, boolean normalize) {
+        String target = "DECIMAL(" + precision + "," + scale + ")";
+        // Check before setScale so oversized exponents cannot generate enormous intermediate values.
+        String prefix = field + " == null || " + field + ".signum() == 0 ? " + field + " : ";
+        String check = prefix + "((long) " + field + ".precision() - " + field + ".scale() > "
+                + ((long) precision - scale) + "L ? " + decimalFailure(label + ": numeric overflow for " + target)
+                + " : (" + field + ".stripTrailingZeros().scale() > (" + scale + ") ? "
+                + decimalFailure(label + ": precision loss for " + target) + " : " + field + "))";
+        var checked = add(Type.DECIMAL, check);
+        return normalize ? add(Type.DECIMAL, checked + " == null ? null : (" + checked
+                + ".signum() == 0 ? java.math.BigDecimal.ZERO : " + checked
+                + ").setScale(" + scale + ", java.math.RoundingMode.UNNECESSARY)") : checked;
     }
 
     private String decimalFailure(String message) {
-        return BIG + ".valueOf(Long.parseLong(" + string(message) + "))";
+        return reject(BIG, message);
     }
 
-    String divide(String sum, String count) {
+    private String textFailure(String message) {
+        return reject("String", message);
+    }
+
+    private String reject(String returns, String message) {
+        return "new Object() { public " + returns + " reject() { " + fail(message) + " } }.reject()";
+    }
+
+    String divide(String sum, String count, Type type, String label) {
         return decimal(add(Type.DECIMAL, sum + " == null || " + count + " == 0L ? null : "
-                + sum + ".divide(" + BIG + ".valueOf(" + count + "), " + Type.DECIMAL_SCALE + ", " + ROUND + ")"));
+                + sum + ".divide(" + BIG + ".valueOf(" + count + "), " + type.scale() + ", " + ROUND + ")"),
+                type, label);
     }
 
     private String unary(Plan.Unary unary, String value) {
@@ -105,7 +224,7 @@ final class HopExpressions {
             case "NOT" -> add(Type.BOOLEAN, value + " == null ? null : Boolean.valueOf(!" + value + ")");
             case "+" -> value;
             case "-" -> add(unary.type(), value + " == null ? null : "
-                    + (unary.type() == Type.DECIMAL ? value + ".negate()" : "Long.valueOf(Math.negateExact(" + value + "))"));
+                    + (unary.type().isDecimal() ? value + ".negate()" : "Long.valueOf(Math.negateExact(" + value + "))"));
             default -> throw new IllegalStateException(unary.operator());
         };
     }
@@ -119,7 +238,7 @@ final class HopExpressions {
                     + decisive + " : (" + isNull(left, right) + " ? null : " + otherwise + ")");
         }
         if (binary.type().numeric()) {
-            if (binary.type() == Type.LONG) {
+            if (binary.type().equals(Type.LONG)) {
                 String method = switch (operator) {
                     case "+" -> "addExact";
                     case "-" -> "subtractExact";
@@ -135,21 +254,23 @@ final class HopExpressions {
                 case "+" -> a + ".add(" + b + ")";
                 case "-" -> a + ".subtract(" + b + ")";
                 case "*" -> a + ".multiply(" + b + ")";
-                case "/" -> a + ".divide(" + b + ", " + Type.DECIMAL_SCALE + ", " + ROUND + ")";
+                case "/" -> a + ".divide(" + b + ", " + binary.type().scale() + ", " + ROUND + ")";
                 default -> throw new IllegalStateException(operator);
             };
-            return decimal(add(Type.DECIMAL, isNull(left, right) + " ? null : " + calculation));
+            return decimal(add(binary.type(), isNull(left, right) + " ? null : " + calculation),
+                    binary.type(), "Arithmetic '" + operator + "'");
         }
 
         String comparison;
-        if (binary.left().type().numeric() && binary.right().type().numeric()) {
+        if (binary.left().type().numeric() && binary.right().type().numeric() || binary.left().type().temporal()) {
             String relation = switch (operator) {
                 case "=" -> "==";
                 case "<>" -> "!=";
                 default -> operator;
             };
-            comparison = asDecimal(binary.left().type(), left) + ".compareTo("
-                    + asDecimal(binary.right().type(), right) + ") " + relation + " 0";
+            String a = binary.left().type().temporal() ? left : asDecimal(binary.left().type(), left);
+            String b = binary.right().type().temporal() ? right : asDecimal(binary.right().type(), right);
+            comparison = a + ".compareTo(" + b + ") " + relation + " 0";
         } else {
             comparison = (operator.equals("=") ? "" : "!") + left + ".equals(" + right + ")";
         }
@@ -161,13 +282,13 @@ final class HopExpressions {
     }
 
     private String asDecimal(Type type, String field) {
-        return type == Type.DECIMAL ? field : BIG + ".valueOf(" + field + ")";
+        return type.isDecimal() ? field : BIG + ".valueOf(" + field + ")";
     }
 
     private String literal(Plan.Literal literal) {
         if (literal.value() == null) return "null";
-        return switch (literal.type()) {
-            case STRING -> string((String) literal.value());
+        return switch (literal.type().kind()) {
+            case STRING, DATE, TIMESTAMP -> string((String) literal.value());
             case BOOLEAN -> literal.value().equals(true) ? "Boolean.TRUE" : "Boolean.FALSE";
             case INTEGER, LONG -> literal.value() + "L";
             case DECIMAL -> "new " + BIG + "(" + string(literal.value().toString()) + ")";
@@ -181,8 +302,9 @@ final class HopExpressions {
     }
 
     static int valueType(Type type) {
-        return switch (type) {
-            case STRING -> IValueMeta.TYPE_STRING;
+        return switch (type.kind()) {
+            // Canonical date/time strings sort chronologically in Hop and avoid JVM timezone coercion.
+            case STRING, DATE, TIMESTAMP -> IValueMeta.TYPE_STRING;
             case INTEGER, LONG -> IValueMeta.TYPE_INTEGER;
             case DECIMAL -> IValueMeta.TYPE_BIGNUMBER;
             case BOOLEAN -> IValueMeta.TYPE_BOOLEAN;

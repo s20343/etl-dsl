@@ -1,0 +1,6 @@
+PIPELINE MappedInvoices
+SOURCE sales FROM CSV "../datasets/inferred-sales.csv"
+SCHEMA INFER OVERRIDE (posted DATE FORMAT "dd/MM/yyyy")
+
+OUTPUT sales TO POSTGRESQL "invoice_archive"
+MAP (invoice_code TO reference, posted TO posted_at, amount TO total, units TO units_as_decimal)

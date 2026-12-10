@@ -1,0 +1,11 @@
+PIPELINE BusinessTypes
+SOURCE transactions FROM CSV "../datasets/transactions.csv"
+SCHEMA (transaction_id LONG, customer STRING(8), business_date DATE, booked_at TIMESTAMP, amount DECIMAL(20,4))
+
+TRANSFORM eligible AS FILTER transactions WHERE business_date >= DATE "2024-02-29"
+    AND booked_at >= TIMESTAMP "2024-02-29T00:00:00"
+TRANSFORM lines AS SELECT eligible COLUMNS transaction_id, customer, business_date, booked_at,
+    CAST(amount AS DECIMAL(22,4)) AS amount, amount * 0.01 AS fee
+TRANSFORM daily AS GROUP lines BY business_date AGGREGATE SUM(amount) AS total_amount, COUNT(*) AS transactions_count
+OUTPUT lines TO CSV "../output/business-types.csv"
+OUTPUT daily TO CSV "../output/business-totals.csv"

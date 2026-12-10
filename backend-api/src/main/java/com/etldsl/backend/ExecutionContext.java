@@ -1,14 +1,24 @@
 package com.etldsl.backend;
 
 import com.etldsl.ir.Plan;
+import com.etldsl.types.Schema;
+import com.etldsl.types.Type;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 
 public record ExecutionContext(Path sourceDirectory, Path artifactDirectory, PgSettings postgres) {
+    public Schema inferSchema(Plan.Endpoint source, Map<String, Type> overrides) throws IOException {
+        return switch (source.format()) {
+            case CSV -> CsvSchema.infer(csvPath(source), overrides);
+            case POSTGRESQL -> postgres.inferSchema(source.location(), overrides);
+        };
+    }
+
     public Path csvPath(Plan.Endpoint endpoint) {
         return sourceDirectory.resolve(endpoint.location()).toAbsolutePath().normalize();
     }

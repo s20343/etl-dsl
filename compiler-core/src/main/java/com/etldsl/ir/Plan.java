@@ -2,8 +2,10 @@ package com.etldsl.ir;
 
 import com.etldsl.diagnostics.Position;
 import com.etldsl.types.Schema;
+import com.etldsl.types.TextFormat;
 import com.etldsl.types.Type;
 import java.util.List;
+import java.util.Map;
 
 /** A topologically ordered, typed plan. Column references are resolved within each input. */
 public record Plan(String name, List<Dataset> datasets, List<Output> outputs) {
@@ -22,7 +24,9 @@ public record Plan(String name, List<Dataset> datasets, List<Output> outputs) {
         Position position();
         List<String> inputs();
     }
-    public record Source(String name, Schema schema, Endpoint endpoint, Position position) implements Dataset {
+    public record Source(String name, Schema schema, Endpoint endpoint, Map<String, TextFormat> formats,
+                         Position position) implements Dataset {
+        public Source { formats = Map.copyOf(formats); }
         @Override public List<String> inputs() { return List.of(); }
     }
     public record Filter(String name, Schema schema, String input, Expr predicate, Position position)
@@ -52,7 +56,7 @@ public record Plan(String name, List<Dataset> datasets, List<Output> outputs) {
     }
 
     public record Selection(String name, Expr expression) {}
-    public record JoinKey(String left, String right) {}
+    public record JoinKey(String left, String right, Type type) {}
     public enum Function { SUM, COUNT, AVG }
     /** A null column means COUNT(*). */
     public record Aggregate(Function function, String column, String alias, Type type) {}
@@ -64,5 +68,10 @@ public record Plan(String name, List<Dataset> datasets, List<Output> outputs) {
     public record Literal(Object value, Type type) implements Expr {}
     public record Binary(String operator, Expr left, Expr right, Type type) implements Expr {}
     public record Unary(String operator, Expr operand, Type type) implements Expr {}
-    public record Cast(Expr operand, Type type) implements Expr {}
+    public enum Conversion { IMPLICIT, EXACT, TRUNCATE }
+    public record Cast(Expr operand, Type type, Conversion conversion, TextFormat format, Position position) implements Expr {
+        public String label() {
+            return "CAST from " + operand.type() + " to " + type + " at " + position;
+        }
+    }
 }

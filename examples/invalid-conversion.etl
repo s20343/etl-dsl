@@ -1,0 +1,8 @@
+PIPELINE InvalidConversion
+SOURCE invoices FROM CSV "../datasets/localized-invoices.csv"
+SCHEMA (invoice_id INTEGER, business_date DATE FORMAT "d/M/yyyy", booked_at TIMESTAMP FORMAT "dd.MM.yyyy HH:mm:ss.SSS",
+    local_amount DECIMAL(12,2) FORMAT "de-DE", units_text STRING, english_total STRING)
+
+-- 1234.56 has a fractional part, so this exact CAST reports precision loss.
+TRANSFORM invalid AS SELECT invoices COLUMNS invoice_id, CAST(local_amount AS LONG) AS whole_amount
+OUTPUT invalid TO CSV "../output/invalid-conversion.csv"

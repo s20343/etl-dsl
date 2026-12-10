@@ -1,0 +1,18 @@
+PIPELINE LocalizedInvoices
+SOURCE invoices FROM CSV "../datasets/localized-invoices.csv"
+SCHEMA (invoice_id INTEGER, business_date DATE FORMAT "d/M/yyyy", booked_at TIMESTAMP FORMAT "dd.MM.yyyy HH:mm:ss.SSS",
+    local_amount DECIMAL(12,2) FORMAT "de-DE", units_text STRING, english_total STRING)
+SOURCE accounts FROM CSV "../datasets/invoice-accounts.csv"
+SCHEMA (invoice_id LONG, opened_at TIMESTAMP)
+
+-- The join can widen INTEGER to LONG and DATE to a midnight TIMESTAMP.
+TRANSFORM matched AS JOIN invoices WITH accounts ON invoices.invoice_id = accounts.invoice_id
+    AND invoices.business_date = accounts.opened_at
+TRANSFORM clean AS SELECT matched COLUMNS invoice_id, business_date, booked_at,
+    CAST(booked_at AS DATE TRUNCATE) AS booking_day,
+    CAST(booked_at AS STRING FORMAT "yyyy/MM/dd HH:mm:ss.SSS") AS booking_label,
+    local_amount, CAST(local_amount AS STRING FORMAT "de-DE") AS display_amount,
+    CAST(local_amount AS INTEGER TRUNCATE) AS whole_amount,
+    CAST(units_text AS LONG FORMAT "en-US") AS units,
+    CAST(english_total AS DECIMAL(18,2) FORMAT "en-US") AS total
+OUTPUT clean TO CSV "../output/localized-invoices.csv"

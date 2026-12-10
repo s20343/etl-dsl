@@ -2,6 +2,7 @@ package com.etldsl.hop;
 
 import com.etldsl.backend.Backend;
 import com.etldsl.backend.ExecutionContext;
+import com.etldsl.backend.PgSettings;
 import com.etldsl.ir.Plan;
 
 import java.nio.file.FileAlreadyExistsException;
@@ -11,6 +12,7 @@ import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import org.apache.hop.core.HopEnvironment;
 import org.apache.hop.core.database.DatabaseMeta;
 import org.apache.hop.core.encryption.Encr;
@@ -34,15 +36,15 @@ public final class HopBackend implements Backend.NativeCompiler {
     @Override
     public Path compile(Plan plan, ExecutionContext context) throws Exception {
         context.checkFiles(plan, false);
-        return generate(plan, context, variables(context)).file();
+        return generate(plan, context, variables(context), Map.of()).file();
     }
 
     @Override
     public void run(Plan plan, ExecutionContext context) throws Exception {
         context.checkFiles(plan, true);
-        context.postgres().checkSchemas(plan);
+        var prepared = context.postgres().prepare(plan);
         var variables = variables(context);
-        var artifact = generate(plan, context, variables);
+        var artifact = generate(prepared.plan(), context, variables, prepared.checks());
         var pipeline = new PipelineMeta(artifact.file().toString(), artifact.provider(), variables);
         var files = new ArrayList<CsvDestination>();
         try {
@@ -69,7 +71,8 @@ public final class HopBackend implements Backend.NativeCompiler {
         }
     }
 
-    private Artifact generate(Plan plan, ExecutionContext context, Variables variables) throws Exception {
+    private Artifact generate(Plan plan, ExecutionContext context, Variables variables,
+                              Map<String, Map<String, PgSettings.Checks>> checks) throws Exception {
         HopEnvironment.init();
         var directory = context.artifactDirectory();
         var metadata = directory.resolve("metadata");
@@ -98,10 +101,11 @@ public final class HopBackend implements Backend.NativeCompiler {
                     "${ETL_PG_DATABASE}", "${ETL_PG_PORT}", "${ETL_PG_USER}", "${ETL_PG_PASSWORD}");
             database.setQuoteAllFields(true);
             database.setSupportsBooleanDataType(true);
+            database.addExtraOption(database.getPluginId(), "stringtype", "unspecified");
             provider.getSerializer(DatabaseMeta.class).save(database);
         }
 
-        var pipeline = new HopPipelineBuilder(plan, context).build();
+        var pipeline = new HopPipelineBuilder(plan, context, checks).build();
         var file = directory.resolve(plan.name() + ".hpl");
         Files.writeString(file, pipeline.getXml(variables));
         return new Artifact(file, provider);

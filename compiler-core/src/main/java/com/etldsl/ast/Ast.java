@@ -9,18 +9,19 @@ public final class Ast {
 
     public enum Format { CSV, POSTGRESQL }
     public enum Function { SUM, COUNT, AVG }
-    public enum LiteralKind { NUMBER, STRING, BOOLEAN, NULL }
+    public enum LiteralKind { NUMBER, STRING, BOOLEAN, DATE, TIMESTAMP, NULL }
 
     public record Program(String name, List<Statement> statements) {}
     public sealed interface Statement permits Source, Transform, Output {
         Position position();
     }
     public record Endpoint(Format format, String location, Position position) {}
-    public record Field(String name, Type type, Position position) {}
-    public record Source(String name, Endpoint endpoint, List<Field> fields, Position position)
+    public record FormatClause(String text, Position position) {}
+    public record Field(String name, Type type, FormatClause format, Position position) {}
+    public record Source(String name, Endpoint endpoint, boolean infer, List<Field> fields, Position position)
             implements Statement {}
     public record Transform(String name, Operation operation, Position position) implements Statement {}
-    public record Output(String dataset, Endpoint endpoint, Position position) implements Statement {}
+    public record Output(String dataset, Endpoint endpoint, List<Renaming> mapping, Position position) implements Statement {}
 
     public sealed interface Operation permits Filter, Select, MapColumns, Rename, Distinct, Join, Group {}
     public record Filter(String input, Expr predicate) implements Operation {}
@@ -41,5 +42,5 @@ public final class Ast {
     public record Literal(LiteralKind kind, String value, Position position) implements Expr {}
     public record Binary(String operator, Expr left, Expr right, Position position) implements Expr {}
     public record Unary(String operator, Expr operand, Position position) implements Expr {}
-    public record Cast(Expr operand, Type type, Position position) implements Expr {}
+    public record Cast(Expr operand, Type type, FormatClause format, boolean truncate, Position position) implements Expr {}
 }

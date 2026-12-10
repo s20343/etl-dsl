@@ -1,0 +1,6 @@
+PIPELINE InferredSales
+SOURCE sales FROM CSV "../datasets/inferred-sales.csv"
+SCHEMA INFER OVERRIDE (posted DATE FORMAT "dd/MM/yyyy")
+
+TRANSFORM clean AS SELECT sales COLUMNS invoice_code, posted, booked_at, units, amount, active, memo, blank
+OUTPUT clean TO CSV "../output/inferred-sales.csv"

@@ -40,13 +40,15 @@ import org.apache.hop.pipeline.transforms.uniquerows.UniqueRowsMeta;
 final class HopPipelineBuilder {
     private final Plan plan;
     private final ExecutionContext context;
+    private final Map<String, Map<String, PgSettings.Checks>> postgresChecks;
     private final Map<String, Plan.Dataset> datasets;
     private final PipelineMeta pipeline = new PipelineMeta();
     private int stepNumber;
 
-    HopPipelineBuilder(Plan plan, ExecutionContext context) {
+    HopPipelineBuilder(Plan plan, ExecutionContext context, Map<String, Map<String, PgSettings.Checks>> postgresChecks) {
         this.plan = plan;
         this.context = context;
+        this.postgresChecks = postgresChecks;
         this.datasets = plan.datasets().stream().collect(Collectors.toMap(Plan.Dataset::name, dataset -> dataset));
     }
 
@@ -87,13 +89,14 @@ final class HopPipelineBuilder {
         var formulas = new HopExpressions(List.of());
         var outputNames = new ArrayList<String>();
         for (int i = 0; i < rawNames.size(); i++) {
-            var type = source.schema().fields().get(i).type();
+            var column = source.schema().fields().get(i);
+            var type = column.type();
             String input = rawNames.get(i);
-            if (csv || type == Type.STRING) {
+            if (csv || PgSettings.readsAsText(type)) {
                 input = formulas.add(Type.STRING, input + " == null || " + input + ".isEmpty() ? null : " + input);
+                input = formulas.cast(input, Type.STRING, type, false, source.formats().get(column.name()),
+                        source.name() + "." + column.name());
             }
-            if (csv) input = formulas.cast(input, Type.STRING, type);
-            else if (type == Type.DECIMAL) input = formulas.decimal(input);
             outputNames.add(input);
         }
         var typed = calculate("Normalize " + source.name(), formulas, raw);
@@ -129,7 +132,7 @@ final class HopPipelineBuilder {
         meta.setFields(source.schema().fields().stream().map(column -> {
             var field = new TableInputField();
             field.setName(column.name());
-            field.setType(HopExpressions.valueType(column.type()));
+            field.setType(PgSettings.readsAsText(column.type()) ? IValueMeta.TYPE_STRING : HopExpressions.valueType(column.type()));
             field.setLength(-1);
             field.setPrecision(-1);
             return field;
@@ -180,23 +183,41 @@ final class HopPipelineBuilder {
         var right = datasets.get(join.right()).schema();
         var leftFields = physical(left);
         var rightFields = names(right.fields().size(), index -> field(index + left.fields().size()));
-        var leftKeys = join.keys().stream().map(key -> leftFields.get(left.names().indexOf(key.left()))).toList();
-        var rightKeys = join.keys().stream().map(key -> rightFields.get(right.names().indexOf(key.right()))).toList();
-
         var leftInput = dataset(join.left());
         var rightInput = select("Right columns " + join.name(), dataset(join.right()), physical(right), rightFields);
-        var leftSorted = sort(join.name() + " left", filterRows(join.name() + " left non-null keys",
-                leftInput, nonNull(leftKeys), leftFields), leftKeys);
-        var rightSorted = sort(join.name() + " right", filterRows(join.name() + " right non-null keys",
-                rightInput, nonNull(rightKeys), rightFields), rightKeys);
+        var leftSorted = joinInput(join, leftInput, left, leftFields, true);
+        var rightSorted = joinInput(join, rightInput, right, rightFields, false);
         var merge = new MergeJoinMeta();
         merge.setDefault();
         merge.setJoinType("INNER");
-        merge.setLeftTransformName(leftSorted.getName());
-        merge.setRightTransformName(rightSorted.getName());
-        merge.setKeyFields1(leftKeys);
-        merge.setKeyFields2(rightKeys);
-        return add("Inner join " + join.name(), merge, leftSorted, rightSorted);
+        merge.setLeftTransformName(leftSorted.transform().getName());
+        merge.setRightTransformName(rightSorted.transform().getName());
+        merge.setKeyFields1(leftSorted.keys());
+        merge.setKeyFields2(rightSorted.keys());
+        var merged = add("Inner join " + join.name(), merge, leftSorted.transform(), rightSorted.transform());
+        if (!leftSorted.augmented() && !rightSorted.augmented()) return merged;
+        var result = physical(join.schema());
+        return select("Join schema " + join.name(), merged, result, result);
+    }
+
+    private record JoinInput(TransformMeta transform, List<String> keys, boolean augmented) {}
+
+    private JoinInput joinInput(Plan.Join join, TransformMeta input, Schema schema, List<String> visibleFields, boolean left) {
+        String side = left ? "left" : "right";
+        String label = join.name() + " " + side;
+        var conversions = new HopExpressions(List.of(), "__etl_" + side + "_key_");
+        var available = new ArrayList<>(visibleFields);
+        var keys = new ArrayList<String>();
+        for (var key : join.keys()) {
+            String name = left ? key.left() : key.right();
+            String value = visibleFields.get(schema.names().indexOf(name));
+            String normalized = conversions.cast(value, schema.field(name).type(), key.type());
+            if (!available.contains(normalized)) available.add(normalized);
+            keys.add(normalized);
+        }
+        var normalized = calculate("Widen join keys " + label, conversions, input);
+        var filtered = filterRows(label + " non-null keys", normalized, nonNull(keys), available);
+        return new JoinInput(sort(label, filtered, keys), keys, available.size() > visibleFields.size());
     }
 
     private String nonNull(List<String> fields) {
@@ -219,14 +240,15 @@ final class HopPipelineBuilder {
                         column == null ? Aggregation.TYPE_GROUP_COUNT_ANY : Aggregation.TYPE_GROUP_COUNT_ALL));
                 fields.add(name);
             } else {
-                var value = prepare.cast(column, inputSchema.field(aggregate.column()).type(), Type.DECIMAL);
+                var inputType = inputSchema.field(aggregate.column()).type();
+                var value = prepare.cast(column, inputType, inputType.asDecimal());
                 aggregations.add(aggregate(name, value, Aggregation.TYPE_GROUP_SUM));
                 if (aggregate.function() == Plan.Function.SUM) {
-                    fields.add(finish.decimal(name));
+                    fields.add(finish.decimal(name, aggregate.type(), "SUM " + aggregate.alias()));
                 } else {
                     String count = name + "count";
                     aggregations.add(aggregate(count, value, Aggregation.TYPE_GROUP_COUNT_ALL));
-                    fields.add(finish.divide(name, count));
+                    fields.add(finish.divide(name, count, aggregate.type(), "AVG " + aggregate.alias()));
                 }
             }
         }
@@ -288,13 +310,30 @@ final class HopPipelineBuilder {
         meta.setTruncateTable(false);
         meta.setAutoUpdateTableStructure(false);
         meta.setCommitSize("0");
+        var checks = postgresChecks.getOrDefault(output.endpoint().location(), Map.of());
+        var formulas = new HopExpressions(output.schema().names());
         meta.setFields(IntStream.range(0, output.schema().fields().size()).mapToObj(index -> {
+            var column = output.schema().fields().get(index);
+            String streamField = field(index);
+            var check = checks.get(column.name());
+            var bound = check == null ? null : check.bounds();
+            var label = output.endpoint().location() + "." + column.name();
+            if (check != null && check.notNull()) streamField = formulas.notNull(streamField, column.type(), label);
+            if (check != null && check.smallInt()) streamField = formulas.smallInt(streamField, label);
+            if (bound != null) {
+                streamField = switch (column.type().kind()) {
+                    case STRING -> formulas.boundedString(streamField, bound.size(), label);
+                    case DECIMAL -> formulas.decimal(streamField, bound.size(), bound.scale(), label, false);
+                    case TIMESTAMP -> formulas.timestampScale(streamField, bound.scale(), label);
+                    default -> throw new IllegalStateException("Unexpected PostgreSQL bound for " + label);
+                };
+            }
             var mapping = new TableOutputField();
-            mapping.setFieldDatabase(output.schema().names().get(index));
-            mapping.setFieldStream(field(index));
+            mapping.setFieldDatabase(column.name());
+            mapping.setFieldStream(streamField);
             return mapping;
         }).toList());
-        add("Write PostgreSQL " + output.dataset(), meta, input);
+        add("Write PostgreSQL " + output.dataset(), meta, calculate("Check PostgreSQL values " + output.dataset(), formulas, input));
     }
 
     private List<String> physical(Schema schema) {

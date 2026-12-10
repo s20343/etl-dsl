@@ -7,10 +7,13 @@ import com.etldsl.ir.Plan;
 import com.etldsl.parser.AstParser;
 import com.etldsl.types.Schema;
 import com.etldsl.types.Schema.Field;
+import com.etldsl.types.TextFormat;
 import com.etldsl.types.Type;
+import com.etldsl.types.TypeConversions;
+import com.etldsl.types.TypeValues;
 
+import java.io.IOException;
 import java.math.BigDecimal;
-import java.math.RoundingMode;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
@@ -20,7 +23,13 @@ import java.util.Set;
 
 public final class EtlCompiler {
     public Plan compile(String source) {
-        return new Analysis().compile(new AstParser().parse(source));
+        return compile(source, (endpoint, overrides) -> {
+            throw new IOException("SCHEMA INFER requires source access. Use the CLI or supply a source schema resolver.");
+        });
+    }
+
+    public Plan compile(String source, SourceSchemaResolver schemas) {
+        return new Analysis(schemas).compile(new AstParser().parse(source));
     }
 
     private static CompilationException error(Position position, String detail) {
@@ -28,27 +37,50 @@ public final class EtlCompiler {
     }
 
     private static final class Analysis {
+        private final SourceSchemaResolver schemas;
         private final Map<String, Plan.Dataset> datasets = new LinkedHashMap<>();
         private final List<Plan.Output> outputs = new ArrayList<>();
         private final Set<Plan.Endpoint> destinations = new HashSet<>();
+
+        private Analysis(SourceSchemaResolver schemas) {
+            this.schemas = schemas;
+        }
 
         Plan compile(Ast.Program program) {
             for (var statement : program.statements()) {
                 switch (statement) {
                     case Ast.Source source -> define(source.name(), source.position(), source(source));
                     case Ast.Transform transform -> define(transform.name(), transform.position(), transform(transform));
-                    case Ast.Output output -> {
-                        var input = dataset(output.dataset(), output.position());
-                        var endpoint = endpoint(output.endpoint());
-                        if (!destinations.add(endpoint)) {
-                            throw error(output.position(), "Duplicate output destination '" + endpoint.location() + "'.");
-                        }
-                        outputs.add(new Plan.Output(input.name(), input.schema(), endpoint, output.position()));
-                    }
+                    case Ast.Output output -> output(output);
                 }
             }
             if (outputs.isEmpty()) throw error(new Position(1, 1), "Pipeline requires at least one OUTPUT.");
             return new Plan(program.name(), List.copyOf(datasets.values()), outputs);
+        }
+
+        private void output(Ast.Output output) {
+            var input = dataset(output.dataset(), output.position());
+            var endpoint = endpoint(output.endpoint());
+            if (!destinations.add(endpoint)) {
+                throw error(output.position(), "Duplicate output destination '" + endpoint.location() + "'.");
+            }
+            if (!output.mapping().isEmpty()) {
+                if (endpoint.format() != Plan.Format.POSTGRESQL) {
+                    throw error(output.position(), "OUTPUT MAP applies to PostgreSQL destinations. Use SELECT to name CSV columns.");
+                }
+                var fields = new LinkedHashMap<String, Field>();
+                var selections = new ArrayList<Plan.Selection>();
+                for (var mapping : output.mapping()) {
+                    var source = find(input, mapping.column(), mapping.position());
+                    addField(fields, mapping.alias(), source.type(), mapping.position());
+                    selections.add(new Plan.Selection(mapping.alias(), new Plan.Column(source.name(), source.type())));
+                }
+                var projection = new Plan.Projection("$map" + (outputs.size() + 1), schema(fields), input.name(),
+                        selections, output.position());
+                datasets.put(projection.name(), projection);
+                input = projection;
+            }
+            outputs.add(new Plan.Output(input.name(), input.schema(), endpoint, output.position()));
         }
 
         private void define(String name, Position position, Plan.Dataset dataset) {
@@ -80,10 +112,48 @@ public final class EtlCompiler {
 
         private Plan.Source source(Ast.Source source) {
             var fields = new LinkedHashMap<String, Field>();
+            var formats = new LinkedHashMap<String, TextFormat>();
             for (var field : source.fields()) {
                 addField(fields, field.name(), field.type(), field.position());
+                if (field.format() != null) {
+                    if (source.endpoint().format() != Ast.Format.CSV) {
+                        throw error(field.format().position(), "Use FORMAT on a CSV column or in a CAST of text.");
+                    }
+                    formats.put(field.name(), parseFormat(field.type(), field.format()));
+                }
             }
-            return new Plan.Source(source.name(), schema(fields), endpoint(source.endpoint()), source.position());
+            var endpoint = endpoint(source.endpoint());
+            if (!source.infer()) return new Plan.Source(source.name(), schema(fields), endpoint, formats, source.position());
+
+            var overrides = new LinkedHashMap<String, Type>();
+            fields.forEach((name, field) -> overrides.put(name, field.type()));
+            Schema inferred;
+            try {
+                inferred = schemas.infer(endpoint, Map.copyOf(overrides));
+            } catch (IOException | IllegalArgumentException failure) {
+                throw error(source.position(), "Cannot infer schema for '" + source.name() + "'. " + failure.getMessage());
+            }
+            var resolved = new LinkedHashMap<String, Field>();
+            for (var field : inferred.fields()) {
+                if (!field.name().matches("[A-Za-z_][A-Za-z_0-9]*")) {
+                    throw error(source.position(), "Inferred column '" + field.name() + "' is not a DSL identifier.");
+                }
+                addField(resolved, field.name(), overrides.getOrDefault(field.name(), field.type()), source.position());
+            }
+            for (var field : source.fields()) {
+                if (!resolved.containsKey(field.name())) {
+                    throw error(field.position(), "Unknown override column '" + field.name() + "' in '" + source.name() + "'.");
+                }
+            }
+            return new Plan.Source(source.name(), schema(resolved), endpoint, formats, source.position());
+        }
+
+        private TextFormat parseFormat(Type type, Ast.FormatClause format) {
+            try {
+                return TextFormat.parse(type, format.text());
+            } catch (IllegalArgumentException invalid) {
+                throw error(format.position(), invalid.getMessage());
+            }
         }
 
         private Plan.Dataset transform(Ast.Transform transform) {
@@ -193,11 +263,13 @@ public final class EtlCompiler {
             }
             var leftField = find(left, a.name(), a.position());
             var rightField = find(right, b.name(), b.position());
-            if (leftField.type() != rightField.type()) {
+            Type common = TypeConversions.common(leftField.type(), rightField.type());
+            if (common == null) {
                 throw error(expr.position(), "Incompatible JOIN key types. '" + a.name() + "' has type "
-                        + leftField.type() + ", '" + b.name() + "' has type " + rightField.type() + ".");
+                        + leftField.type() + ", '" + b.name() + "' has type " + rightField.type()
+                        + ". Use CAST in a projection to give the keys a common type.");
             }
-            var key = new Plan.JoinKey(a.name(), b.name());
+            var key = new Plan.JoinKey(a.name(), b.name(), common);
             if (keys.contains(key)) throw error(expr.position(), "Duplicate JOIN key equality.");
             keys.add(key);
         }
@@ -216,7 +288,12 @@ public final class EtlCompiler {
                 if (aggregate.function() != Ast.Function.COUNT && (argument == null || !argument.type().numeric())) {
                     throw error(aggregate.position(), aggregate.function() + " requires a numeric column.");
                 }
-                var type = aggregate.function() == Ast.Function.COUNT ? Type.LONG : Type.DECIMAL;
+                Type type = Type.LONG;
+                if (aggregate.function() != Ast.Function.COUNT) {
+                    int scale = argument.type().scale();
+                    if (aggregate.function() == Ast.Function.AVG) scale = Math.max(Type.DECIMAL.scale(), scale);
+                    type = Type.decimal(Type.MAX_PRECISION, scale);
+                }
                 addField(fields, aggregate.alias(), type, aggregate.position());
                 aggregates.add(new Plan.Aggregate(Plan.Function.valueOf(aggregate.function().name()),
                         argument == null ? null : argument.name(), aggregate.alias(), type));
@@ -228,17 +305,40 @@ public final class EtlCompiler {
             return switch (ast) {
                 case Ast.Column column -> column(column, input);
                 case Ast.Literal literal -> literal(literal);
-                case Ast.Cast cast -> {
-                    var value = resolved(expression(cast.operand(), input), cast.type());
-                    if (value.type() == Type.BOOLEAN && cast.type().numeric()
-                            || value.type().numeric() && cast.type() == Type.BOOLEAN) {
-                        throw error(cast.position(), "Cannot cast " + value.type() + " to " + cast.type() + ".");
-                    }
-                    yield new Plan.Cast(value, cast.type());
-                }
+                case Ast.Cast cast -> cast(cast, input);
                 case Ast.Binary binary -> binary(binary, input);
                 case Ast.Unary unary -> unary(unary, input);
             };
+        }
+
+        private Plan.Expr cast(Ast.Cast cast, Plan.Dataset input) {
+            Type to = cast.type();
+            Type fallback = to;
+            if (cast.format() != null && !to.isString()) fallback = Type.STRING;
+            if (cast.truncate()) fallback = to.equals(Type.DATE) ? Type.TIMESTAMP : Type.DECIMAL;
+            var value = resolved(expression(cast.operand(), input), fallback);
+            Type from = value.type();
+            if (from.kind() != to.kind() && !from.isString() && !to.isString()
+                    && !(from.numeric() && to.numeric()) && !(from.temporal() && to.temporal())) {
+                throw error(cast.position(), "Cannot cast " + from + " to " + to + ".");
+            }
+            if (cast.truncate() && !(from.isDecimal() && (to.equals(Type.INTEGER) || to.equals(Type.LONG)))
+                    && !(from.equals(Type.TIMESTAMP) && to.equals(Type.DATE))) {
+                throw error(cast.position(), "TRUNCATE applies to DECIMAL to INTEGER or LONG, or TIMESTAMP to DATE.");
+            }
+            TextFormat format = null;
+            if (cast.format() != null) {
+                if (from.isString() == to.isString()) {
+                    throw error(cast.format().position(), "FORMAT applies when converting between STRING and a date, timestamp, or number.");
+                }
+                format = parseFormat(from.isString() ? to : from, cast.format());
+            }
+            return new Plan.Cast(value, to, cast.truncate() ? Plan.Conversion.TRUNCATE : Plan.Conversion.EXACT,
+                    format, cast.position());
+        }
+
+        private Plan.Expr widen(Plan.Expr expr, Type target, Position position) {
+            return expr.type().equals(target) ? expr : new Plan.Cast(expr, target, Plan.Conversion.IMPLICIT, null, position);
         }
 
         private Plan.Expr unary(Ast.Unary unary, Plan.Dataset input) {
@@ -256,7 +356,8 @@ public final class EtlCompiler {
             }
             value = resolved(value, Type.LONG);
             if (!value.type().numeric()) throw error(unary.position(), operator + " requires a numeric operand.");
-            return new Plan.Unary(operator, value, value.type() == Type.DECIMAL ? Type.DECIMAL : Type.LONG);
+            Type result = value.type().isDecimal() ? value.type() : Type.LONG;
+            return new Plan.Unary(operator, widen(value, result, unary.position()), result);
         }
 
         private Plan.Binary binary(Ast.Binary binary, Plan.Dataset input) {
@@ -278,13 +379,41 @@ public final class EtlCompiler {
             boolean numeric = left.type().numeric() && right.type().numeric();
             if (arithmetic) {
                 if (!numeric) throw incompatible(binary, left, right);
-                var result = left.type() == Type.DECIMAL || right.type() == Type.DECIMAL || operator.equals("/")
-                        ? Type.DECIMAL : Type.LONG;
-                return new Plan.Binary(operator, left, right, result);
+                var result = left.type().isDecimal() || right.type().isDecimal() || operator.equals("/")
+                        ? decimalResult(operator, left.type().asDecimal(), right.type().asDecimal(), pos)
+                        : Type.LONG;
+                var a = result.isDecimal() ? left.type().asDecimal() : Type.LONG;
+                var b = result.isDecimal() ? right.type().asDecimal() : Type.LONG;
+                return new Plan.Binary(operator, widen(left, a, pos), widen(right, b, pos), result);
             }
             boolean equality = List.of("=", "!=", "<>").contains(operator);
-            if (!numeric && !(equality && left.type() == right.type())) throw incompatible(binary, left, right);
+            boolean temporal = left.type().temporal() && right.type().temporal();
+            boolean equalKinds = equality && left.type().kind() == right.type().kind();
+            if (!numeric && !temporal && !equalKinds) throw incompatible(binary, left, right);
+            var common = TypeConversions.common(left.type(), right.type());
+            if (common != null) {
+                left = widen(left, common, pos);
+                right = widen(right, common, pos);
+            }
             return new Plan.Binary(operator, left, right, Type.BOOLEAN);
+        }
+
+        private Type decimalResult(String operator, Type left, Type right, Position position) {
+            int scale = Math.max(left.scale(), right.scale());
+            int integral = Math.max(left.precision() - left.scale(), right.precision() - right.scale());
+            return switch (operator) {
+                case "+", "-" -> Type.decimal(Math.min(Type.MAX_PRECISION, integral + scale + 1), scale);
+                case "*" -> {
+                    int productScale = left.scale() + right.scale();
+                    if (productScale > Type.MAX_PRECISION) {
+                        throw error(position, "Exact multiplication scale " + productScale
+                                + " exceeds the supported maximum of 38. Use operands with smaller scales.");
+                    }
+                    yield Type.decimal(Math.min(Type.MAX_PRECISION, left.precision() + right.precision()), productScale);
+                }
+                case "/" -> Type.decimal(Type.MAX_PRECISION, Math.max(Type.DECIMAL.scale(), scale));
+                default -> throw new IllegalStateException(operator);
+            };
         }
 
         private CompilationException incompatible(Ast.Binary ast, Plan.Expr left, Plan.Expr right) {
@@ -306,7 +435,7 @@ public final class EtlCompiler {
         }
 
         private void require(Type expected, Plan.Expr value, Position position, String role) {
-            if (value.type() != expected) {
+            if (!expected.equals(value.type())) {
                 throw error(position, role + " requires " + expected + ", got " + value.type() + ".");
             }
         }
@@ -345,16 +474,29 @@ public final class EtlCompiler {
                 case NULL -> new Plan.Literal(null, null);
                 case BOOLEAN -> new Plan.Literal(Boolean.parseBoolean(ast.value()), Type.BOOLEAN);
                 case STRING -> new Plan.Literal(ast.value().isEmpty() ? null : ast.value(), Type.STRING);
+                case DATE -> temporalLiteral(ast, Type.DATE);
+                case TIMESTAMP -> temporalLiteral(ast, Type.TIMESTAMP);
                 case NUMBER -> number(ast.value(), ast.position());
             };
+        }
+
+        private Plan.Literal temporalLiteral(Ast.Literal ast, Type type) {
+            try {
+                String value = type.equals(Type.DATE) ? TypeValues.date(ast.value(), "DATE literal")
+                        : TypeValues.timestamp(ast.value(), "TIMESTAMP literal");
+                return new Plan.Literal(value, type);
+            } catch (IllegalArgumentException invalid) {
+                throw error(ast.position(), invalid.getMessage());
+            }
         }
 
         private Plan.Literal number(String text, Position position) {
             try {
                 if (text.contains(".")) {
-                    var decimal = new BigDecimal(text).setScale(Type.DECIMAL_SCALE, RoundingMode.HALF_UP);
-                    if (decimal.precision() > Type.DECIMAL_PRECISION) throw new ArithmeticException();
-                    return new Plan.Literal(decimal, Type.DECIMAL);
+                    var decimal = new BigDecimal(text);
+                    int precision = Math.max(decimal.precision(), decimal.scale());
+                    if (precision > Type.MAX_PRECISION) throw new ArithmeticException();
+                    return new Plan.Literal(decimal, Type.decimal(precision, decimal.scale()));
                 }
                 long value = Long.parseLong(text);
                 if (value >= Integer.MIN_VALUE && value <= Integer.MAX_VALUE) {

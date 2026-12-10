@@ -6,10 +6,13 @@ import com.etldsl.backend.Backend;
 import com.etldsl.backend.ExecutionContext;
 import com.etldsl.backend.PgSettings;
 import com.etldsl.ir.Plan;
+import com.etldsl.types.TextFormat;
 import com.etldsl.types.Type;
+import com.etldsl.types.TypeValues;
 
 import java.io.IOException;
 import java.math.BigDecimal;
+import java.math.BigInteger;
 import java.math.RoundingMode;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -23,30 +26,29 @@ import org.apache.spark.sql.Dataset;
 import org.apache.spark.sql.Row;
 import org.apache.spark.sql.SaveMode;
 import org.apache.spark.sql.SparkSession;
+import org.apache.spark.sql.api.java.UDF1;
 import org.apache.spark.sql.api.java.UDF2;
 import org.apache.spark.sql.types.DataType;
 import org.apache.spark.sql.types.DataTypes;
+import org.apache.spark.sql.types.DecimalType;
+import org.apache.spark.storage.StorageLevel;
 
 public final class SparkBackend implements Backend {
-    private static final DataType DECIMAL = DataTypes.createDecimalType(Type.DECIMAL_PRECISION, Type.DECIMAL_SCALE);
-    // Compute the quotient at the DSL scale in one rounding step. Spark's native
-    // decimal division and AVG use intermediate scales before the final cast.
-    private static final UDF2<BigDecimal, BigDecimal, BigDecimal> QUOTIENT = SparkBackend::decimalQuotient;
-    private static final UDF2<BigDecimal, Long, BigDecimal> MEAN =
-            (total, count) -> count == null || count == 0 ? null : decimalQuotient(total, BigDecimal.valueOf(count));
+    private static final BigInteger SUM_BASE = BigInteger.TEN.pow(19);
 
     @Override public String name() { return "spark"; }
 
     @Override
     public void run(Plan plan, ExecutionContext context) throws Exception {
         context.checkFiles(plan, true);
-        context.postgres().checkSchemas(plan);
+        var prepared = context.postgres().prepare(plan);
         var builder = SparkSession.builder().appName(plan.name()).master("local[2]")
                 .config("spark.ui.enabled", "false")
                 .config("spark.driver.host", "127.0.0.1")
                 .config("spark.driver.bindAddress", "127.0.0.1")
                 .config("spark.sql.ansi.enabled", "true")
                 .config("spark.sql.caseSensitive", "true")
+                .config("spark.sql.session.timeZone", "UTC")
                 .config("spark.sql.shuffle.partitions", "4")
                 .config("spark.sql.decimalOperations.allowPrecisionLoss", "false")
                 .config("spark.sql.csv.parser.columnPruning.enabled", "false");
@@ -56,19 +58,52 @@ public final class SparkBackend implements Backend {
         try (var spark = builder.getOrCreate()) {
             spark.sparkContext().setLogLevel("WARN");
             var datasets = new HashMap<String, Dataset<Row>>();
-            for (var dataset : ExecutionContext.requiredDatasets(plan)) {
-                datasets.put(dataset.name(), translate(dataset, datasets, spark, context));
+            for (var dataset : ExecutionContext.requiredDatasets(prepared.plan())) {
+                boolean checkedCast = switch (dataset) {
+                    case Plan.Filter filter -> hasExplicitCast(filter.predicate());
+                    case Plan.Projection projection -> projection.selections().stream()
+                            .anyMatch(selection -> hasExplicitCast(selection.expression()));
+                    default -> false;
+                };
+                // Earlier stages decide which rows reach a checked CAST. Caching the
+                // boundary keeps Catalyst from combining or pushing down those predicates.
+                if (checkedCast) materialize(datasets.get(dataset.inputs().getFirst()));
+                var translated = translate(dataset, datasets, spark, context);
+                // Force the checks on declared inputs and calculated columns before Catalyst
+                // can discard them in a downstream projection or filter.
+                if (checkedCast || dataset instanceof Plan.Source || dataset instanceof Plan.Group
+                        || dataset instanceof Plan.Projection p && p.selections().stream()
+                                .anyMatch(selection -> !(selection.expression() instanceof Plan.Column))) {
+                    materialize(translated);
+                }
+                datasets.put(dataset.name(), translated);
             }
-            for (var output : plan.outputs()) {
+            for (var output : prepared.plan().outputs()) {
                 var data = datasets.get(output.dataset());
                 switch (output.endpoint().format()) {
-                    case CSV -> writeCsv(data, context.csvPath(output.endpoint()));
-                    case POSTGRESQL -> data.coalesce(1).write().mode(SaveMode.Append)
+                    case CSV -> writeCsv(outputColumns(data, output, Map.of()), context.csvPath(output.endpoint()));
+                    case POSTGRESQL -> outputColumns(data, output, prepared.checks().get(output.endpoint().location()))
+                            .coalesce(1).write().mode(SaveMode.Append)
                             .jdbc(context.postgres().jdbcUrl(), PgSettings.quotedTable(output.endpoint().location()),
                                     context.postgres().jdbcProperties());
                 }
             }
         }
+    }
+
+    private void materialize(Dataset<Row> data) {
+        if (data.storageLevel().equals(StorageLevel.NONE())) {
+            data.persist(StorageLevel.MEMORY_AND_DISK()).count();
+        }
+    }
+
+    private boolean hasExplicitCast(Plan.Expr expression) {
+        return switch (expression) {
+            case Plan.Cast cast -> cast.conversion() != Plan.Conversion.IMPLICIT || hasExplicitCast(cast.operand());
+            case Plan.Binary binary -> hasExplicitCast(binary.left()) || hasExplicitCast(binary.right());
+            case Plan.Unary unary -> hasExplicitCast(unary.operand());
+            default -> false;
+        };
     }
 
     private Dataset<Row> translate(Plan.Dataset dataset, Map<String, Dataset<Row>> datasets,
@@ -95,13 +130,20 @@ public final class SparkBackend implements Backend {
                     .option("multiLine", true).option("unescapedQuoteHandling", "RAISE_ERROR")
                     .csv(context.csvPath(source.endpoint()).toUri().toString());
             return raw.select(source.schema().fields().stream().map(f ->
-                    cast(nullif(col(f.name()), lit("")), Type.STRING, f.type()).alias(f.name())).toArray(Column[]::new));
+                    cast(nullif(col(f.name()), lit("")), Type.STRING, f.type(), false,
+                            source.formats().get(f.name()), source.name() + "." + f.name())
+                            .alias(f.name())).toArray(Column[]::new));
         }
         var raw = spark.read().jdbc(context.postgres().jdbcUrl(),
                 "(" + PgSettings.readQuery(source) + ") etl_source", context.postgres().jdbcProperties());
         return raw.select(source.schema().fields().stream().map(f -> {
             var value = col(f.name());
-            return (f.type() == Type.STRING ? nullif(value, lit("")) : value.cast(type(f.type()))).alias(f.name());
+            if (PgSettings.readsAsText(f.type())) {
+                value = cast(nullif(value, lit("")), Type.STRING, f.type(), false, null, source.name() + "." + f.name());
+            } else {
+                value = value.cast(type(f.type()));
+            }
+            return value.alias(f.name());
         }).toArray(Column[]::new));
     }
 
@@ -110,7 +152,8 @@ public final class SparkBackend implements Backend {
         right = right.alias("right_input");
         Column condition = lit(true);
         for (var key : join.keys()) {
-            condition = condition.and(left.col(key.left()).equalTo(right.col(key.right())));
+            DataType keyType = type(key.type());
+            condition = condition.and(left.col(key.left()).cast(keyType).equalTo(right.col(key.right()).cast(keyType)));
         }
         var selected = new Column[join.schema().fields().size()];
         int index = 0;
@@ -124,22 +167,54 @@ public final class SparkBackend implements Backend {
         var aggregates = group.aggregates().stream().map(aggregate -> {
             var value = switch (aggregate.function()) {
                 case COUNT -> count(aggregate.column() == null ? lit(1) : col(aggregate.column()));
-                case SUM -> sum(col(aggregate.column()).cast(DECIMAL)).cast(DECIMAL);
-                case AVG -> {
-                    var column = col(aggregate.column()).cast(DECIMAL);
-                    yield udf(MEAN, DECIMAL).apply(sum(column), count(column));
-                }
+                case SUM, AVG -> decimalAggregate(aggregate, input);
             };
             return value.alias(aggregate.alias());
         }).toArray(Column[]::new);
         return grouped.agg(aggregates[0], Arrays.copyOfRange(aggregates, 1, aggregates.length));
     }
 
+    private Column decimalAggregate(Plan.Aggregate aggregate, Dataset<Row> input) {
+        Column argument = col(aggregate.column());
+        var inputType = input.schema().apply(aggregate.column()).dataType();
+        int scale = inputType instanceof DecimalType decimal ? decimal.scale() : 0;
+        if (!(inputType instanceof DecimalType)) argument = argument.cast(type(Type.LONG.asDecimal()));
+        var total = exactSum(argument, scale);
+        Type result = aggregate.type();
+        String label = aggregate.function() + " " + aggregate.alias();
+        if (aggregate.function() == Plan.Function.SUM) {
+            return udf((UDF1<String, BigDecimal>) text -> text == null ? null
+                    : exact(new BigDecimal(text), result, label), type(result)).apply(total);
+        }
+        return udf((UDF2<String, Long, BigDecimal>) (text, count) -> text == null || count == 0 ? null
+                : quotient(new BigDecimal(text), BigDecimal.valueOf(count), result, label), type(result))
+                .apply(total, count(argument));
+    }
+
+    private Column exactSum(Column value, int scale) {
+        // Two base-10^19 parts let native SUM accumulate up to Long.MAX_VALUE rows
+        // within Spark's 38-digit limit, even when large intermediate totals cancel.
+        var partType = DataTypes.createDecimalType(28, 0);
+        var high = udf((UDF1<BigDecimal, BigDecimal>) n -> n == null ? null
+                : new BigDecimal(n.setScale(scale).unscaledValue().divide(SUM_BASE)), partType);
+        var low = udf((UDF1<BigDecimal, BigDecimal>) n -> n == null ? null
+                : new BigDecimal(n.setScale(scale).unscaledValue().remainder(SUM_BASE)), partType);
+        return udf((UDF2<BigDecimal, BigDecimal, String>) (upper, lower) -> upper == null ? null
+                : new BigDecimal(upper.toBigIntegerExact().multiply(SUM_BASE).add(lower.toBigIntegerExact()), scale)
+                        .toPlainString(), DataTypes.StringType)
+                .apply(sum(high.apply(value)), sum(low.apply(value)));
+    }
+
     private Column expression(Plan.Expr expr) {
         return switch (expr) {
             case Plan.Column column -> col(column.name());
             case Plan.Literal literal -> lit(literal.value()).cast(type(literal.type()));
-            case Plan.Cast cast -> cast(expression(cast.operand()), cast.operand().type(), cast.type());
+            case Plan.Cast cast -> {
+                var input = expression(cast.operand());
+                yield cast.conversion() == Plan.Conversion.IMPLICIT ? input.cast(type(cast.type()))
+                        : cast(input, cast.operand().type(), cast.type(), cast.conversion() == Plan.Conversion.TRUNCATE,
+                                cast.format(), cast.label());
+            }
             case Plan.Unary unary -> {
                 var value = expression(unary.operand());
                 yield switch (unary.operator()) {
@@ -158,72 +233,182 @@ public final class SparkBackend implements Backend {
     private Column binary(Plan.Binary binary) {
         var left = expression(binary.left());
         var right = expression(binary.right());
-        if (binary.type().numeric()) {
-            var operandType = type(binary.type());
-            left = left.cast(operandType);
-            right = right.cast(operandType);
-            var result = switch (binary.operator()) {
+        Type result = binary.type();
+        String operator = binary.operator();
+        if (result.isDecimal()) {
+            String label = "Arithmetic '" + operator + "'";
+            return udf((UDF2<BigDecimal, BigDecimal, BigDecimal>) (a, b) -> {
+                if (a == null || b == null) return null;
+                return switch (operator) {
+                    case "+" -> exact(a.add(b), result, label);
+                    case "-" -> exact(a.subtract(b), result, label);
+                    case "*" -> exact(a.multiply(b), result, label);
+                    case "/" -> quotient(a, b, result, label);
+                    default -> throw new IllegalStateException(operator);
+                };
+            }, type(result)).apply(decimalOperand(left, binary.left().type()), decimalOperand(right, binary.right().type()));
+        }
+        if (result.equals(Type.LONG)) {
+            left = left.cast(DataTypes.LongType);
+            right = right.cast(DataTypes.LongType);
+            return switch (operator) {
                 case "+" -> left.plus(right);
                 case "-" -> left.minus(right);
                 case "*" -> left.multiply(right);
-                case "/" -> udf(QUOTIENT, DECIMAL).apply(left, right);
-                default -> throw new IllegalStateException(binary.operator());
+                default -> throw new IllegalStateException(operator);
             };
-            return result.cast(operandType);
         }
-        return switch (binary.operator()) {
+        if (binary.left().type().isDecimal() || binary.right().type().isDecimal()) {
+            var ordering = udf((UDF2<BigDecimal, BigDecimal, Integer>) (a, b) ->
+                    a == null || b == null ? null : a.compareTo(b), DataTypes.IntegerType)
+                    .apply(decimalOperand(left, binary.left().type()), decimalOperand(right, binary.right().type()));
+            return comparison(operator, ordering, lit(0));
+        }
+        if ((operator.equals("AND") || operator.equals("OR")) && hasExplicitCast(binary)) {
+            // Both inputs to this scalar expression are evaluated for each row.
+            boolean and = operator.equals("AND");
+            return udf((UDF2<Boolean, Boolean, Boolean>) (a, b) -> {
+                Boolean decisive = !and;
+                if (decisive.equals(a) || decisive.equals(b)) return decisive;
+                if (a == null || b == null) return null;
+                return and;
+            }, DataTypes.BooleanType).apply(left, right);
+        }
+        return switch (operator) {
+            case "AND" -> left.and(right);
+            case "OR" -> left.or(right);
+            default -> comparison(operator, left, right);
+        };
+    }
+
+    private Column comparison(String operator, Column left, Column right) {
+        return switch (operator) {
             case "=" -> left.equalTo(right);
             case "<>", "!=" -> left.notEqual(right);
             case "<" -> left.lt(right);
             case "<=" -> left.leq(right);
             case ">" -> left.gt(right);
             case ">=" -> left.geq(right);
-            case "AND" -> left.and(right);
-            case "OR" -> left.or(right);
-            default -> throw new IllegalStateException(binary.operator());
+            default -> throw new IllegalStateException(operator);
         };
     }
 
-    private static BigDecimal decimalQuotient(BigDecimal numerator, BigDecimal denominator) {
-        if (numerator == null || denominator == null) return null;
-        var result = numerator.divide(denominator, Type.DECIMAL_SCALE, RoundingMode.HALF_UP);
-        if (result.precision() > Type.DECIMAL_PRECISION) throw new ArithmeticException("DECIMAL overflow");
-        return result;
+    private Column decimalOperand(Column value, Type from) {
+        return from.isDecimal() ? value : value.cast(type(from.asDecimal()));
     }
 
-    private Column cast(Column value, Type from, Type to) {
-        if (from == to) return value;
-        if (from == Type.DECIMAL && to == Type.STRING) {
-            return regexp_replace(format_number(value, Type.DECIMAL_SCALE), ",", "");
-        }
-        if (from == Type.STRING && to != Type.STRING) {
-            var trimmed = regexp_replace(value, "^[\\x00-\\x20]+|[\\x00-\\x20]+$", "");
-            return switch (to) {
-                case BOOLEAN -> when(lower(trimmed).equalTo("true"), lit(true))
-                        .when(lower(trimmed).equalTo("false"), lit(false))
-                        .when(trimmed.isNull(), lit(null).cast(DataTypes.BooleanType))
-                        .otherwise(raise_error(lit("Expected true or false for BOOLEAN.")).cast(DataTypes.BooleanType));
-                case INTEGER, LONG -> checkedStringCast(trimmed, "[+-]?[0-9]+", to);
-                case DECIMAL -> checkedStringCast(trimmed, "[+-]?(?:[0-9]+(?:\\.[0-9]*)?|\\.[0-9]+)(?:[eE][+-]?[0-9]+)?", to);
-                case STRING -> value;
-            };
-        }
-        return value.cast(type(to));
+    private static BigDecimal exact(BigDecimal value, Type type, String label) {
+        return TypeValues.exactDecimal(value, type.precision(), type.scale(), label);
     }
 
-    private Column checkedStringCast(Column value, String pattern, Type type) {
-        var target = type(type);
-        return when(value.isNull().or(value.rlike("\\A" + pattern + "\\z")), value.cast(target))
-                .otherwise(raise_error(lit("Invalid text for " + type + ".")).cast(target));
+    private static BigDecimal quotient(BigDecimal numerator, BigDecimal denominator, Type type, String label) {
+        return exact(numerator.divide(denominator, type.scale(), RoundingMode.HALF_UP), type, label);
+    }
+
+    private Column cast(Column value, Type from, Type to, boolean truncate, TextFormat format, String label) {
+        if (from.equals(to)) return value;
+        if (to.temporal()) {
+            if (from.equals(Type.DATE)) return value.cast(type(to));
+            if (from.equals(Type.TIMESTAMP)) {
+                return udf((UDF1<String, String>) text -> TypeValues.timestampToDate(text, truncate, label),
+                        DataTypes.StringType).apply(formatText(value, from)).cast(type(to));
+            }
+            var temporal = (TextFormat.Temporal) format;
+            UDF1<String, String> parse = to.equals(Type.DATE)
+                    ? text -> TypeValues.date(text, temporal, label) : text -> TypeValues.timestamp(text, temporal, label);
+            return udf(parse, DataTypes.StringType).apply(value).cast(type(to));
+        }
+        if (to.isString()) {
+            var text = formatText(value, from);
+            if (format != null) {
+                text = udf((UDF1<String, String>) canonical -> TypeValues.format(canonical, from, format, label),
+                        DataTypes.StringType).apply(text);
+            }
+            return to.length() == 0 ? text : boundedString(text, to.length(), label);
+        }
+        if (to.isDecimal()) {
+            if (from.isString()) {
+                return udf((UDF1<String, BigDecimal>) text ->
+                        exact(TypeValues.parseNumber(text, to, (TextFormat.Number) format, label), to, label),
+                        type(to)).apply(value);
+            }
+            return udf((UDF1<BigDecimal, BigDecimal>) n -> exact(n, to, label), type(to))
+                    .apply(decimalOperand(value, from));
+        }
+        if (to.equals(Type.BOOLEAN)) {
+            return udf((UDF1<String, Boolean>) text -> TypeValues.parseBoolean(text, label), DataTypes.BooleanType)
+                    .apply(value);
+        }
+        if (from.isString()) {
+            return udf((UDF1<String, Long>) text ->
+                    TypeValues.integral(TypeValues.parseNumber(text, to, (TextFormat.Number) format, label), to, false, label),
+                    DataTypes.LongType).apply(value).cast(type(to));
+        }
+        return udf((UDF1<BigDecimal, Long>) number -> TypeValues.integral(number, to, truncate, label),
+                DataTypes.LongType).apply(decimalOperand(value, from)).cast(type(to));
+    }
+
+    private Column formatText(Column value, Type from) {
+        return switch (from.kind()) {
+            case STRING -> value;
+            case DECIMAL -> udf((UDF1<BigDecimal, String>) n -> n == null ? null : n.toPlainString(),
+                    DataTypes.StringType).apply(value);
+            case TIMESTAMP -> date_format(value, "yyyy-MM-dd'T'HH:mm:ss.SSSSSS");
+            default -> value.cast(DataTypes.StringType);
+        };
+    }
+
+    private Column boundedString(Column value, int length, String label) {
+        return udf((UDF1<String, String>) text -> TypeValues.boundedString(text, length, label), DataTypes.StringType)
+                .apply(value);
+    }
+
+    private Dataset<Row> outputColumns(Dataset<Row> data, Plan.Output output, Map<String, PgSettings.Checks> checks) {
+        return data.select(output.schema().fields().stream().map(field -> {
+            var value = col(field.name());
+            var type = field.type();
+            if (type.temporal()) value = formatText(value, type);
+            var check = checks.get(field.name());
+            var bound = check == null ? null : check.bounds();
+            String label = output.endpoint().location() + "." + field.name();
+            if (check != null && check.notNull()) {
+                var target = type.temporal() ? DataTypes.StringType : type(type);
+                value = when(value.isNull(), raise_error(lit(label + ": NULL cannot be written to a NOT NULL column")).cast(target))
+                        .otherwise(value);
+            }
+            if (check != null && check.smallInt()) {
+                value = when(value.lt(Short.MIN_VALUE).or(value.gt(Short.MAX_VALUE)),
+                        raise_error(lit(label + ": numeric overflow for PostgreSQL SMALLINT")).cast(DataTypes.IntegerType))
+                        .otherwise(value);
+            }
+            if (bound != null) {
+                int size = bound.size();
+                int scale = bound.scale();
+                value = switch (type.kind()) {
+                    case STRING -> boundedString(value, size, label);
+                    case TIMESTAMP -> udf((UDF1<String, String>) text -> TypeValues.timestampScale(text, scale, label),
+                            DataTypes.StringType).apply(value);
+                    case DECIMAL -> udf((UDF1<BigDecimal, BigDecimal>) original -> {
+                        TypeValues.exactDecimal(original, size, scale, label);
+                        return original;
+                    }, type(type)).apply(value);
+                    default -> throw new IllegalStateException("Unexpected PostgreSQL bound for " + label);
+                };
+            }
+            if (type.isDecimal() && output.endpoint().format() == Plan.Format.CSV) value = formatText(value, type);
+            return value.alias(field.name());
+        }).toArray(Column[]::new));
     }
 
     private DataType type(Type type) {
-        return switch (type) {
+        return switch (type.kind()) {
             case STRING -> DataTypes.StringType;
             case INTEGER -> DataTypes.IntegerType;
             case LONG -> DataTypes.LongType;
-            case DECIMAL -> DECIMAL;
+            case DECIMAL -> DataTypes.createDecimalType(type.precision(), type.scale());
             case BOOLEAN -> DataTypes.BooleanType;
+            case DATE -> DataTypes.DateType;
+            case TIMESTAMP -> DataTypes.TimestampNTZType;
         };
     }
 

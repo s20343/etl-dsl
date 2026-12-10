@@ -2,26 +2,30 @@ grammar EtlDsl;
 
 options { caseInsensitive = true; }
 
-program: PIPELINE ID ';'? (source | transform | output)+ EOF;
-source: SOURCE ID FROM endpoint SCHEMA '(' field (',' field)* ')' ';'?;
+program: PIPELINE identifier ';'? (source | transform | output)+ EOF;
+source: SOURCE identifier FROM endpoint SCHEMA
+    ('(' field (',' field)* ')' | INFER (OVERRIDE '(' field (',' field)* ')')?) ';'?;
 endpoint: (CSV | POSTGRESQL) TEXT;
-field: ID type;
-type: STRING | INTEGER | LONG | DECIMAL | BOOLEAN;
-transform: TRANSFORM ID AS operation ';'?;
+field: identifier type textFormat?;
+textFormat: FORMAT TEXT;
+type: STRING ('(' typeParameter ')')? | INTEGER | LONG | DECIMAL ('(' typeParameter ',' typeParameter ')')?
+    | BOOLEAN | DATE | TIMESTAMP;
+typeParameter: ('+' | '-')? NUMBER;
+transform: TRANSFORM identifier AS operation ';'?;
 operation
-    : FILTER ID WHERE expr                                  # filterOp
-    | SELECT ID COLUMNS projection (',' projection)*        # selectOp
-    | MAP ID ADD projection (',' projection)*               # mapOp
-    | RENAME ID COLUMNS rename (',' rename)*                 # renameOp
-    | DISTINCT ID                                           # distinctOp
-    | JOIN ID WITH ID ON expr                               # joinOp
-    | GROUP ID (BY column (',' column)*)?
+    : FILTER identifier WHERE expr                                  # filterOp
+    | SELECT identifier COLUMNS projection (',' projection)*        # selectOp
+    | MAP identifier ADD projection (',' projection)*               # mapOp
+    | RENAME identifier COLUMNS rename (',' rename)*                 # renameOp
+    | DISTINCT identifier                                           # distinctOp
+    | JOIN identifier WITH identifier ON expr                       # joinOp
+    | GROUP identifier (BY column (',' column)*)?
       AGGREGATE aggregate (',' aggregate)*                  # groupOp
     ;
-projection: expr (AS ID)?;
-rename: ID TO ID;
-aggregate: (SUM | COUNT | AVG) '(' (column | '*') ')' AS ID;
-output: OUTPUT ID TO endpoint ';'?;
+projection: expr (AS identifier)?;
+rename: identifier TO identifier;
+aggregate: (SUM | COUNT | AVG) '(' (column | '*') ')' AS identifier;
+output: OUTPUT identifier TO endpoint (MAP '(' rename (',' rename)* ')')? ';'?;
 
 expr: orExpr;
 orExpr: andExpr (OR andExpr)*;
@@ -32,16 +36,18 @@ additive: product (('+' | '-') product)*;
 product: unary (('*' | '/') unary)*;
 unary: ('+' | '-') unary | atom;
 atom
-    : column
+    : (DATE | TIMESTAMP) TEXT
+    | column
     | NUMBER
     | TEXT
     | TRUE
     | FALSE
     | NULL
-    | CAST '(' expr AS type ')'
+    | CAST '(' expr AS type (textFormat | TRUNCATE)? ')'
     | '(' expr ')'
     ;
-column: ID ('.' ID)?;
+column: identifier ('.' identifier)?;
+identifier: ID | DATE | TIMESTAMP | FORMAT | TRUNCATE | INFER | OVERRIDE;
 
 PIPELINE: 'PIPELINE';
 SOURCE: 'SOURCE';
@@ -54,6 +60,8 @@ INTEGER: 'INTEGER';
 LONG: 'LONG';
 DECIMAL: 'DECIMAL';
 BOOLEAN: 'BOOLEAN';
+DATE: 'DATE';
+TIMESTAMP: 'TIMESTAMP';
 TRANSFORM: 'TRANSFORM';
 AS: 'AS';
 FILTER: 'FILTER';
@@ -83,6 +91,10 @@ NULL: 'NULL';
 TRUE: 'TRUE';
 FALSE: 'FALSE';
 CAST: 'CAST';
+FORMAT: 'FORMAT';
+TRUNCATE: 'TRUNCATE';
+INFER: 'INFER';
+OVERRIDE: 'OVERRIDE';
 
 ID: [A-Z_] [A-Z_0-9]*;
 NUMBER: [0-9]+ ('.' [0-9]+)?;

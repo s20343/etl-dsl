@@ -51,14 +51,27 @@ public final class Etl implements Runnable {
         @Spec CommandLine.Model.CommandSpec command;
 
         Plan plan() throws IOException {
-            return new EtlCompiler().compile(Files.readString(file));
+            return new EtlCompiler().compile(Files.readString(file), context(Path.of("output/hop"))::inferSchema);
+        }
+
+        ExecutionContext context(Path artifacts) {
+            return new ExecutionContext(file.toAbsolutePath().normalize().getParent(), artifacts.toAbsolutePath().normalize(),
+                    PgSettings.fromEnvironment(System.getenv()));
         }
     }
 
     @Command(name = "validate", mixinStandardHelpOptions = true, description = "Check syntax and schema semantics.")
     static final class Validate extends SourceCommand {
-        @Override public Integer call() throws IOException {
+        @Option(names = "--check-destinations", description = "Check PostgreSQL schemas and output mappings without running.")
+        boolean checkDestinations;
+
+        @Override public Integer call() throws Exception {
             var plan = plan();
+            if (checkDestinations) {
+                var context = context(Path.of("output/hop"));
+                context.checkFiles(plan, false);
+                context.postgres().prepare(plan);
+            }
             command.commandLine().getOut().printf("%s is valid (%d datasets, %d outputs).%n",
                     plan.name(), plan.datasets().size(), plan.outputs().size());
             return 0;
@@ -73,7 +86,8 @@ public final class Etl implements Runnable {
             out.println("PIPELINE " + plan.name());
             for (var dataset : plan.datasets()) {
                 var operator = switch (dataset) {
-                    case Plan.Source source -> "SOURCE " + source.endpoint();
+                    case Plan.Source source -> "SOURCE " + source.endpoint()
+                            + (source.formats().isEmpty() ? "" : " FORMATS " + source.formats());
                     case Plan.Filter filter -> "FILTER " + filter.predicate();
                     case Plan.Projection projection -> "PROJECT " + projection.selections();
                     case Plan.Distinct ignored -> "DISTINCT";
@@ -109,8 +123,7 @@ public final class Etl implements Runnable {
         }
 
         ExecutionContext context() {
-            return new ExecutionContext(file.toAbsolutePath().normalize().getParent(), artifacts.toAbsolutePath().normalize(),
-                    PgSettings.fromEnvironment(System.getenv()));
+            return context(artifacts);
         }
     }
 
