@@ -173,7 +173,8 @@ public final class EtlCompiler {
                     var input = dataset(distinct.input(), pos);
                     yield new Plan.Distinct(name, input.schema(), input.name(), pos);
                 }
-                case Ast.Join join -> join(transform, dataset(join.left(), pos), dataset(join.right(), pos), join.on());
+                case Ast.Join join -> join(transform, dataset(join.left(), pos), dataset(join.right(), pos), join);
+                case Ast.Lookup lookup -> lookup(transform, dataset(lookup.input(), pos), dataset(lookup.reference(), pos), lookup);
                 case Ast.Group group -> group(transform, dataset(group.input(), pos), group);
             };
         }
@@ -193,7 +194,10 @@ public final class EtlCompiler {
                 String alias = projection.alias();
                 if (alias == null && !append && projection.expr() instanceof Ast.Column column) alias = column.name();
                 if (alias == null) throw error(projection.position(), "Use AS to name the calculated column.");
-                if (value.type() == null) throw error(projection.position(), "Use CAST to give NULL a type.");
+                if (value.type() == null && value instanceof Plan.Literal) {
+                    throw error(projection.position(), "Use CAST to give NULL a type.");
+                }
+                value = resolved(value, Type.STRING);
                 addField(fields, alias, value.type(), projection.position());
                 selections.add(new Plan.Selection(alias, value));
             }
@@ -219,7 +223,8 @@ public final class EtlCompiler {
             return new Plan.Projection(transform.name(), schema(fields), input.name(), selections, transform.position());
         }
 
-        private Plan.Join join(Ast.Transform transform, Plan.Dataset left, Plan.Dataset right, Ast.Expr on) {
+        private Plan.Join join(Ast.Transform transform, Plan.Dataset left, Plan.Dataset right, Ast.Join join) {
+            var on = join.on();
             if (left.name().equals(right.name())) {
                 throw error(on.position(), "Use separately named datasets for the two JOIN inputs.");
             }
@@ -240,7 +245,8 @@ public final class EtlCompiler {
                 }
                 fields.put(name, new Field(name, field.type()));
             }
-            return new Plan.Join(transform.name(), schema(fields), left.name(), right.name(), keys, transform.position());
+            return new Plan.Join(transform.name(), schema(fields), left.name(), right.name(), keys,
+                    join.leftOuter() ? Plan.JoinKind.LEFT : Plan.JoinKind.INNER, transform.position());
         }
 
         private void joinKeys(Ast.Expr expr, Plan.Dataset left, Plan.Dataset right, List<Plan.JoinKey> keys) {
@@ -263,15 +269,64 @@ public final class EtlCompiler {
             }
             var leftField = find(left, a.name(), a.position());
             var rightField = find(right, b.name(), b.position());
-            Type common = TypeConversions.common(leftField.type(), rightField.type());
+            addKey(keys, leftField, rightField, expr.position(), "JOIN");
+        }
+
+        private void addKey(List<Plan.JoinKey> keys, Field left, Field right, Position position, String operation) {
+            Type common = TypeConversions.common(left.type(), right.type());
             if (common == null) {
-                throw error(expr.position(), "Incompatible JOIN key types. '" + a.name() + "' has type "
-                        + leftField.type() + ", '" + b.name() + "' has type " + rightField.type()
+                throw error(position, "Incompatible " + operation + " key types. '" + left.name() + "' has type "
+                        + left.type() + ", '" + right.name() + "' has type " + right.type()
                         + ". Use CAST in a projection to give the keys a common type.");
             }
-            var key = new Plan.JoinKey(a.name(), b.name(), common);
-            if (keys.contains(key)) throw error(expr.position(), "Duplicate JOIN key equality.");
+            var key = new Plan.JoinKey(left.name(), right.name(), common);
+            if (keys.contains(key)) throw error(position, "Duplicate " + operation + " key equality.");
             keys.add(key);
+        }
+
+        private Plan.Lookup lookup(Ast.Transform transform, Plan.Dataset input, Plan.Dataset reference, Ast.Lookup lookup) {
+            var keys = new ArrayList<Plan.JoinKey>();
+            for (var key : lookup.keys()) {
+                addKey(keys, find(input, key.column(), key.position()), find(reference, key.alias(), key.position()),
+                        key.position(), "LOOKUP");
+            }
+            var fields = new LinkedHashMap<String, Field>();
+            input.schema().fields().forEach(field -> fields.put(field.name(), field));
+            var columns = new ArrayList<Plan.LookupColumn>();
+            for (var returned : lookup.columns()) {
+                var field = find(reference, returned.column(), returned.position());
+                if (containsField(fields, returned.alias())) {
+                    throw error(returned.position(), "LOOKUP output column '" + returned.alias()
+                            + "' conflicts with another column. Use AS to give it a unique name.");
+                }
+                fields.put(returned.alias(), new Field(returned.alias(), field.type()));
+                columns.add(new Plan.LookupColumn(returned.column(), returned.alias()));
+            }
+
+            Plan.Unmatched unmatched = null;
+            Ast.Duplicate duplicates = null;
+            for (var policy : lookup.policies()) {
+                switch (policy) {
+                    case Ast.Unmatched option -> {
+                        if (unmatched != null) throw error(option.position(), "Specify ON UNMATCHED only once.");
+                        unmatched = Plan.Unmatched.valueOf(option.action());
+                    }
+                    case Ast.Duplicate option -> {
+                        if (duplicates != null) throw error(option.position(), "Specify ON DUPLICATE only once.");
+                        duplicates = option;
+                    }
+                }
+            }
+            Plan.LookupOrder order = null;
+            if (duplicates != null && duplicates.orderBy() != null) {
+                var field = find(reference, duplicates.orderBy(), duplicates.position());
+                if (!field.type().numeric() && !field.type().temporal()) {
+                    throw error(duplicates.position(), "LOOKUP FIRST BY requires a numeric, DATE, or TIMESTAMP reference column.");
+                }
+                order = new Plan.LookupOrder(field.name(), duplicates.descending());
+            }
+            return new Plan.Lookup(transform.name(), schema(fields), input.name(), reference.name(), keys, columns,
+                    unmatched == null ? Plan.Unmatched.KEEP : unmatched, order, transform.position());
         }
 
         private Plan.Group group(Ast.Transform transform, Plan.Dataset input, Ast.Group group) {
@@ -308,7 +363,84 @@ public final class EtlCompiler {
                 case Ast.Cast cast -> cast(cast, input);
                 case Ast.Binary binary -> binary(binary, input);
                 case Ast.Unary unary -> unary(unary, input);
+                case Ast.Call call -> call(call, input);
+                case Ast.Case conditional -> conditional(conditional, input);
             };
+        }
+
+        private Plan.Expr call(Ast.Call call, Plan.Dataset input) {
+            var function = Plan.ScalarFunction.valueOf(call.function());
+            int size = call.arguments().size();
+            if (function == Plan.ScalarFunction.COALESCE) {
+                if (size < 2) throw error(call.position(), "COALESCE requires at least two arguments.");
+                var arguments = new ArrayList<Plan.Expr>();
+                Type result = null;
+                for (var argument : call.arguments()) {
+                    var value = expression(argument, input);
+                    result = commonResult(result, value.type(), argument.position(), "COALESCE arguments");
+                    arguments.add(value);
+                }
+                return typedCall(function, arguments, result, call.position());
+            }
+
+            int expected = function == Plan.ScalarFunction.REPLACE ? 3 : 1;
+            if (size != expected) {
+                throw error(call.position(), function + " requires " + (expected == 1 ? "one argument." : "three arguments."));
+            }
+            var arguments = new ArrayList<Plan.Expr>();
+            for (var argument : call.arguments()) {
+                int index = arguments.size() + 1;
+                var value = resolved(expression(argument, input), Type.STRING);
+                if (!value.type().isString()) {
+                    throw error(argument.position(), function + " argument " + index + " requires STRING, got "
+                            + value.type() + ".");
+                }
+                arguments.add(value);
+            }
+            Type result = function == Plan.ScalarFunction.TRIM ? arguments.getFirst().type() : Type.STRING;
+            return new Plan.Call(function, arguments, result);
+        }
+
+        private Plan.Case conditional(Ast.Case conditional, Plan.Dataset input) {
+            var branches = new ArrayList<Plan.When>();
+            Type result = null;
+            for (var branch : conditional.branches()) {
+                var condition = resolved(expression(branch.condition(), input), Type.BOOLEAN);
+                require(Type.BOOLEAN, condition, branch.condition().position(), "CASE WHEN condition");
+                var value = expression(branch.value(), input);
+                result = commonResult(result, value.type(), branch.value().position(), "CASE results");
+                branches.add(new Plan.When(condition, value));
+            }
+            Plan.Expr fallback = new Plan.Literal(null, null);
+            if (conditional.otherwise() != null) {
+                fallback = expression(conditional.otherwise(), input);
+                result = commonResult(result, fallback.type(), conditional.otherwise().position(), "CASE results");
+            }
+            return typedCase(branches, fallback, result, conditional.position());
+        }
+
+        private Type commonResult(Type left, Type right, Position position, String role) {
+            if (left == null) return right;
+            if (right == null) return left;
+            var common = TypeConversions.common(left, right);
+            if (common == null) {
+                throw error(position, role + " have no lossless common type for " + left + " and " + right
+                        + ". Use an explicit CAST.");
+            }
+            return common;
+        }
+
+        private Plan.Case typedCase(List<Plan.When> branches, Plan.Expr otherwise, Type type, Position position) {
+            if (type == null) return new Plan.Case(branches, otherwise, null);
+            return new Plan.Case(branches.stream().map(branch -> new Plan.When(branch.condition(),
+                    widen(resolved(branch.value(), type), type, position))).toList(),
+                    widen(resolved(otherwise, type), type, position), type);
+        }
+
+        private Plan.Call typedCall(Plan.ScalarFunction function, List<Plan.Expr> arguments, Type type, Position position) {
+            if (type == null) return new Plan.Call(function, arguments, null);
+            return new Plan.Call(function, arguments.stream().map(argument ->
+                    widen(resolved(argument, type), type, position)).toList(), type);
         }
 
         private Plan.Expr cast(Ast.Cast cast, Plan.Dataset input) {
@@ -431,7 +563,16 @@ public final class EtlCompiler {
         }
 
         private Plan.Expr resolved(Plan.Expr value, Type fallback) {
-            return value.type() == null ? new Plan.Literal(null, fallback) : value;
+            if (value.type() != null) return value;
+            // These branches have no typed values, but their conditions may still need evaluation.
+            return switch (value) {
+                case Plan.Case conditional -> new Plan.Case(conditional.branches().stream().map(branch ->
+                        new Plan.When(branch.condition(), resolved(branch.value(), fallback))).toList(),
+                        resolved(conditional.otherwise(), fallback), fallback);
+                case Plan.Call call -> new Plan.Call(call.function(),
+                        call.arguments().stream().map(argument -> resolved(argument, fallback)).toList(), fallback);
+                default -> new Plan.Literal(null, fallback);
+            };
         }
 
         private void require(Type expected, Plan.Expr value, Position position, String role) {
@@ -473,7 +614,7 @@ public final class EtlCompiler {
             return switch (ast.kind()) {
                 case NULL -> new Plan.Literal(null, null);
                 case BOOLEAN -> new Plan.Literal(Boolean.parseBoolean(ast.value()), Type.BOOLEAN);
-                case STRING -> new Plan.Literal(ast.value().isEmpty() ? null : ast.value(), Type.STRING);
+                case STRING -> new Plan.Literal(ast.value(), Type.STRING);
                 case DATE -> temporalLiteral(ast, Type.DATE);
                 case TIMESTAMP -> temporalLiteral(ast, Type.TIMESTAMP);
                 case NUMBER -> number(ast.value(), ast.position());

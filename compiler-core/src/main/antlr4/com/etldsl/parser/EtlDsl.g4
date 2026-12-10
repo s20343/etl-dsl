@@ -18,12 +18,19 @@ operation
     | MAP identifier ADD projection (',' projection)*               # mapOp
     | RENAME identifier COLUMNS rename (',' rename)*                 # renameOp
     | DISTINCT identifier                                           # distinctOp
-    | JOIN identifier WITH identifier ON expr                       # joinOp
+    | (LEFT OUTER?)? JOIN identifier WITH identifier ON expr          # joinOp
+    | LOOKUP identifier WITH identifier ON '(' rename (',' rename)* ')'
+      RETURN lookupColumn (',' lookupColumn)* lookupPolicy*           # lookupOp
     | GROUP identifier (BY column (',' column)*)?
       AGGREGATE aggregate (',' aggregate)*                  # groupOp
     ;
 projection: expr (AS identifier)?;
 rename: identifier TO identifier;
+lookupColumn: identifier (AS identifier)?;
+lookupPolicy
+    : ON UNMATCHED action=(KEEP | DROP | FAIL)                       # unmatchedPolicy
+    | ON DUPLICATE (FAIL | FIRST BY identifier direction=(ASC | DESC)?) # duplicatePolicy
+    ;
 aggregate: (SUM | COUNT | AVG) '(' (column | '*') ')' AS identifier;
 output: OUTPUT identifier TO endpoint (MAP '(' rename (',' rename)* ')')? ';'?;
 
@@ -44,10 +51,17 @@ atom
     | FALSE
     | NULL
     | CAST '(' expr AS type (textFormat | TRUNCATE)? ')'
+    | call
+    | caseExpr
     | '(' expr ')'
     ;
+call: (COALESCE | TRIM | UPPER | LOWER | REPLACE) '(' (expr (',' expr)*)? ')';
+caseExpr: CASE caseBranch+ (ELSE expr)? END;
+caseBranch: WHEN expr THEN expr;
 column: identifier ('.' identifier)?;
-identifier: ID | DATE | TIMESTAMP | FORMAT | TRUNCATE | INFER | OVERRIDE;
+identifier: ID | DATE | TIMESTAMP | FORMAT | TRUNCATE | INFER | OVERRIDE
+    | COALESCE | TRIM | UPPER | LOWER | REPLACE | CASE | WHEN | THEN | ELSE | END
+    | LEFT | OUTER | LOOKUP | RETURN | UNMATCHED | DUPLICATE | KEEP | DROP | FAIL | FIRST | ASC | DESC;
 
 PIPELINE: 'PIPELINE';
 SOURCE: 'SOURCE';
@@ -74,6 +88,18 @@ RENAME: 'RENAME';
 TO: 'TO';
 DISTINCT: 'DISTINCT';
 JOIN: 'JOIN';
+LEFT: 'LEFT';
+OUTER: 'OUTER';
+LOOKUP: 'LOOKUP';
+RETURN: 'RETURN';
+UNMATCHED: 'UNMATCHED';
+DUPLICATE: 'DUPLICATE';
+KEEP: 'KEEP';
+DROP: 'DROP';
+FAIL: 'FAIL';
+FIRST: 'FIRST';
+ASC: 'ASC';
+DESC: 'DESC';
 WITH: 'WITH';
 ON: 'ON';
 GROUP: 'GROUP';
@@ -95,6 +121,16 @@ FORMAT: 'FORMAT';
 TRUNCATE: 'TRUNCATE';
 INFER: 'INFER';
 OVERRIDE: 'OVERRIDE';
+COALESCE: 'COALESCE';
+TRIM: 'TRIM';
+UPPER: 'UPPER';
+LOWER: 'LOWER';
+REPLACE: 'REPLACE';
+CASE: 'CASE';
+WHEN: 'WHEN';
+THEN: 'THEN';
+ELSE: 'ELSE';
+END: 'END';
 
 ID: [A-Z_] [A-Z_0-9]*;
 NUMBER: [0-9]+ ('.' [0-9]+)?;

@@ -7,6 +7,7 @@ import com.etldsl.types.TypeValues;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.function.Supplier;
 import java.util.stream.Collectors;
 import org.apache.hop.core.row.IValueMeta;
 import org.apache.hop.pipeline.transforms.janino.JaninoMeta;
@@ -19,6 +20,7 @@ final class HopExpressions {
     private final List<JaninoMetaFunction> functions = new ArrayList<>();
     private final List<String> columns;
     private final String temporaryPrefix;
+    private String guard;
 
     HopExpressions(List<String> columns) {
         this(columns, "__etl_expr_");
@@ -40,7 +42,7 @@ final class HopExpressions {
         var field = new JaninoMetaFunction();
         String name = temporaryPrefix + functions.size() + "_";
         field.setFieldName(name);
-        field.setFormula(formula);
+        field.setFormula(guard == null ? formula : "Boolean.TRUE.equals(" + guard + ") ? (" + formula + ") : null");
         field.setValueType(valueType(type));
         field.setValueLength(-1);
         field.setValuePrecision(-1);
@@ -56,7 +58,87 @@ final class HopExpressions {
                     cast.conversion() == Plan.Conversion.TRUNCATE, cast.format(), cast.label());
             case Plan.Unary unary -> unary(unary, expression(unary.operand()));
             case Plan.Binary binary -> binary(binary, expression(binary.left()), expression(binary.right()));
+            case Plan.Call call -> call(call);
+            case Plan.Case conditional -> conditional(conditional);
         };
+    }
+
+    private String guarded(String enabled, Supplier<String> calculation) {
+        String previous = guard;
+        guard = enabled;
+        try {
+            return calculation.get();
+        } finally {
+            guard = previous;
+        }
+    }
+
+    private String conditional(Plan.Case conditional) {
+        record Branch(String matches, String value) {}
+        var branches = new ArrayList<Branch>();
+        String remaining = guard;
+        for (var branch : conditional.branches()) {
+            String matches = guarded(remaining, () ->
+                    add(Type.BOOLEAN, "Boolean.valueOf(Boolean.TRUE.equals(" + expression(branch.condition()) + "))"));
+            branches.add(new Branch(matches, guarded(matches, () -> expression(branch.value()))));
+            remaining = guarded(remaining, () -> add(Type.BOOLEAN, "Boolean.valueOf(!Boolean.TRUE.equals(" + matches + "))"));
+        }
+        String result = guarded(remaining, () -> expression(conditional.otherwise()));
+        for (var branch : branches.reversed()) {
+            result = add(conditional.type(), "Boolean.TRUE.equals(" + branch.matches() + ") ? "
+                    + branch.value() + " : " + result);
+        }
+        return result;
+    }
+
+    private String call(Plan.Call call) {
+        if (call.function() == Plan.ScalarFunction.COALESCE) return coalesce(call);
+        var arguments = call.arguments().stream().map(this::expression).toList();
+        String text = arguments.getFirst();
+        if (call.function() == Plan.ScalarFunction.REPLACE) {
+            String target = arguments.get(1);
+            String replacement = arguments.get(2);
+            return add(Type.STRING, isNull(text, target) + " || " + replacement
+                    + " == null ? null : " + target + ".isEmpty() ? " + text + " : "
+                    + text + ".replace((CharSequence) " + target + ", (CharSequence) " + replacement + ")");
+        }
+        String operation = switch (call.function()) {
+            case TRIM -> ".replaceAll(" + string(TypeValues.EDGE_WHITESPACE) + ", \"\")";
+            case UPPER -> ".toUpperCase(java.util.Locale.ROOT)";
+            case LOWER -> ".toLowerCase(java.util.Locale.ROOT)";
+            default -> throw new IllegalStateException("Unexpected string function " + call.function());
+        };
+        return add(call.type(), text + " == null ? null : " + text + operation);
+    }
+
+    private String coalesce(Plan.Call call) {
+        var values = new ArrayList<String>();
+        String remaining = guard;
+        for (var arguments = call.arguments().iterator(); arguments.hasNext();) {
+            var argument = arguments.next();
+            String value = guarded(remaining, () -> expression(argument));
+            values.add(value);
+            if (arguments.hasNext()) {
+                remaining = guarded(remaining, () -> add(Type.BOOLEAN, "Boolean.valueOf(" + value + " == null)"));
+            }
+        }
+        String result = values.removeLast();
+        for (String value : values.reversed()) {
+            result = add(call.type(), value + " != null ? " + value + " : " + result);
+        }
+        return result;
+    }
+
+    String csvCell(String field) {
+        return add(Type.STRING, field + " == null ? null : \"\\\"\" + "
+                + field + ".replace(\"\\\"\", \"\\\"\\\"\") + \"\\\"\"");
+    }
+
+    void checkLookup(Plan.Lookup lookup, String count) {
+        String missing = lookup.unmatched() == Plan.Unmatched.FAIL
+                ? reject("Boolean", lookup.unmatchedError()) : "Boolean.TRUE";
+        add(Type.BOOLEAN, count + " == null ? " + missing + " : (" + count + " > 1L ? "
+                + reject("Boolean", lookup.duplicateError()) + " : Boolean.TRUE)");
     }
 
     String cast(String field, Type from, Type to) {
@@ -295,7 +377,7 @@ final class HopExpressions {
         };
     }
 
-    private String string(String value) {
+    static String string(String value) {
         // Encode code units so user data cannot alter the generated Java expression or Hop XML.
         return "new String(new char[]{" + value.chars().mapToObj(c -> "(char)" + c)
                 .collect(Collectors.joining(",")) + "})";

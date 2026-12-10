@@ -18,7 +18,7 @@ public record Plan(String name, List<Dataset> datasets, List<Output> outputs) {
     public record Endpoint(Format format, String location) {}
     public record Output(String dataset, Schema schema, Endpoint endpoint, Position position) {}
 
-    public sealed interface Dataset permits Source, Filter, Projection, Distinct, Join, Group {
+    public sealed interface Dataset permits Source, Filter, Projection, Distinct, Join, Lookup, Group {
         String name();
         Schema schema();
         Position position();
@@ -41,11 +41,40 @@ public record Plan(String name, List<Dataset> datasets, List<Output> outputs) {
     public record Distinct(String name, Schema schema, String input, Position position) implements Dataset {
         @Override public List<String> inputs() { return List.of(input); }
     }
-    public record Join(String name, Schema schema, String left, String right, List<JoinKey> keys, Position position)
+    public enum JoinKind { INNER, LEFT }
+    public record Join(String name, Schema schema, String left, String right, List<JoinKey> keys, JoinKind kind,
+                       Position position)
             implements Dataset {
         public Join { keys = List.copyOf(keys); }
         @Override public List<String> inputs() { return List.of(left, right); }
     }
+    public record Lookup(String name, Schema schema, String input, String reference, List<JoinKey> keys,
+                         List<LookupColumn> columns, Unmatched unmatched, LookupOrder order, Position position)
+            implements Dataset {
+        public Lookup {
+            keys = List.copyOf(keys);
+            columns = List.copyOf(columns);
+        }
+        @Override public List<String> inputs() { return List.of(input, reference); }
+
+        public String unmatchedError() {
+            return "LOOKUP '" + name + "': no match in '" + reference + "' for source keys " + sourceKeys() + ".";
+        }
+
+        public String duplicateError() {
+            String reason = order == null ? "multiple matching reference rows"
+                    : "multiple reference rows tied for FIRST BY '" + order.column() + "'";
+            return "LOOKUP '" + name + "': " + reason + " in '" + reference + "' for source keys " + sourceKeys() + ".";
+        }
+
+        private List<String> sourceKeys() {
+            return keys.stream().map(JoinKey::left).toList();
+        }
+    }
+    public enum Unmatched { KEEP, DROP, FAIL }
+    public record LookupColumn(String column, String alias) {}
+    /** A null order in Lookup means duplicate matches fail. FIRST BY puts null order values last. */
+    public record LookupOrder(String column, boolean descending) {}
     public record Group(String name, Schema schema, String input, List<String> keys,
                         List<Aggregate> aggregates, Position position) implements Dataset {
         public Group {
@@ -61,7 +90,7 @@ public record Plan(String name, List<Dataset> datasets, List<Output> outputs) {
     /** A null column means COUNT(*). */
     public record Aggregate(Function function, String column, String alias, Type type) {}
 
-    public sealed interface Expr permits Column, Literal, Binary, Unary, Cast {
+    public sealed interface Expr permits Column, Literal, Binary, Unary, Cast, Call, Case {
         Type type();
     }
     public record Column(String name, Type type) implements Expr {}
@@ -74,4 +103,14 @@ public record Plan(String name, List<Dataset> datasets, List<Output> outputs) {
             return "CAST from " + operand.type() + " to " + type + " at " + position;
         }
     }
+
+    public enum ScalarFunction { COALESCE, TRIM, UPPER, LOWER, REPLACE }
+    public record Call(ScalarFunction function, List<Expr> arguments, Type type) implements Expr {
+        public Call { arguments = List.copyOf(arguments); }
+    }
+
+    public record Case(List<When> branches, Expr otherwise, Type type) implements Expr {
+        public Case { branches = List.copyOf(branches); }
+    }
+    public record When(Expr condition, Expr value) {}
 }

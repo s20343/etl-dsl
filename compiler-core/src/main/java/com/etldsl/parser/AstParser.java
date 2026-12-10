@@ -150,7 +150,27 @@ public final class AstParser {
         }
 
         @Override public Ast.Join visitJoinOp(EtlDslParser.JoinOpContext ctx) {
-            return new Ast.Join(ctx.identifier(0).getText(), ctx.identifier(1).getText(), expression(ctx.expr()));
+            return new Ast.Join(ctx.identifier(0).getText(), ctx.identifier(1).getText(), expression(ctx.expr()),
+                    ctx.LEFT() != null);
+        }
+
+        @Override public Ast.Lookup visitLookupOp(EtlDslParser.LookupOpContext ctx) {
+            var keys = ctx.rename().stream().map(this::renaming).toList();
+            var columns = ctx.lookupColumn().stream().map(column -> {
+                var name = column.identifier(0).getText();
+                return new Ast.Renaming(name, column.AS() == null ? name : column.identifier(1).getText(), position(column));
+            }).toList();
+            var policies = ctx.lookupPolicy().stream().map(policy -> (Ast.LookupPolicy) visit(policy)).toList();
+            return new Ast.Lookup(ctx.identifier(0).getText(), ctx.identifier(1).getText(), keys, columns, policies);
+        }
+
+        @Override public Ast.Unmatched visitUnmatchedPolicy(EtlDslParser.UnmatchedPolicyContext ctx) {
+            return new Ast.Unmatched(keyword(ctx.action.getText()), position(ctx));
+        }
+
+        @Override public Ast.Duplicate visitDuplicatePolicy(EtlDslParser.DuplicatePolicyContext ctx) {
+            return new Ast.Duplicate(ctx.identifier() == null ? null : ctx.identifier().getText(),
+                    ctx.DESC() != null, position(ctx));
         }
 
         @Override public Ast.Group visitGroupOp(EtlDslParser.GroupOpContext ctx) {
@@ -211,6 +231,8 @@ public final class AstParser {
 
         @Override public Ast.Expr visitAtom(EtlDslParser.AtomContext ctx) {
             if (ctx.column() != null) return visitColumn(ctx.column());
+            if (ctx.call() != null) return visitCall(ctx.call());
+            if (ctx.caseExpr() != null) return visitCaseExpr(ctx.caseExpr());
             if (ctx.NUMBER() != null) return new Ast.Literal(Ast.LiteralKind.NUMBER, ctx.getText(), position(ctx));
             if (ctx.TEXT() != null) {
                 var kind = ctx.DATE() != null ? Ast.LiteralKind.DATE
@@ -224,6 +246,17 @@ public final class AstParser {
             var value = expression(ctx.expr());
             return ctx.CAST() == null ? value
                     : new Ast.Cast(value, type(ctx.type()), format(ctx.textFormat()), ctx.TRUNCATE() != null, position(ctx));
+        }
+
+        @Override public Ast.Call visitCall(EtlDslParser.CallContext ctx) {
+            return new Ast.Call(keyword(ctx.getStart().getText()), ctx.expr().stream().map(this::expression).toList(),
+                    position(ctx));
+        }
+
+        @Override public Ast.Case visitCaseExpr(EtlDslParser.CaseExprContext ctx) {
+            var branches = ctx.caseBranch().stream()
+                    .map(branch -> new Ast.When(expression(branch.expr(0)), expression(branch.expr(1)))).toList();
+            return new Ast.Case(branches, ctx.expr() == null ? null : expression(ctx.expr()), position(ctx));
         }
     }
 }

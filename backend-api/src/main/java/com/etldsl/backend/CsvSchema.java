@@ -5,23 +5,17 @@ import com.etldsl.types.Type;
 import com.etldsl.types.TypeValues;
 
 import java.io.IOException;
-import java.io.PushbackReader;
 import java.io.UncheckedIOException;
 import java.math.BigDecimal;
-import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.Locale;
 import java.util.Map;
 import java.util.regex.Pattern;
-import org.apache.commons.csv.CSVFormat;
-import org.apache.commons.csv.DuplicateHeaderMode;
 
 /** Infers column types with a streaming pass over the CSV, independent of the execution engine. */
 final class CsvSchema {
-    private static final CSVFormat CSV = CSVFormat.DEFAULT.builder().setHeader().setSkipHeaderRecord(true)
-            .setDuplicateHeaderMode(DuplicateHeaderMode.DISALLOW).get();
     private static final Pattern IDENTIFIER = Pattern.compile("[A-Za-z_][A-Za-z_0-9]*");
     private static final Pattern NUMBER = Pattern.compile("[+-]?(?:0|[1-9][0-9]*)(?:\\.[0-9]+)?");
     private static final Pattern DATE = Pattern.compile(TypeValues.DATE_TEXT);
@@ -34,34 +28,26 @@ final class CsvSchema {
     private CsvSchema() {}
 
     static Schema infer(Path path, Map<String, Type> overrides) throws IOException {
-        if (!Files.isRegularFile(path)) throw new IOException("CSV input does not exist: " + path);
-        try (var reader = new PushbackReader(Files.newBufferedReader(path))) {
-            int first = reader.read();
-            if (first != -1 && first != '\uFEFF') reader.unread(first);
-            try (var parser = CSV.parse(reader)) {
-                var names = parser.getHeaderNames();
-                if (names.isEmpty()) throw new IOException("CSV has no header: " + path);
-                var seen = new HashSet<String>();
-                for (String name : names) {
-                    if (!IDENTIFIER.matcher(name).matches()) {
-                        throw new IOException("Invalid CSV column name '" + name + "' in " + path + ".");
-                    }
-                    if (!seen.add(name.toLowerCase(Locale.ROOT))) {
-                        throw new IOException("Duplicate CSV column '" + name + "' in " + path + ".");
-                    }
+        try (var rows = new CsvRecords(path)) {
+            var names = rows.header();
+            if (names.isEmpty()) throw new IOException("CSV has no header: " + path);
+            var seen = new HashSet<String>();
+            for (String name : names) {
+                if (!IDENTIFIER.matcher(name).matches()) {
+                    throw new IOException("Invalid CSV column name '" + name + "' in " + path + ".");
                 }
-                var columns = names.stream().map(name -> new Column(overrides.get(name))).toList();
-                for (var row : parser) {
-                    if (row.size() != names.size()) {
-                        throw new IOException("CSV record " + row.getRecordNumber() + " in " + path + " has "
-                                + row.size() + " columns; expected " + names.size() + ".");
-                    }
-                    for (int i = 0; i < columns.size(); i++) columns.get(i).observe(row.get(i));
+                if (!seen.add(name.toLowerCase(Locale.ROOT))) {
+                    throw new IOException("Duplicate CSV column '" + name + "' in " + path + ".");
                 }
-                var fields = new ArrayList<Schema.Field>();
-                for (int i = 0; i < names.size(); i++) fields.add(new Schema.Field(names.get(i), columns.get(i).type()));
-                return new Schema(fields);
             }
+            var columns = names.stream().map(name -> new Column(overrides.get(name))).toList();
+            while (rows.hasNext()) {
+                var row = rows.next();
+                for (int i = 0; i < columns.size(); i++) columns.get(i).observe(row[i]);
+            }
+            var fields = new ArrayList<Schema.Field>();
+            for (int i = 0; i < names.size(); i++) fields.add(new Schema.Field(names.get(i), columns.get(i).type()));
+            return new Schema(fields);
         } catch (IllegalArgumentException | UncheckedIOException failure) {
             throw new IOException("Invalid CSV " + path + ". " + failure.getMessage(), failure);
         }
@@ -83,7 +69,7 @@ final class CsvSchema {
         }
 
         void observe(String text) {
-            if (override != null || kind == Kind.TEXT || text.isEmpty()) return;
+            if (override != null || kind == Kind.TEXT || text == null) return;
             var observed = classify(text);
             if (kind != Kind.EMPTY && kind != observed) {
                 kind = Kind.TEXT;

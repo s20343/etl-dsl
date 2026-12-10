@@ -1,6 +1,6 @@
 # ETL DSL implementation progress
 
-Updated 9 December 2026.
+Updated 10 December 2026.
 
 ## Milestones
 
@@ -59,16 +59,59 @@ All 16 Batch 1 tests were rerun successfully with Docker PostgreSQL before Batch
 | Tests | Updated `EtlCompilerTest.java` and `PipelineIT.java`. |
 | Examples and docs | Added `schema-inference.etl`, `postgres-mapping.etl`, and `inferred-sales.csv`. Updated `README.md` and `PROGRESS.md`. |
 
+## Milestone 3 Batch 1 expression and data manipulation
+
+| Item | Implementation |
+| --- | --- |
+| TRN-04 | Retained the existing `IS NULL` and `IS NOT NULL` predicates and added typed, left-to-right `COALESCE`. Existing three-valued logic and null filter behavior apply to the new expressions. |
+| TRN-05 | `TRIM`, `UPPER`, `LOWER`, and literal `REPLACE` operate on Unicode strings, validate argument types and propagate nulls. `TRIM` preserves an input bound. Case conversion and replacement return unbounded `STRING`. |
+| TRN-06 | Searched `CASE WHEN … THEN … [ELSE …] END` accepts multiple Boolean conditions and nested expressions. Branches use a lossless common type. A missing `ELSE` returns null. |
+
+| Milestone 3 Batch 1 files | Changes |
+| --- | --- |
+| Compiler | Modified `EtlDsl.g4`, `Ast.java`, `AstParser.java`, `EtlCompiler.java`, `Plan.java`, and `TypeValues.java`. |
+| Execution | Modified `HopExpressions.java`, `HopPipelineBuilder.java`, and `SparkBackend.java`. |
+| Tests | Updated `EtlCompilerTest.java` and `PipelineIT.java`. |
+| Examples and documentation | Added `examples/data-manipulation.etl` and `examples/guarded-conversions.etl`, using existing CSV fixtures. Updated `README.md` and `PROGRESS.md`. |
+
+## NULL and empty string revision
+
+- The initial implementation documented a single representation for empty strings and missing values. Both engines normalized connector input and the compiler normalized the empty string literal. CSV output and the original comparators used the same representation for both values. Hop's default value metadata also considers an empty string null. Milestone 3 string functions extended the old convention to their results.
+- The compiler now keeps empty literals as strings. Hop enables `HOP_EMPTY_STRING_DIFFERS_FROM_NULL` and Spark keeps empty strings as native string values. JDBC reads preserve the values returned by PostgreSQL. String functions leave empty results intact, and explicit expressions can convert empty text to NULL.
+- The UTF-8 CSV connector interprets a bare empty field as NULL and a quoted empty field as empty text. Both readers and schema inference share the streaming Commons CSV configuration. Hop streams parsed records through its native Java Class transform and writes quoted cells through Text File Output. Spark streams parsed records into a DataFrame and writes formatted CSV records through its text writer. This preserves blank single-column records and line breaks inside quoted fields.
+- The standalone Hop export includes the CSV reader jar and uses the Commons CSV library bundled with Hop 2.20.0. The Python comparator uses quote-aware parsing and requires Python 3.13 or later. CSV consumers must preserve quotes and blank one-column records to round-trip the distinction.
+- Standalone Hop 2.20.0 ran the exported `NullAndEmpty.hpl` with the reader jar on its classpath. All five CSV outputs matched the Spark CLI run. Two Python comparator tests passed, and the CLI reported a mismatch when an unquoted NULL was changed to a quoted empty string.
+- The final `mvn clean verify` on 10 December 2026 with `ETL_VERIFY_PG=1` passed in 12 minutes 30 seconds. All 36 tests passed with zero failures, errors, or skips. This included 13 compiler tests, two backend smoke tests, and 21 integration tests. The PostgreSQL cases ran against a disposable PostgreSQL 17.7 server, which stopped after the run.
+- Both backends passed regression checks for empty literals, string functions, filtering, mapping, joins, grouping, distinct, aggregates, CSV round trips, and PostgreSQL reads and writes. The checks included empty-search `REPLACE` on Unicode text and insertion of empty text into a `NOT NULL` column.
+
+## Milestone 3 Batch 2 data integration and lookup
+
+| Item | Implementation |
+| --- | --- |
+| TRN-02 | `LEFT JOIN` preserves all left rows, including NULL keys, and supplies NULL right-side values when unmatched. Composite keys reuse lossless conversion and duplicate matches retain their multiplicity. Plain `JOIN` remains an inner equijoin. |
+| TRN-01 | `LOOKUP source WITH reference ON (source_key TO reference_key, ...) RETURN column AS alias, ...` appends selected reference columns. The compiler checks the keys, source columns, reference columns, aliases, and name conflicts. |
+| TRN-03 | Unmatched lookup rows default to `KEEP` and can use `DROP` or `FAIL`. Duplicate matching rows default to `FAIL`. `FIRST BY` selects by an explicitly chosen numeric or temporal rank, with NULLs last and an error for a tie at the winning rank. |
+
+The typed plan records the join kind and lookup policies. Both engines reduce the reference dataset to at most one candidate per normalized key before matching. Hop uses native sorts, Group By, Merge Join, and checked expressions. Spark uses DataFrame aggregation, a ranking window when requested, and a checked join result. The match count identifies both duplicate candidates and unmatched source rows, even when every returned column is NULL.
+
+| Batch 2 files | Changes |
+| --- | --- |
+| Compiler and CLI | Updated `EtlDsl.g4`, `Ast.java`, `Plan.java`, `AstParser.java`, `EtlCompiler.java`, and `Etl.java`. |
+| Execution and tests | Updated `HopPipelineBuilder.java`, `HopExpressions.java`, `SparkBackend.java`, `EtlCompilerTest.java`, and `PipelineIT.java`. |
+| Examples and docs | Added `left-join.etl`, `lookup.etl`, `lookup-drop.etl`, `lookup-fail-unmatched.etl`, `lookup-fail-duplicate.etl`, `lookup-orders.csv`, and `lookup-accounts.csv`. Updated `README.md` and `PROGRESS.md`. |
+
 ## Supported operations
 
 | Operation | Apache Hop | Apache Spark |
 | --- | --- | --- |
-| CSV input and output | CSV Input and Text File Output | DataFrame CSV reader and writer |
+| CSV input and output | Streaming CSV input in User Defined Java Class and Text File Output | Streaming CSV input into DataFrames and DataFrame text writer |
 | PostgreSQL input and append | Table Input and Table Output | DataFrame JDBC reader and writer |
 | Filter and logical/comparison expressions | Java Filter and User Defined Java Expression | DataFrame filter and column expressions |
 | Select, map, rename, arithmetic, and cast | Select Values and User Defined Java Expression | DataFrame projections and column expressions |
+| NULL, string functions, and CASE | Guarded User Defined Java Expression formulas | DataFrame expressions and Unicode case conversion |
 | Distinct | Sort Rows and Unique Rows | DataFrame distinct |
-| Inner equijoin | Per-side null-key filter and sort, then Merge Join | DataFrame inner join |
+| Inner and left equijoin | Sort and Merge Join, with NULL keys filtered on the matching side | DataFrame inner and left joins |
+| Lookup and match policies | Group By and Merge Join with checked expressions | DataFrame aggregation, ranking window, and checked joins |
 | Group By, SUM, COUNT, AVG | Sort Rows for grouped input, Group By, and scalar decimal rounding | DataFrame aggregations with scalar decimal rounding |
 
 ## Technical decisions
@@ -80,6 +123,7 @@ All 16 Batch 1 tests were rerun successfully with Docker PostgreSQL before Batch
 - Spark uses exact decimal scalar operations and native `SUM` over two bounded base-10 parts. This prevents intermediate overflow on groups where large positive and negative values cancel. Typed sources and calculated projections are materialized with Spark's memory-and-disk cache so downstream pruning cannot bypass checks on those fields.
 - The Batch 2 IR carries a validated format descriptor and the conversion mode. Spark runs checked scalar conversions inside DataFrame expressions. Hop embeds self-contained JDK expressions in exported pipelines. Both use the same validated format patterns, separator rules, and error labels.
 - Checked casts follow pipeline stage order. Spark materializes the stages around explicit casts so Catalyst cannot move a check across a filter. Boolean expressions containing explicit casts evaluate both operands on rows that reach the stage.
+- `COALESCE` and `CASE` reuse the lossless common-type rules and record implicit conversions in the typed plan. Hop uses guards in its native expression transform so inactive branches can be skipped inside exported pipelines. Spark lowers conditional expressions into DataFrame columns. Both apply Unicode whitespace rules and use Java's root locale for case conversion.
 - The compiler accepts a source schema resolver for inferred inputs. The CLI supplies the shared CSV and JDBC implementation. The compiler checks downstream expressions against the resolved fields before either execution engine loads.
 - PostgreSQL destination validation lives in the shared backend API. Explicit mapping and safe widening reuse typed projections. The adapters apply live target bounds with their existing expression transforms and retain the original table writers.
 - CSV paths are relative to the source file before compiling. Hop exports resolved paths and a native project directory. PostgreSQL metadata uses environment variable references. The demonstration uses append to pre-created tables.
@@ -97,7 +141,20 @@ All 16 Batch 1 tests were rerun successfully with Docker PostgreSQL before Batch
 | PostgreSQL and JDBC | 17.7 and 42.7.14 |
 | Picocli | 4.7.7 |
 | JUnit Jupiter | 5.12.2 |
-| Commons CSV, for inference and integration assertions | 1.14.1 |
+| Commons CSV, for input, inference, and integration assertions | 1.14.1 |
+
+## Milestone 3 Batch 2 verification
+
+- The focused LEFT JOIN test passed on both backends. It covered lossless integral widening, composite keys, duplicate matches, empty text, NULL keys, and an empty reference dataset.
+- Both focused LOOKUP tests passed on Hop and Spark. They covered default policies, explicit aliases, ranked selection in both directions, a matched row with NULL returned values, unmatched duplicate reference keys, and failures for unmatched rows, duplicate matches, and tied winning ranks. A downstream filter could not hide a lookup policy error.
+- Standalone Hop 2.20.0 ran the exported `LookupAccounts.hpl` with its CSV reader jar and produced the expected eight rows.
+- The final `mvn clean verify` on 10 December 2026 with `ETL_VERIFY_PG=1` passed in 9 minutes 28 seconds. All 41 tests passed with zero failures, errors, or skips. This included 15 compiler tests, two backend smoke tests, and 24 integration tests. The disposable PostgreSQL 17.7 server stopped after verification.
+
+## Milestone 3 Batch 1 verification
+
+- The final `mvn clean verify` with `ETL_VERIFY_PG=1` passed on Windows with Java 21 in 8 minutes 26 seconds. All 33 tests passed, with 13 compiler tests, two native framework smoke tests, and 18 CLI integration tests. There were zero failures, errors, or skips. The disposable PostgreSQL 17.7 instance used for the suite stopped afterward.
+- Tests checked lossless branch types, incompatible arguments, contextual identifiers, Unicode whitespace and case conversion, literal replacements, and NULL values. Hop and Spark both skipped unused branches and reported checked casts reached during evaluation. The tests also compared both example pipelines against their expected rows.
+- Both examples validated from the PowerShell launcher and exported as `DataManipulation.hpl` and `GuardedConversions.hpl`.
 
 ## Batch 3 and 4 verification
 

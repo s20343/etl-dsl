@@ -91,7 +91,10 @@ public final class Etl implements Runnable {
                     case Plan.Filter filter -> "FILTER " + filter.predicate();
                     case Plan.Projection projection -> "PROJECT " + projection.selections();
                     case Plan.Distinct ignored -> "DISTINCT";
-                    case Plan.Join join -> "INNER JOIN " + join.keys();
+                    case Plan.Join join -> join.kind() + " JOIN " + join.keys();
+                    case Plan.Lookup lookup -> "LOOKUP " + lookup.keys() + " RETURN " + lookup.columns()
+                            + " ON UNMATCHED " + lookup.unmatched() + " ON DUPLICATE " + (lookup.order() == null ? "FAIL"
+                            : "FIRST BY " + lookup.order().column() + (lookup.order().descending() ? " DESC" : " ASC"));
                     case Plan.Group group -> "GROUP " + group.keys() + " " + group.aggregates();
                 };
                 out.printf("  %s <- %s %s%n    %s%n", dataset.name(), dataset.inputs(), operator, dataset.schema().fields());

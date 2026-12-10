@@ -64,18 +64,8 @@ public record ExecutionContext(Path sourceDirectory, Path artifactDirectory, PgS
     }
 
     private void checkHeader(Path path, List<String> expected) throws IOException {
-        if (!Files.isRegularFile(path)) throw new IOException("CSV input does not exist: " + path);
-        // The grammar only permits identifier characters in column names, so the header
-        // can contain neither embedded commas nor embedded newlines.
-        try (var reader = Files.newBufferedReader(path)) {
-            var header = reader.readLine();
-            if (header != null && header.startsWith("\uFEFF")) header = header.substring(1);
-            var actual = header == null ? List.of() : java.util.Arrays.stream(header.split(",", -1))
-                    .map(name -> name.matches("\"[A-Za-z_][A-Za-z0-9_]*\"") ? name.substring(1, name.length() - 1) : name)
-                    .toList();
-            if (!expected.equals(actual)) {
-                throw new IOException("CSV header for " + path + " must be " + expected + ", got " + actual + ".");
-            }
+        try (var records = new CsvRecords(path, expected)) {
+            // Validate the header before running either backend.
         }
     }
 

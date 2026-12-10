@@ -1,0 +1,15 @@
+PIPELINE GuardedConversions
+SOURCE invoices FROM CSV "../datasets/localized-invoices.csv"
+SCHEMA (invoice_id INTEGER, business_date STRING, booked_at STRING,
+    local_amount STRING, units_text STRING, english_total STRING)
+
+TRANSFORM typed AS SELECT invoices COLUMNS invoice_id,
+    CASE
+        WHEN units_text IS NULL THEN 0
+        WHEN invoice_id = 101 THEN CAST(units_text AS LONG FORMAT "en-US")
+        ELSE CAST(units_text AS LONG)
+    END AS units,
+    COALESCE(CAST(english_total AS DECIMAL(18,2) FORMAT "en-US"),
+        CAST(local_amount AS DECIMAL(18,2) FORMAT "de-DE"), 0.00) AS amount
+
+OUTPUT typed TO CSV "../output/guarded-conversions.csv"

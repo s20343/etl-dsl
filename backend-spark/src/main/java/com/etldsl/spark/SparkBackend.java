@@ -3,6 +3,7 @@ package com.etldsl.spark;
 import static org.apache.spark.sql.functions.*;
 
 import com.etldsl.backend.Backend;
+import com.etldsl.backend.CsvRecords;
 import com.etldsl.backend.ExecutionContext;
 import com.etldsl.backend.PgSettings;
 import com.etldsl.ir.Plan;
@@ -11,27 +12,39 @@ import com.etldsl.types.Type;
 import com.etldsl.types.TypeValues;
 
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.math.BigDecimal;
 import java.math.BigInteger;
 import java.math.RoundingMode;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Comparator;
 import java.util.HashMap;
+import java.util.Iterator;
+import java.util.List;
+import java.util.Locale;
 import java.util.Map;
+import java.util.function.Predicate;
+import org.apache.spark.TaskContext;
+import org.apache.spark.api.java.JavaSparkContext;
 import org.apache.spark.sql.Column;
 import org.apache.spark.sql.Dataset;
 import org.apache.spark.sql.Row;
+import org.apache.spark.sql.RowFactory;
 import org.apache.spark.sql.SaveMode;
 import org.apache.spark.sql.SparkSession;
 import org.apache.spark.sql.api.java.UDF1;
 import org.apache.spark.sql.api.java.UDF2;
+import org.apache.spark.sql.expressions.Window;
 import org.apache.spark.sql.types.DataType;
 import org.apache.spark.sql.types.DataTypes;
 import org.apache.spark.sql.types.DecimalType;
 import org.apache.spark.storage.StorageLevel;
+import org.apache.spark.util.TaskCompletionListener;
 
 public final class SparkBackend implements Backend {
     private static final BigInteger SUM_BASE = BigInteger.TEN.pow(19);
@@ -50,8 +63,7 @@ public final class SparkBackend implements Backend {
                 .config("spark.sql.caseSensitive", "true")
                 .config("spark.sql.session.timeZone", "UTC")
                 .config("spark.sql.shuffle.partitions", "4")
-                .config("spark.sql.decimalOperations.allowPrecisionLoss", "false")
-                .config("spark.sql.csv.parser.columnPruning.enabled", "false");
+                .config("spark.sql.decimalOperations.allowPrecisionLoss", "false");
         if (System.getProperty("os.name").startsWith("Windows")) {
             builder.config("spark.hadoop.fs.file.impl", WindowsLocalFileSystem.class.getName());
         }
@@ -71,7 +83,7 @@ public final class SparkBackend implements Backend {
                 var translated = translate(dataset, datasets, spark, context);
                 // Force the checks on declared inputs and calculated columns before Catalyst
                 // can discard them in a downstream projection or filter.
-                if (checkedCast || dataset instanceof Plan.Source || dataset instanceof Plan.Group
+                if (checkedCast || dataset instanceof Plan.Source || dataset instanceof Plan.Group || dataset instanceof Plan.Lookup
                         || dataset instanceof Plan.Projection p && p.selections().stream()
                                 .anyMatch(selection -> !(selection.expression() instanceof Plan.Column))) {
                     materialize(translated);
@@ -98,10 +110,22 @@ public final class SparkBackend implements Backend {
     }
 
     private boolean hasExplicitCast(Plan.Expr expression) {
+        return contains(expression, this::isExplicitCast);
+    }
+
+    private boolean isExplicitCast(Plan.Expr expression) {
+        return expression instanceof Plan.Cast cast && cast.conversion() != Plan.Conversion.IMPLICIT;
+    }
+
+    private boolean contains(Plan.Expr expression, Predicate<Plan.Expr> matches) {
+        if (matches.test(expression)) return true;
         return switch (expression) {
-            case Plan.Cast cast -> cast.conversion() != Plan.Conversion.IMPLICIT || hasExplicitCast(cast.operand());
-            case Plan.Binary binary -> hasExplicitCast(binary.left()) || hasExplicitCast(binary.right());
-            case Plan.Unary unary -> hasExplicitCast(unary.operand());
+            case Plan.Cast cast -> contains(cast.operand(), matches);
+            case Plan.Binary binary -> contains(binary.left(), matches) || contains(binary.right(), matches);
+            case Plan.Unary unary -> contains(unary.operand(), matches);
+            case Plan.Call call -> call.arguments().stream().anyMatch(argument -> contains(argument, matches));
+            case Plan.Case conditional -> contains(conditional.otherwise(), matches) || conditional.branches().stream()
+                    .anyMatch(branch -> contains(branch.condition(), matches) || contains(branch.value(), matches));
             default -> false;
         };
     }
@@ -116,6 +140,7 @@ public final class SparkBackend implements Backend {
                             .toArray(Column[]::new));
             case Plan.Distinct distinct -> datasets.get(distinct.input()).distinct();
             case Plan.Join join -> join(join, datasets.get(join.left()), datasets.get(join.right()));
+            case Plan.Lookup lookup -> lookup(lookup, datasets.get(lookup.input()), datasets.get(lookup.reference()));
             case Plan.Group group -> group(group, datasets.get(group.input()));
         };
     }
@@ -124,13 +149,13 @@ public final class SparkBackend implements Backend {
         if (source.endpoint().format() == Plan.Format.CSV) {
             var fields = source.schema().fields().stream()
                     .map(f -> DataTypes.createStructField(f.name(), DataTypes.StringType, true)).toList();
-            var raw = spark.read().schema(DataTypes.createStructType(fields))
-                    .option("header", true).option("enforceSchema", false).option("mode", "FAILFAST")
-                    .option("encoding", "UTF-8").option("quote", "\"").option("escape", "\"")
-                    .option("multiLine", true).option("unescapedQuoteHandling", "RAISE_ERROR")
-                    .csv(context.csvPath(source.endpoint()).toUri().toString());
+            var header = source.schema().names();
+            var paths = JavaSparkContext.fromSparkContext(spark.sparkContext())
+                    .parallelize(List.of(context.csvPath(source.endpoint()).toString()), 1);
+            var rows = paths.mapPartitions(pathsInPartition -> readCsvRows(pathsInPartition.next(), header));
+            var raw = spark.createDataFrame(rows, DataTypes.createStructType(fields));
             return raw.select(source.schema().fields().stream().map(f ->
-                    cast(nullif(col(f.name()), lit("")), Type.STRING, f.type(), false,
+                    cast(col(f.name()), Type.STRING, f.type(), false,
                             source.formats().get(f.name()), source.name() + "." + f.name())
                             .alias(f.name())).toArray(Column[]::new));
         }
@@ -139,7 +164,7 @@ public final class SparkBackend implements Backend {
         return raw.select(source.schema().fields().stream().map(f -> {
             var value = col(f.name());
             if (PgSettings.readsAsText(f.type())) {
-                value = cast(nullif(value, lit("")), Type.STRING, f.type(), false, null, source.name() + "." + f.name());
+                value = cast(value, Type.STRING, f.type(), false, null, source.name() + "." + f.name());
             } else {
                 value = value.cast(type(f.type()));
             }
@@ -147,19 +172,84 @@ public final class SparkBackend implements Backend {
         }).toArray(Column[]::new));
     }
 
+    private static Iterator<Row> readCsvRows(String path, List<String> header) throws IOException {
+        var records = new CsvRecords(Path.of(path), header);
+        TaskContext.get().addTaskCompletionListener((TaskCompletionListener) context -> {
+            try {
+                records.close();
+            } catch (IOException failure) {
+                throw new UncheckedIOException(failure);
+            }
+        });
+        return new Iterator<>() {
+            @Override public boolean hasNext() { return records.hasNext(); }
+            @Override public Row next() { return RowFactory.create((Object[]) records.next()); }
+        };
+    }
+
     private Dataset<Row> join(Plan.Join join, Dataset<Row> left, Dataset<Row> right) {
-        left = left.alias("left_input");
-        right = right.alias("right_input");
-        Column condition = lit(true);
-        for (var key : join.keys()) {
-            DataType keyType = type(key.type());
-            condition = condition.and(left.col(key.left()).cast(keyType).equalTo(right.col(key.right()).cast(keyType)));
-        }
         var selected = new Column[join.schema().fields().size()];
         int index = 0;
-        for (var field : left.columns()) selected[index] = left.col(field).alias(join.schema().fields().get(index++).name());
-        for (var field : right.columns()) selected[index] = right.col(field).alias(join.schema().fields().get(index++).name());
-        return left.join(right, condition, "inner").select(selected);
+        for (var field : left.columns()) selected[index] = col("left_input." + field).alias(join.schema().fields().get(index++).name());
+        for (var field : right.columns()) selected[index] = col("right_input." + field).alias(join.schema().fields().get(index++).name());
+        return joinRows(left, right, join.keys(), join.kind() == Plan.JoinKind.LEFT).select(selected);
+    }
+
+    private Dataset<Row> joinRows(Dataset<Row> left, Dataset<Row> right, List<Plan.JoinKey> keys, boolean keepUnmatched) {
+        Column condition = lit(true);
+        for (var key : keys) {
+            DataType keyType = type(key.type());
+            condition = condition.and(col("left_input." + key.left()).cast(keyType)
+                    .equalTo(col("right_input." + key.right()).cast(keyType)));
+        }
+        return left.alias("left_input").join(right.alias("right_input"), condition, keepUnmatched ? "left_outer" : "inner");
+    }
+
+    private Dataset<Row> lookup(Plan.Lookup lookup, Dataset<Row> source, Dataset<Row> reference) {
+        var keys = new ArrayList<Plan.JoinKey>();
+        var keyColumns = new ArrayList<Column>();
+        var normalized = new ArrayList<Column>();
+        Column nonNullKeys = lit(true);
+        for (var key : lookup.keys()) {
+            String name = "lookup_key_" + keys.size();
+            keys.add(new Plan.JoinKey(key.left(), name, key.type()));
+            keyColumns.add(col(name));
+            normalized.add(col(key.right()).cast(type(key.type())).alias(name));
+            nonNullKeys = nonNullKeys.and(col(name).isNotNull());
+        }
+        var specs = new ArrayList<Column>();
+        specs.add(count(lit(1)).alias("lookup_matches"));
+        var selected = new ArrayList<Column>();
+        for (var field : source.columns()) selected.add(col("left_input." + field));
+        for (int i = 0; i < lookup.columns().size(); i++) {
+            var column = lookup.columns().get(i);
+            String name = "lookup_value_" + i;
+            normalized.add(col(column.column()).alias(name));
+            specs.add(first(col(name), false).alias(name));
+            selected.add(col("right_input." + name).alias(column.alias()));
+        }
+        var grouping = new ArrayList<>(keyColumns);
+        if (lookup.order() != null) {
+            normalized.add(col(lookup.order().column()).alias("lookup_order"));
+            grouping.add(col("lookup_order"));
+        }
+        var candidates = reference.select(normalized.toArray(Column[]::new)).filter(nonNullKeys)
+                .groupBy(grouping.toArray(Column[]::new))
+                .agg(specs.getFirst(), specs.subList(1, specs.size()).toArray(Column[]::new));
+        if (lookup.order() != null) {
+            var order = col("lookup_order");
+            var ranking = Window.partitionBy(keyColumns.toArray(Column[]::new))
+                    .orderBy(lookup.order().descending() ? order.desc_nulls_last() : order.asc_nulls_last());
+            candidates = candidates.withColumn("lookup_rank", row_number().over(ranking)).filter(col("lookup_rank").equalTo(1));
+        }
+        var joined = joinRows(source, candidates, keys, lookup.unmatched() != Plan.Unmatched.DROP);
+        var matches = col("right_input.lookup_matches");
+        var valid = when(matches.gt(1), raise_error(lit(lookup.duplicateError())).cast(DataTypes.BooleanType));
+        if (lookup.unmatched() == Plan.Unmatched.FAIL) {
+            valid = valid.when(matches.isNull(), raise_error(lit(lookup.unmatchedError())).cast(DataTypes.BooleanType));
+        }
+        // Check only joined rows. Catalyst can otherwise push the duplicate check into the reference input.
+        return joined.filter(observablePredicate(valid.otherwise(true))).select(selected.toArray(Column[]::new));
     }
 
     private Dataset<Row> group(Plan.Group group, Dataset<Row> input) {
@@ -227,6 +317,47 @@ public final class SparkBackend implements Backend {
                 };
             }
             case Plan.Binary binary -> binary(binary);
+            case Plan.Call call -> call(call);
+            case Plan.Case conditional -> conditional(conditional);
+        };
+    }
+
+    private Column conditional(Plan.Case conditional) {
+        var first = conditional.branches().getFirst();
+        var result = when(whenCondition(first.condition()), expression(first.value()));
+        for (var branch : conditional.branches().subList(1, conditional.branches().size())) {
+            result = result.when(whenCondition(branch.condition()), expression(branch.value()));
+        }
+        return result.otherwise(expression(conditional.otherwise()));
+    }
+
+    private Column whenCondition(Plan.Expr condition) {
+        var predicate = expression(condition);
+        boolean checked = contains(condition, part -> isExplicitCast(part)
+                || part instanceof Plan.Binary binary && binary.type().numeric()
+                || part instanceof Plan.Unary unary && unary.operator().equals("-") && unary.type().equals(Type.LONG));
+        if (!checked) return predicate;
+        // Catalyst may discard a deterministic WHEN whose result equals the fallback.
+        // Keep checked conditions observable while leaving branch selection to Spark.
+        return observablePredicate(predicate);
+    }
+
+    private Column observablePredicate(Column predicate) {
+        return udf((UDF1<Boolean, Boolean>) value -> value, DataTypes.BooleanType)
+                .asNondeterministic().apply(predicate);
+    }
+
+    private Column call(Plan.Call call) {
+        var arguments = call.arguments().stream().map(this::expression).toArray(Column[]::new);
+        if (call.function() == Plan.ScalarFunction.COALESCE) return coalesce(arguments);
+        return switch (call.function()) {
+            case TRIM -> regexp_replace(arguments[0], TypeValues.EDGE_WHITESPACE, "");
+            case REPLACE -> replace(arguments[0], arguments[1], arguments[2]);
+            case UPPER -> udf((UDF1<String, String>) text -> text == null ? null : text.toUpperCase(Locale.ROOT),
+                    DataTypes.StringType).apply(arguments[0]);
+            case LOWER -> udf((UDF1<String, String>) text -> text == null ? null : text.toLowerCase(Locale.ROOT),
+                    DataTypes.StringType).apply(arguments[0]);
+            default -> throw new IllegalStateException("Unexpected string function " + call.function());
         };
     }
 
@@ -417,15 +548,24 @@ public final class SparkBackend implements Backend {
         var work = Files.createTempDirectory(destination.getParent(), ".etl-spark-");
         try {
             var parts = work.resolve("parts");
-            data.coalesce(1).write().option("header", true).option("encoding", "UTF-8")
-                    .option("escape", "\"").option("emptyValue", "").option("nullValue", "")
-                    .option("ignoreLeadingWhiteSpace", false).option("ignoreTrailingWhiteSpace", false)
-                    .csv(parts.toUri().toString());
+            // Spark's CSV writer can normalize line breaks inside a field and drop a single NULL cell.
+            // Emit complete records through the text writer, including a blank record for a one-column NULL.
+            var cells = Arrays.stream(data.columns()).map(name -> {
+                var value = col(name).cast(DataTypes.StringType);
+                return when(value.isNull(), lit(""))
+                        .otherwise(concat(lit("\""), replace(value, lit("\""), lit("\"\"")), lit("\"")));
+            }).toArray(Column[]::new);
+            data.select(concat_ws(",", cells)).coalesce(1).write().option("lineSep", "\n").text(parts.toUri().toString());
+            var staged = work.resolve("result.csv");
             try (var files = Files.list(parts)) {
                 var part = files.filter(path -> path.getFileName().toString().startsWith("part-"))
-                        .findFirst().orElseThrow(() -> new IOException("Spark produced no CSV part file."));
-                Files.move(part, destination, StandardCopyOption.REPLACE_EXISTING);
+                        .findFirst().orElseThrow(() -> new IOException("Spark produced no CSV rows file."));
+                try (var output = Files.newOutputStream(staged)) {
+                    output.write((String.join(",", data.columns()) + "\n").getBytes(StandardCharsets.UTF_8));
+                    Files.copy(part, output);
+                }
             }
+            Files.move(staged, destination, StandardCopyOption.REPLACE_EXISTING);
         } finally {
             try (var files = Files.walk(work)) {
                 for (var path : files.sorted(Comparator.reverseOrder()).toList()) Files.deleteIfExists(path);

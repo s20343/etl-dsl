@@ -17,8 +17,6 @@ import org.apache.hop.pipeline.PipelineHopMeta;
 import org.apache.hop.pipeline.PipelineMeta;
 import org.apache.hop.pipeline.transform.ITransformMeta;
 import org.apache.hop.pipeline.transform.TransformMeta;
-import org.apache.hop.pipeline.transforms.csvinput.CsvInputField;
-import org.apache.hop.pipeline.transforms.csvinput.CsvInputMeta;
 import org.apache.hop.pipeline.transforms.groupby.Aggregation;
 import org.apache.hop.pipeline.transforms.groupby.GroupByMeta;
 import org.apache.hop.pipeline.transforms.groupby.GroupingField;
@@ -36,8 +34,11 @@ import org.apache.hop.pipeline.transforms.tableoutput.TableOutputMeta;
 import org.apache.hop.pipeline.transforms.textfileoutput.TextFileOutputMeta;
 import org.apache.hop.pipeline.transforms.uniquerows.UniqueField;
 import org.apache.hop.pipeline.transforms.uniquerows.UniqueRowsMeta;
+import org.apache.hop.pipeline.transforms.userdefinedjavaclass.UserDefinedJavaClassDef;
+import org.apache.hop.pipeline.transforms.userdefinedjavaclass.UserDefinedJavaClassMeta;
 
 final class HopPipelineBuilder {
+    private static final String LOOKUP_MATCHES = "__etl_lookup_matches_";
     private final Plan plan;
     private final ExecutionContext context;
     private final Map<String, Map<String, PgSettings.Checks>> postgresChecks;
@@ -73,6 +74,7 @@ final class HopPipelineBuilder {
             case Plan.Projection projection -> projection(projection);
             case Plan.Distinct distinct -> distinct(distinct);
             case Plan.Join join -> join(join);
+            case Plan.Lookup lookup -> lookup(lookup);
             case Plan.Group group -> group(group);
         };
     }
@@ -93,7 +95,6 @@ final class HopPipelineBuilder {
             var type = column.type();
             String input = rawNames.get(i);
             if (csv || PgSettings.readsAsText(type)) {
-                input = formulas.add(Type.STRING, input + " == null || " + input + ".isEmpty() ? null : " + input);
                 input = formulas.cast(input, Type.STRING, type, false, source.formats().get(column.name()),
                         source.name() + "." + column.name());
             }
@@ -104,21 +105,51 @@ final class HopPipelineBuilder {
     }
 
     private TransformMeta csvInput(Plan.Source source) {
-        var meta = new CsvInputMeta();
+        var meta = new UserDefinedJavaClassMeta();
         meta.setDefault();
-        meta.setFilename(context.csvPath(source.endpoint()).toString());
-        meta.setDelimiter(",");
-        meta.setEnclosure("\"");
-        meta.setEncoding("UTF-8");
-        meta.setHeaderPresent(true);
-        meta.setNewlinePossibleInFields(true);
-        meta.setLazyConversionActive(false);
-        meta.setFields(source.schema().names().stream().map(name -> {
-            var field = new CsvInputField();
-            field.setName(name);
-            field.setType(IValueMeta.TYPE_STRING);
-            return field;
-        }).toArray(CsvInputField[]::new));
+        var header = source.schema().names().stream().map(HopExpressions::string).collect(Collectors.joining(", "));
+        var path = HopExpressions.string(context.csvPath(source.endpoint()).toString());
+        var code = """
+                private com.etldsl.backend.CsvRecords records;
+
+                public boolean processRow() throws HopException {
+                    try {
+                        if (records == null) {
+                            if (!"Y".equalsIgnoreCase(System.getProperty("HOP_EMPTY_STRING_DIFFERS_FROM_NULL"))) {
+                                throw new HopException("Start Hop with -DHOP_EMPTY_STRING_DIFFERS_FROM_NULL=Y.");
+                            }
+                            records = new com.etldsl.backend.CsvRecords(java.nio.file.Paths.get(%s),
+                                java.util.Arrays.asList(new String[]{%s}));
+                        }
+                        if (!records.hasNext()) {
+                            setOutputDone();
+                            return false;
+                        }
+                        Object[] row = records.next();
+                        incrementLinesInput();
+                        putRow(data.outputRowMeta, row);
+                        return true;
+                    } catch (java.io.IOException failure) {
+                        throw new HopException(failure.getMessage(), failure);
+                    } catch (java.io.UncheckedIOException failure) {
+                        throw new HopException(failure.getMessage(), failure);
+                    }
+                }
+
+                public void dispose() {
+                    try {
+                        if (records != null) records.close();
+                    } catch (java.io.IOException failure) {
+                        logError("Closing CSV input failed.", failure);
+                    } finally {
+                        super.dispose();
+                    }
+                }
+                """.formatted(path, header);
+        meta.replaceDefinitions(List.of(new UserDefinedJavaClassDef(
+                UserDefinedJavaClassDef.ClassType.TRANSFORM_CLASS, "ReadCsv", code)));
+        meta.setFieldInfo(source.schema().names().stream().map(name ->
+                new UserDefinedJavaClassMeta.FieldInfo(name, IValueMeta.TYPE_STRING, -1, -1)).toList());
         return add("CSV " + source.name(), meta);
     }
 
@@ -185,30 +216,37 @@ final class HopPipelineBuilder {
         var rightFields = names(right.fields().size(), index -> field(index + left.fields().size()));
         var leftInput = dataset(join.left());
         var rightInput = select("Right columns " + join.name(), dataset(join.right()), physical(right), rightFields);
-        var leftSorted = joinInput(join, leftInput, left, leftFields, true);
-        var rightSorted = joinInput(join, rightInput, right, rightFields, false);
-        var merge = new MergeJoinMeta();
-        merge.setDefault();
-        merge.setJoinType("INNER");
-        merge.setLeftTransformName(leftSorted.transform().getName());
-        merge.setRightTransformName(rightSorted.transform().getName());
-        merge.setKeyFields1(leftSorted.keys());
-        merge.setKeyFields2(rightSorted.keys());
-        var merged = add("Inner join " + join.name(), merge, leftSorted.transform(), rightSorted.transform());
-        if (!leftSorted.augmented() && !rightSorted.augmented()) return merged;
+        boolean keepUnmatched = join.kind() == Plan.JoinKind.LEFT;
+        var leftKeys = joinInput(join.name() + " left", join.keys(), leftInput, left, leftFields, true, !keepUnmatched);
+        var rightKeys = joinInput(join.name() + " right", join.keys(), rightInput, right, rightFields, false, true);
+        var merged = mergeJoin(join.name(), sort(join.name() + " left", leftKeys.transform(), leftKeys.keys()), leftKeys.keys(),
+                sort(join.name() + " right", rightKeys.transform(), rightKeys.keys()), rightKeys.keys(), keepUnmatched);
+        if (leftKeys.fields().size() == leftFields.size() && rightKeys.fields().size() == rightFields.size()) return merged;
         var result = physical(join.schema());
         return select("Join schema " + join.name(), merged, result, result);
     }
 
-    private record JoinInput(TransformMeta transform, List<String> keys, boolean augmented) {}
+    private TransformMeta mergeJoin(String label, TransformMeta left, List<String> leftKeys,
+                                    TransformMeta right, List<String> rightKeys, boolean keepUnmatched) {
+        var merge = new MergeJoinMeta();
+        merge.setDefault();
+        merge.setJoinType(keepUnmatched ? "LEFT OUTER" : "INNER");
+        merge.setLeftTransformName(left.getName());
+        merge.setRightTransformName(right.getName());
+        merge.setKeyFields1(leftKeys);
+        merge.setKeyFields2(rightKeys);
+        return add(merge.getJoinType() + " join " + label, merge, left, right);
+    }
 
-    private JoinInput joinInput(Plan.Join join, TransformMeta input, Schema schema, List<String> visibleFields, boolean left) {
+    private record JoinInput(TransformMeta transform, List<String> keys, List<String> fields) {}
+
+    private JoinInput joinInput(String label, List<Plan.JoinKey> joinKeys, TransformMeta input, Schema schema,
+                                List<String> visibleFields, boolean left, boolean discardNullKeys) {
         String side = left ? "left" : "right";
-        String label = join.name() + " " + side;
         var conversions = new HopExpressions(List.of(), "__etl_" + side + "_key_");
         var available = new ArrayList<>(visibleFields);
         var keys = new ArrayList<String>();
-        for (var key : join.keys()) {
+        for (var key : joinKeys) {
             String name = left ? key.left() : key.right();
             String value = visibleFields.get(schema.names().indexOf(name));
             String normalized = conversions.cast(value, schema.field(name).type(), key.type());
@@ -216,8 +254,62 @@ final class HopPipelineBuilder {
             keys.add(normalized);
         }
         var normalized = calculate("Widen join keys " + label, conversions, input);
-        var filtered = filterRows(label + " non-null keys", normalized, nonNull(keys), available);
-        return new JoinInput(sort(label, filtered, keys), keys, available.size() > visibleFields.size());
+        var filtered = discardNullKeys ? filterRows(label + " non-null keys", normalized, nonNull(keys), available) : normalized;
+        return new JoinInput(filtered, keys, available);
+    }
+
+    private TransformMeta lookup(Plan.Lookup lookup) {
+        var source = datasets.get(lookup.input()).schema();
+        var reference = datasets.get(lookup.reference()).schema();
+        var sourceFields = physical(source);
+        var referenceFields = names(reference.fields().size(), index -> field(index + sourceFields.size()));
+        boolean keepUnmatched = lookup.unmatched() != Plan.Unmatched.DROP;
+        var left = joinInput(lookup.name() + " source", lookup.keys(), dataset(lookup.input()), source,
+                sourceFields, true, !keepUnmatched);
+        var rightInput = select("Reference columns " + lookup.name(), dataset(lookup.reference()),
+                physical(reference), referenceFields);
+        var right = joinInput(lookup.name() + " reference", lookup.keys(), rightInput, reference,
+                referenceFields, false, true);
+        var values = names(lookup.columns().size(), index -> "__etl_lookup_value_" + index + "_");
+        var candidates = lookupCandidates(lookup, right, reference, referenceFields, values);
+        var merged = mergeJoin(lookup.name(), sort(lookup.name() + " source", left.transform(), left.keys()), left.keys(),
+                candidates, right.keys(), keepUnmatched);
+        var validation = new HopExpressions(List.of());
+        validation.checkLookup(lookup, LOOKUP_MATCHES);
+        var checked = calculate("Check lookup " + lookup.name(), validation, merged);
+        var selected = new ArrayList<>(sourceFields);
+        selected.addAll(values);
+        return select("Lookup schema " + lookup.name(), checked, selected, physical(lookup.schema()));
+    }
+
+    private TransformMeta lookupCandidates(Plan.Lookup lookup, JoinInput right, Schema reference,
+                                           List<String> fields, List<String> values) {
+        var keys = right.keys().stream().distinct().toList();
+        var groupKeys = new ArrayList<>(keys);
+        String orderField = lookup.order() == null ? null : fields.get(reference.names().indexOf(lookup.order().column()));
+        if (orderField != null && !groupKeys.contains(orderField)) groupKeys.add(orderField);
+        var specs = new ArrayList<Aggregation>();
+        specs.add(aggregate(LOOKUP_MATCHES, null, Aggregation.TYPE_GROUP_COUNT_ANY));
+        for (int i = 0; i < values.size(); i++) {
+            var subject = fields.get(reference.names().indexOf(lookup.columns().get(i).column()));
+            specs.add(aggregate(values.get(i), subject, Aggregation.TYPE_GROUP_FIRST_INCL_NULL));
+        }
+        var grouped = groupRows("Reference matches " + lookup.name(),
+                sort(lookup.name() + " reference", right.transform(), groupKeys), groupKeys, specs);
+        if (orderField == null) return grouped;
+
+        // Group equal ranks before selecting the winner, so its original match count exposes ties.
+        var order = new HopExpressions(List.of(), "__etl_lookup_order_");
+        String nullRank = order.add(Type.BOOLEAN, orderField + " == null");
+        var prepared = calculate("Order null ranks " + lookup.name(), order, grouped);
+        var ordering = new ArrayList<>(keys.stream().map(key -> sortField(key, true)).toList());
+        ordering.add(sortField(nullRank, true));
+        ordering.add(sortField(orderField, !lookup.order().descending()));
+        var ranked = sortBy(lookup.name() + " ranks", prepared, ordering);
+        var winner = new ArrayList<Aggregation>();
+        winner.add(aggregate(LOOKUP_MATCHES, LOOKUP_MATCHES, Aggregation.TYPE_GROUP_FIRST_INCL_NULL));
+        values.forEach(value -> winner.add(aggregate(value, value, Aggregation.TYPE_GROUP_FIRST_INCL_NULL)));
+        return groupRows("Best reference rank " + lookup.name(), ranked, keys, winner);
     }
 
     private String nonNull(List<String> fields) {
@@ -254,14 +346,18 @@ final class HopPipelineBuilder {
         }
         input = calculate("Prepare aggregates " + group.name(), prepare, input);
         if (!keys.isEmpty()) input = sort(group.name(), input, keys);
+        var aggregated = groupRows(group.name(), input, keys, aggregations);
+        var normalized = calculate("Normalize aggregates " + group.name(), finish, aggregated);
+        return select("Aggregate schema " + group.name(), normalized, fields, physical(group.schema()));
+    }
+
+    private TransformMeta groupRows(String label, TransformMeta input, List<String> keys, List<Aggregation> specs) {
         var meta = new GroupByMeta();
         meta.setDefault();
         meta.setAlwaysGivingBackOneRow(keys.isEmpty());
         meta.setGroupingFields(keys.stream().map(GroupingField::new).toList());
-        meta.setAggregations(aggregations);
-        var aggregated = add("Group " + group.name(), meta, input);
-        var normalized = calculate("Normalize aggregates " + group.name(), finish, aggregated);
-        return select("Aggregate schema " + group.name(), normalized, fields, physical(group.schema()));
+        meta.setAggregations(specs);
+        return add("Group " + label, meta, input);
     }
 
     private Aggregation aggregate(String name, String subject, int type) {
@@ -273,9 +369,17 @@ final class HopPipelineBuilder {
     }
 
     private TransformMeta sort(String label, TransformMeta input, List<String> columns) {
+        return sortBy(label, input, columns.stream().map(field -> sortField(field, true)).toList());
+    }
+
+    private SortRowsField sortField(String field, boolean ascending) {
+        return new SortRowsField(field, ascending, true, false, 0, false);
+    }
+
+    private TransformMeta sortBy(String label, TransformMeta input, List<SortRowsField> columns) {
         var meta = new SortRowsMeta();
         meta.setDefault();
-        meta.setSortFields(columns.stream().map(field -> new SortRowsField(field, true, true, false, 0, false)).toList());
+        meta.setSortFields(columns);
         return add("Sort " + label, meta, input);
     }
 
@@ -283,7 +387,7 @@ final class HopPipelineBuilder {
         var expressions = new HopExpressions(output.schema().names());
         var fields = IntStream.range(0, output.schema().fields().size()).mapToObj(index -> {
             var type = output.schema().fields().get(index).type();
-            return expressions.cast(field(index), type, Type.STRING);
+            return expressions.csvCell(expressions.cast(field(index), type, Type.STRING));
         }).toList();
         var formatted = calculate("CSV formatting " + output.dataset(), expressions, input);
         var selected = select("CSV columns " + output.dataset(), formatted, fields, output.schema().names());
@@ -295,6 +399,7 @@ final class HopPipelineBuilder {
         meta.setEncoding("UTF-8");
         meta.setSeparator(",");
         meta.setEnclosure("\"");
+        meta.setEnclosureFixDisabled(true);
         meta.setHeaderEnabled(true);
         add("Write CSV " + output.dataset(), meta, selected);
     }

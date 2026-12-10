@@ -1,0 +1,9 @@
+PIPELINE LookupAccounts
+SOURCE orders FROM CSV "../datasets/lookup-orders.csv" SCHEMA (order_id INTEGER, account_id INTEGER, region STRING)
+SOURCE accounts FROM CSV "../datasets/lookup-accounts.csv" SCHEMA (account_id LONG, region STRING, label STRING, priority INTEGER)
+TRANSFORM enriched AS LOOKUP orders WITH accounts
+    ON (account_id TO account_id, region TO region)
+    RETURN label AS account_label, priority AS chosen_priority
+    ON DUPLICATE FIRST BY priority DESC
+TRANSFORM result AS SELECT enriched COLUMNS order_id, account_label, chosen_priority
+OUTPUT result TO CSV "../output/lookup.csv"

@@ -2,6 +2,7 @@
 
 import argparse
 import csv
+import sys
 from collections import Counter
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
@@ -9,7 +10,7 @@ from pathlib import Path
 
 def read_csv(path, numeric_columns):
     with path.open(encoding="utf-8-sig", newline="") as stream:
-        rows = csv.reader(stream, strict=True)
+        rows = csv.reader(stream, strict=True, quoting=csv.QUOTE_NOTNULL)
         header = next(rows, None)
         if not header:
             raise ValueError(f"{path} has no header")
@@ -19,10 +20,13 @@ def read_csv(path, numeric_columns):
         numeric_indexes = {header.index(name) for name in numeric_columns}
         counts = Counter()
         for row in rows:
+            if not row and len(header) == 1:
+                # A blank record in a single-column file is a single unquoted NULL.
+                row = [None]
             if len(row) != len(header):
                 raise ValueError(f"{path}, line {rows.line_num} has {len(row)} fields, expected {len(header)}")
             for index in numeric_indexes:
-                if row[index]:
+                if row[index] is not None:
                     try:
                         value = Decimal(row[index])
                     except InvalidOperation as error:
@@ -40,6 +44,8 @@ def main():
     parser.add_argument("actual", nargs="+", type=Path)
     parser.add_argument("--numeric", action="append", default=[], metavar="COLUMN")
     args = parser.parse_args()
+    if sys.version_info < (3, 13):
+        parser.exit(2, "Python 3.13 or later is required for quote-aware CSV NULL comparisons.\n")
     try:
         expected_header, expected = read_csv(args.expected, args.numeric)
         matches = True

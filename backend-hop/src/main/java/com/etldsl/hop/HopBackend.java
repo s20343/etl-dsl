@@ -1,6 +1,7 @@
 package com.etldsl.hop;
 
 import com.etldsl.backend.Backend;
+import com.etldsl.backend.CsvRecords;
 import com.etldsl.backend.ExecutionContext;
 import com.etldsl.backend.PgSettings;
 import com.etldsl.ir.Plan;
@@ -13,6 +14,7 @@ import java.nio.file.StandardOpenOption;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import org.apache.hop.core.Const;
 import org.apache.hop.core.HopEnvironment;
 import org.apache.hop.core.database.DatabaseMeta;
 import org.apache.hop.core.encryption.Encr;
@@ -36,7 +38,16 @@ public final class HopBackend implements Backend.NativeCompiler {
     @Override
     public Path compile(Plan plan, ExecutionContext context) throws Exception {
         context.checkFiles(plan, false);
-        return generate(plan, context, variables(context), Map.of()).file();
+        var artifact = generate(plan, context, variables(context), Map.of());
+        if (ExecutionContext.requiredDatasets(plan).stream().anyMatch(d -> d instanceof Plan.Source source
+                && source.endpoint().format() == Plan.Format.CSV)) {
+            var libraries = Files.createDirectories(context.artifactDirectory().resolve("csv-runtime"));
+            var location = Path.of(CsvRecords.class.getProtectionDomain().getCodeSource().getLocation().toURI());
+            if (Files.isRegularFile(location)) {
+                Files.copy(location, libraries.resolve(location.getFileName()), StandardCopyOption.REPLACE_EXISTING);
+            }
+        }
+        return artifact.file();
     }
 
     @Override
@@ -73,6 +84,7 @@ public final class HopBackend implements Backend.NativeCompiler {
 
     private Artifact generate(Plan plan, ExecutionContext context, Variables variables,
                               Map<String, Map<String, PgSettings.Checks>> checks) throws Exception {
+        System.setProperty(Const.HOP_EMPTY_STRING_DIFFERS_FROM_NULL, "Y");
         HopEnvironment.init();
         var directory = context.artifactDirectory();
         var metadata = directory.resolve("metadata");

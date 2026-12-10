@@ -1,0 +1,12 @@
+account_id,region,label,priority
+1,North,Basic,10
+1,North,Preferred,20
+1,North,Unranked,
+2,North,Single,30
+3,South,WrongRegion,40
+,North,NullAccount,100
+4,"",EmptyRegion,1
+4,,NullRegion,200
+5,North,,
+9,North,UnusedLeft,2
+9,North,UnusedRight,2

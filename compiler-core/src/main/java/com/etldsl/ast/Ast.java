@@ -23,19 +23,26 @@ public final class Ast {
     public record Transform(String name, Operation operation, Position position) implements Statement {}
     public record Output(String dataset, Endpoint endpoint, List<Renaming> mapping, Position position) implements Statement {}
 
-    public sealed interface Operation permits Filter, Select, MapColumns, Rename, Distinct, Join, Group {}
+    public sealed interface Operation permits Filter, Select, MapColumns, Rename, Distinct, Join, Lookup, Group {}
     public record Filter(String input, Expr predicate) implements Operation {}
     public record Select(String input, List<Projection> columns) implements Operation {}
     public record MapColumns(String input, List<Projection> columns) implements Operation {}
     public record Rename(String input, List<Renaming> columns) implements Operation {}
     public record Distinct(String input) implements Operation {}
-    public record Join(String left, String right, Expr on) implements Operation {}
+    public record Join(String left, String right, Expr on, boolean leftOuter) implements Operation {}
+    public record Lookup(String input, String reference, List<Renaming> keys, List<Renaming> columns,
+                         List<LookupPolicy> policies) implements Operation {}
+    public sealed interface LookupPolicy permits Unmatched, Duplicate {
+        Position position();
+    }
+    public record Unmatched(String action, Position position) implements LookupPolicy {}
+    public record Duplicate(String orderBy, boolean descending, Position position) implements LookupPolicy {}
     public record Group(String input, List<Column> keys, List<Aggregate> aggregates) implements Operation {}
     public record Renaming(String column, String alias, Position position) {}
     public record Projection(Expr expr, String alias, Position position) {}
     public record Aggregate(Function function, Column column, String alias, Position position) {}
 
-    public sealed interface Expr permits Column, Literal, Binary, Unary, Cast {
+    public sealed interface Expr permits Column, Literal, Binary, Unary, Cast, Call, Case {
         Position position();
     }
     public record Column(String qualifier, String name, Position position) implements Expr {}
@@ -43,4 +50,7 @@ public final class Ast {
     public record Binary(String operator, Expr left, Expr right, Position position) implements Expr {}
     public record Unary(String operator, Expr operand, Position position) implements Expr {}
     public record Cast(Expr operand, Type type, FormatClause format, boolean truncate, Position position) implements Expr {}
+    public record Call(String function, List<Expr> arguments, Position position) implements Expr {}
+    public record Case(List<When> branches, Expr otherwise, Position position) implements Expr {}
+    public record When(Expr condition, Expr value) {}
 }

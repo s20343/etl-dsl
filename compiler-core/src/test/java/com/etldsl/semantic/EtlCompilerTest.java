@@ -18,6 +18,123 @@ class EtlCompilerTest {
             """;
 
     @Test
+    void distinguishesLeftJoinAndTypesCompositeLookupKeys() {
+        var plan = compiler.compile("""
+                PIPELINE AccountDetails
+                SOURCE orders FROM CSV "orders.csv" SCHEMA (id INTEGER, day DATE, left STRING)
+                SOURCE accounts FROM CSV "accounts.csv" SCHEMA (id LONG, day TIMESTAMP, label STRING(8), rank DATE)
+                TRANSFORM joined AS LEFT OUTER JOIN orders WITH accounts ON orders.id = accounts.id
+                    AND accounts.day = orders.day
+                TRANSFORM enriched AS LOOKUP orders WITH accounts ON (id TO id, day TO day)
+                    RETURN label AS account_label, id AS account_id
+                TRANSFORM ranked AS LOOKUP orders WITH accounts ON (id TO id)
+                    RETURN label ON DUPLICATE FIRST BY rank DESC ON UNMATCHED DROP
+                OUTPUT joined TO CSV "joined.csv"
+                OUTPUT enriched TO CSV "enriched.csv"
+                OUTPUT ranked TO CSV "ranked.csv"
+                """);
+        var join = (Plan.Join) plan.datasets().get(2);
+        assertEquals(Plan.JoinKind.LEFT, join.kind());
+        var lookup = (Plan.Lookup) plan.datasets().get(3);
+        assertEquals(join.keys(), lookup.keys());
+        assertEquals(List.of("id", "day", "left", "account_label", "account_id"), lookup.schema().names());
+        assertEquals(Type.string(8), lookup.schema().field("account_label").type());
+        assertEquals(Type.INTEGER, lookup.schema().field("id").type());
+        assertEquals(Type.LONG, lookup.schema().field("account_id").type());
+        assertEquals(Plan.Unmatched.KEEP, lookup.unmatched());
+        assertNull(lookup.order());
+        var ranked = (Plan.Lookup) plan.datasets().getLast();
+        assertEquals(new Plan.LookupOrder("rank", true), ranked.order());
+        assertEquals(Plan.Unmatched.DROP, ranked.unmatched());
+    }
+
+    @Test
+    void rejectsIncompatibleJoinKeysAndInvalidLookupConfigurations() {
+        var reference = "SOURCE ref FROM CSV \"ref.csv\" SCHEMA (code LONG, label STRING, rank INTEGER)\n";
+        assertInvalid(reference + """
+                TRANSFORM result AS LEFT JOIN input WITH ref ON input.country = ref.code
+                OUTPUT result TO CSV "out.csv"
+                """, "Incompatible JOIN key types");
+        assertInvalidLookup(reference, "ON (country TO code) RETURN label", "Incompatible LOOKUP key types");
+        assertInvalidLookup(reference, "ON (id TO code, id TO code) RETURN label", "Duplicate LOOKUP key");
+        assertInvalidLookup(reference, "ON (id TO missing) RETURN label", "Unknown column 'missing'");
+        assertInvalidLookup(reference, "ON (id TO code) RETURN missing", "Unknown column 'missing'");
+        assertInvalidLookup(reference, "ON (id TO code) RETURN label AS COUNTRY", "conflicts with another column");
+        assertInvalidLookup(reference, "ON (id TO code) RETURN label, code AS Label", "conflicts with another column");
+        assertInvalidLookup(reference, "ON (id TO code) RETURN label ON UNMATCHED KEEP ON UNMATCHED FAIL",
+                "Specify ON UNMATCHED only once");
+        assertInvalidLookup(reference, "ON (id TO code) RETURN label ON DUPLICATE FAIL ON DUPLICATE FIRST BY rank",
+                "Specify ON DUPLICATE only once");
+        assertInvalidLookup(reference, "ON (id TO code) RETURN label ON DUPLICATE FIRST BY label",
+                "requires a numeric, DATE, or TIMESTAMP reference column");
+    }
+
+    private void assertInvalidLookup(String reference, String clauses, String diagnostic) {
+        assertInvalid(reference + "TRANSFORM result AS LOOKUP input WITH ref " + clauses
+                + "\nOUTPUT result TO CSV \"out.csv\"\n", diagnostic);
+    }
+
+    @Test
+    void typesNullStringAndCaseExpressionsUsingLosslessConversions() {
+        var plan = compiler.compile("""
+                PIPELINE Expressions
+                SOURCE input FROM CSV "input.csv" SCHEMA (code STRING(5), id LONG, amount DECIMAL(8,3), day DATE)
+                TRANSFORM result AS SELECT input COLUMNS
+                    COALESCE(NULL, id, 1) AS chosen,
+                    CASE WHEN NOT code IS NULL THEN amount WHEN NULL THEN 1.10 END AS priced,
+                    CASE WHEN code IS NOT NULL THEN day ELSE TIMESTAMP "2024-01-01T10:00:00" END AS booked,
+                    TRIM(code) AS neat, UPPER(code) AS loud, LOWER(code) AS quiet,
+                    REPLACE(code, "x", "") AS cleaned, COALESCE(NULL, NULL) AS empty,
+                    CAST(CASE WHEN code IS NULL THEN NULL END AS LONG) AS typed_empty
+                OUTPUT result TO CSV "out.csv"
+                """);
+        var projection = (Plan.Projection) plan.datasets().getLast();
+        assertEquals(List.of(Type.LONG, Type.decimal(8, 3), Type.TIMESTAMP, Type.string(5),
+                Type.STRING, Type.STRING, Type.STRING, Type.STRING, Type.LONG),
+                projection.schema().fields().stream().map(Schema.Field::type).toList());
+        var coalesce = (Plan.Call) projection.selections().getFirst().expression();
+        assertEquals(Type.LONG, coalesce.arguments().getFirst().type());
+        assertEquals(Plan.Conversion.IMPLICIT, ((Plan.Cast) coalesce.arguments().getLast()).conversion());
+        var conditional = (Plan.Case) projection.selections().get(1).expression();
+        assertEquals(Type.BOOLEAN, conditional.branches().getLast().condition().type());
+        assertEquals(new Plan.Literal(null, Type.decimal(8, 3)), conditional.otherwise());
+        var replace = (Plan.Call) projection.selections().get(6).expression();
+        assertEquals(new Plan.Literal("", Type.STRING), replace.arguments().getLast());
+    }
+
+    @Test
+    void rejectsInvalidArgumentsAndConditionalTypes() {
+        assertInvalidExpression("COALESCE(id)", "COALESCE requires at least two arguments");
+        assertInvalidExpression("COALESCE(id, country)", "COALESCE arguments have no lossless common type");
+        assertInvalidExpression("TRIM()", "TRIM requires one argument");
+        assertInvalidExpression("UPPER(amount)", "UPPER argument 1 requires STRING");
+        assertInvalidExpression("LOWER(TRUE)", "LOWER argument 1 requires STRING");
+        assertInvalidExpression("REPLACE(country, \"x\")", "REPLACE requires three arguments");
+        assertInvalidExpression("REPLACE(country, \"x\", id)", "REPLACE argument 3 requires STRING");
+        assertInvalidExpression("CASE WHEN id THEN 1 END", "CASE WHEN condition requires BOOLEAN");
+        assertInvalidExpression("CASE WHEN TRUE THEN amount ELSE country END", "CASE results have no lossless common type");
+        assertInvalidExpression("CASE WHEN TRUE THEN CAST(id AS DECIMAL(38,38)) ELSE id END", "no lossless common type");
+        assertInvalidExpression("CASE WHEN TRUE THEN 1", "Syntax error");
+    }
+
+    @Test
+    void expressionKeywordsRemainUsableAsIdentifiers() {
+        var plan = compiler.compile("""
+                PIPELINE Case
+                SOURCE coalesce FROM CSV "input.csv" SCHEMA (trim STRING, upper STRING, end BOOLEAN)
+                TRANSFORM then AS SELECT coalesce COLUMNS
+                    CASE WHEN end THEN UPPER(trim) ELSE upper END AS replace, trim
+                OUTPUT then TO CSV "out.csv"
+                """);
+        assertEquals(List.of("replace", "trim"), plan.datasets().getLast().schema().names());
+    }
+
+    private void assertInvalidExpression(String expression, String diagnostic) {
+        assertInvalid("TRANSFORM projected AS SELECT input COLUMNS " + expression
+                + " AS result\nOUTPUT projected TO CSV \"out.csv\"\n", diagnostic);
+    }
+
+    @Test
     void inferenceResolvesTheSchemaBeforeTypeCheckingTransforms() {
         var program = """
                 PIPELINE InferExample

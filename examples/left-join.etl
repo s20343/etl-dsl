@@ -1,0 +1,7 @@
+PIPELINE LeftJoinAccounts
+SOURCE orders FROM CSV "../datasets/lookup-orders.csv" SCHEMA (order_id INTEGER, account_id INTEGER, region STRING)
+SOURCE accounts FROM CSV "../datasets/lookup-accounts.csv" SCHEMA (account_id LONG, region STRING, label STRING, priority INTEGER)
+TRANSFORM joined AS LEFT JOIN orders WITH accounts
+    ON orders.account_id = accounts.account_id AND orders.region = accounts.region
+TRANSFORM result AS SELECT joined COLUMNS order_id, label
+OUTPUT result TO CSV "../output/left-join.csv"

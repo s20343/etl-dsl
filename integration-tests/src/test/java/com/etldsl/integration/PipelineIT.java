@@ -10,6 +10,7 @@ import java.nio.file.Path;
 import java.sql.Connection;
 import java.sql.DriverManager;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -17,6 +18,7 @@ import java.util.Properties;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 import org.apache.commons.csv.CSVFormat;
+import org.apache.commons.csv.QuoteMode;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -86,10 +88,10 @@ class PipelineIT {
         for (String backend : BACKENDS) {
             assertSuccess(cli("run", file, backend));
             assertCsv(temp.resolve("stats.csv"), List.of("area", "average_amount", "non_null", "all_rows"),
-                    List.of(1, 2, 3), List.of(List.of("N", "1.50000002", "2", "3"), List.of("", "4.5", "1", "1"),
+                    List.of(1, 2, 3), List.of(List.of("N", "1.50000002", "2", "3"), row(null, "4.5", "1", "1"),
                             List.of("n", "2.5", "1", "1"), List.of("a,b", "1.5", "1", "1")));
             assertCsv(temp.resolve("global.csv"), List.of("total", "average_amount", "count_rows"),
-                    List.of(0, 1, 2), List.of(List.of("", "", "0")));
+                    List.of(0, 1, 2), List.of(row(null, null, "0")));
             assertCsv(temp.resolve("none.csv"), List.of("region", "total"), List.of(1), List.of());
             assertCsv(temp.resolve("precise.csv"), List.of("rounded_average", "wide_quotient", "truncated_max"),
                     List.of(0, 1, 2), List.of(List.of("0", "99999999999999999999.99999999", "2147483647")));
@@ -132,6 +134,106 @@ class PipelineIT {
                     List.of(List.of("left", "right"), List.of("left", "right"), List.of("left", "right"),
                             List.of("left", "right"), List.of("left", "second"), List.of("left", "second")));
         }
+    }
+
+    @Test
+    void leftJoinPreservesUnmatchedNullKeysAndDuplicateMatches() throws Exception {
+        var file = lookupExample("left-join.etl");
+        Files.writeString(file, Files.readString(file) + """
+
+                TRANSFORM no_accounts AS FILTER accounts WHERE FALSE
+                TRANSFORM all_left AS LEFT JOIN orders WITH no_accounts
+                    ON orders.account_id = no_accounts.account_id
+                TRANSFORM outer_only AS SELECT all_left COLUMNS order_id, label
+                OUTPUT outer_only TO CSV "../output/left-join-empty.csv"
+                """);
+        var explanation = cli("explain", file, null);
+        assertSuccess(explanation);
+        assertTrue(explanation.log().contains("LEFT JOIN [JoinKey[left=account_id, right=account_id, type=LONG]"));
+        assertSuccess(cli("compile", file, "hop"));
+        assertTrue(Files.readString(temp.resolve("artifacts/LeftJoinAccounts.hpl")).contains("LEFT OUTER"));
+        var header = List.of("order_id", "label");
+        for (String backend : BACKENDS) {
+            assertSuccess(cli("run", file, backend));
+            assertCsv(temp.resolve("output/left-join.csv"), header, List.of(),
+                    List.of(row("101", "Basic"), row("101", "Preferred"), row("101", "Unranked"),
+                            row("102", "Single"), row("103", null), row("104", null),
+                            row("105", "Basic"), row("105", "Preferred"), row("105", "Unranked"),
+                            row("106", "EmptyRegion"), row("107", null), row("108", null)));
+            assertCsv(temp.resolve("output/left-join-empty.csv"), header, List.of(),
+                    java.util.stream.IntStream.rangeClosed(101, 108)
+                            .mapToObj(id -> row(Integer.toString(id), null)).toList());
+        }
+    }
+
+    @Test
+    void lookupKeepsOrDropsUnmatchedRowsAndChoosesATypedRank() throws Exception {
+        var keep = lookupExample("lookup.etl");
+        var drop = lookupExample("lookup-drop.etl");
+        Files.writeString(keep, Files.readString(keep) + """
+
+                TRANSFORM eligible AS FILTER orders WHERE order_id = 102 OR order_id = 104 OR order_id = 108
+                TRANSFORM defaults AS LOOKUP eligible WITH accounts ON (account_id TO account_id)
+                    RETURN label AS account_label
+                TRANSFORM default_rows AS SELECT defaults COLUMNS order_id, account_label
+                OUTPUT default_rows TO CSV "../output/lookup-defaults.csv"
+                """);
+        var plan = cli("explain", keep, null);
+        assertSuccess(plan);
+        assertTrue(plan.log().contains("ON UNMATCHED KEEP ON DUPLICATE FAIL"), plan.log());
+        assertTrue(plan.log().contains("FIRST BY priority DESC"), plan.log());
+        assertSuccess(cli("compile", keep, "hop"));
+        assertTrue(Files.isRegularFile(temp.resolve("artifacts/LookupAccounts.hpl")));
+
+        var header = List.of("order_id", "account_label", "chosen_priority");
+        for (String backend : BACKENDS) {
+            assertSuccess(cli("run", keep, backend));
+            assertCsv(temp.resolve("output/lookup.csv"), header, List.of(),
+                    List.of(row("101", "Preferred", "20"), row("102", "Single", "30"), row("103", null, null),
+                            row("104", null, null), row("105", "Preferred", "20"), row("106", "EmptyRegion", "1"),
+                            row("107", null, null), row("108", null, null)));
+            assertCsv(temp.resolve("output/lookup-defaults.csv"), List.of("order_id", "account_label"), List.of(),
+                    List.of(row("102", "Single"), row("104", null), row("108", null)));
+            assertSuccess(cli("run", drop, backend));
+            assertCsv(temp.resolve("output/lookup-drop.csv"), header, List.of(),
+                    List.of(row("101", "Basic", "10"), row("102", "Single", "30"), row("105", "Basic", "10"),
+                            row("106", "EmptyRegion", "1"), row("108", null, null)));
+        }
+    }
+
+    @Test
+    void lookupFailsForUnmatchedRowsDuplicatesAndWinningTies() throws Exception {
+        var missing = lookupExample("lookup-fail-unmatched.etl");
+        var duplicate = lookupExample("lookup-fail-duplicate.etl");
+        var tied = lookupExample("lookup.etl");
+        // A later filter must not prevent a policy error at the LOOKUP stage.
+        Files.writeString(duplicate, Files.readString(duplicate).replace("    ON DUPLICATE FAIL", "")
+                .replace("OUTPUT enriched TO", "TRANSFORM kept AS FILTER enriched WHERE order_id = 102\nOUTPUT kept TO"));
+        var backup = Files.readString(temp.resolve("datasets/lookup-accounts.csv"));
+        for (String backend : BACKENDS) {
+            assertLookupFailure(missing, backend, "no match in 'accounts' for source keys [account_id, region]");
+            assertLookupFailure(duplicate, backend, "multiple matching reference rows");
+            Files.writeString(temp.resolve("datasets/lookup-accounts.csv"), backup.stripTrailing() + "\n1,North,EqualWinner,20\n");
+            assertLookupFailure(tied, backend, "multiple reference rows tied for FIRST BY 'priority'");
+            Files.writeString(temp.resolve("datasets/lookup-accounts.csv"), backup);
+        }
+    }
+
+    private void assertLookupFailure(Path file, String backend, String message) throws Exception {
+        var run = cli("run", file, backend);
+        assertEquals(1, run.code(), run.log());
+        assertTrue(run.log().contains("LOOKUP 'enriched':") && run.log().contains(message), run.log());
+    }
+
+    private Path lookupExample(String name) throws Exception {
+        var examples = Files.createDirectories(temp.resolve("examples"));
+        var data = Files.createDirectories(temp.resolve("datasets"));
+        for (String fixture : List.of("lookup-orders.csv", "lookup-accounts.csv")) {
+            if (!Files.exists(data.resolve(fixture))) {
+                Files.copy(ROOT.resolve("datasets").resolve(fixture), data.resolve(fixture));
+            }
+        }
+        return Files.copy(ROOT.resolve("examples").resolve(name), examples.resolve(name));
     }
 
     @Test
@@ -180,6 +282,7 @@ class PipelineIT {
     void rejectsValueLossAcrossCsvStagesOnBothRuntimes() throws Exception {
         record Invalid(String name, String type, String value, String transforms, String diagnostic) {}
         var cases = List.of(
+                new Invalid("empty_number", "INTEGER", "\"\"", "", "invalid text for INTEGER"),
                 new Invalid("wide_decimal", "DECIMAL(5,2)", "1000.00", "", "overflow"),
                 new Invalid("decimal_overflow", "DECIMAL(38,0)", "9".repeat(38), """
                         TRANSFORM result AS SELECT input COLUMNS value + 1 AS value
@@ -243,7 +346,7 @@ class PipelineIT {
                                     "2024/02/29 09:00:01.123", "1234.56", "1.234,56", "1234", "1250", "10001.90"),
                             List.of("102", "2024-03-01", "2024-03-01T12:34:56.000000", "2024-03-01",
                                     "2024/03/01 12:34:56.000", "-5.25", "-5,25", "-5", "9", "2.50"),
-                            List.of("103", "2024-03-02", "", "", "", "", "", "", "", "")));
+                            row("103", "2024-03-02", null, null, null, null, null, null, null, null)));
             assertCsv(output.resolve("widened-keys.csv"),
                     List.of("amount", "wide_amount", "code", "midnight_day", "year_end", "european_total"), List.of(),
                     List.of(List.of("1.230", "1.23", "A", "2024-03-01", "12/31/2024", "1234.50")));
@@ -312,8 +415,183 @@ class PipelineIT {
             assertEquals("value,allowed\noriginal,true\n", Files.readString(target));
             assertSuccess(cli("run", safe, backend));
             assertCsv(temp.resolve("valid.csv"), List.of("value", "allowed"), List.of(),
-                    List.of(List.of("15", "true"), List.of("", "true")));
+                    List.of(List.of("15", "true"), row(null, "true")));
             assertCsv(temp.resolve("empty.csv"), List.of("number_value"), List.of(), List.of());
+        }
+    }
+
+    @Test
+    void manipulatesBusinessRowsAndFiltersCaseOnBothRuntimes() throws Exception {
+        var file = example("data-manipulation.etl");
+        var guarded = Files.copy(ROOT.resolve("examples/guarded-conversions.etl"),
+                temp.resolve("examples/guarded-conversions.etl"));
+        Files.copy(ROOT.resolve("datasets/transactions.csv"), temp.resolve("datasets/transactions.csv"));
+        Files.copy(ROOT.resolve("datasets/localized-invoices.csv"), temp.resolve("datasets/localized-invoices.csv"));
+        assertSuccess(cli("compile", file, "hop"));
+        assertTrue(Files.isRegularFile(temp.resolve("artifacts/DataManipulation.hpl")));
+        var columns = List.of("transaction_id", "missing_customer", "customer_label", "customer_key",
+                "customer_slug", "category", "known_amount");
+        var selected = List.of(
+                List.of("101", "false", "CAFÉ😊", "café😊", "Cafe😊", "large", "1234.5600"),
+                List.of("102", "false", "ACME", "acme", "Acme", "standard", "0.0105"),
+                List.of("103", "false", "ACME", "acme", "Acme", "large", "9999999999999999.9999"),
+                List.of("104", "false", "ACME", "acme", "Acme", "standard", "3.2500"));
+        var all = new ArrayList<>(selected);
+        all.add(row("105", "true", "UNKNOWN", null, null, "missing", null));
+        for (String backend : BACKENDS) {
+            assertSuccess(cli("run", file, backend));
+            assertCsv(temp.resolve("output/data-manipulation.csv"), columns, List.of(), all);
+            assertCsv(temp.resolve("output/data-manipulation-selected.csv"), columns, List.of(), selected);
+            assertSuccess(cli("run", guarded, backend));
+            assertCsv(temp.resolve("output/guarded-conversions.csv"), List.of("invoice_id", "units", "amount"), List.of(),
+                    List.of(List.of("101", "1250", "10001.90"), List.of("102", "9", "2.50"), List.of("103", "0", "0.00")));
+        }
+    }
+
+    @Test
+    void distinguishesEmptyStringsEndToEndAcrossCsvAndTransforms() throws Exception {
+        var file = example("null-and-empty.etl");
+        var fixture = Files.copy(ROOT.resolve("datasets/null-and-empty.csv"), temp.resolve("datasets/null-and-empty.csv"));
+        String multiline = "comma, line\r\nbreak\nagain";
+        Files.writeString(fixture, Files.readString(fixture).replaceAll("comma, line\\Rbreak", multiline));
+        assertSuccess(cli("compile", file, "hop"));
+        assertTrue(Files.isRegularFile(temp.resolve("artifacts/NullAndEmpty.hpl")));
+        try (var libraries = Files.list(temp.resolve("artifacts/csv-runtime"))) {
+            assertTrue(libraries.anyMatch(path -> path.getFileName().toString().startsWith("backend-api-")));
+        }
+        var expressions = Files.writeString(temp.resolve("expressions.etl"), """
+                PIPELINE EmptyExpressions
+                SOURCE inputs FROM CSV "datasets/null-and-empty.csv" SCHEMA (id INTEGER, value STRING)
+                TRANSFORM first AS FILTER inputs WHERE id = 1
+                TRANSFORM result AS SELECT first COLUMNS "" IS NULL AS empty_is_null,
+                    "" IS NOT NULL AS empty_is_present, NULL IS NULL AS null_is_null,
+                    TRIM("   ") AS trimmed, TRIM(NULL) AS null_trim, UPPER("") AS upper_empty,
+                    REPLACE("aaa", "a", "") AS removed,
+                    COALESCE("", "UNKNOWN") AS retained, COALESCE(NULL, "UNKNOWN") AS fallback,
+                    REPLACE("😊", "", "x") AS empty_search
+                OUTPUT result TO CSV "expressions.csv"
+                """);
+        var reread = Files.writeString(temp.resolve("reread.etl"), """
+                PIPELINE RereadKeys
+                SOURCE items FROM CSV "output/null-and-empty-unique.csv" SCHEMA INFER
+                TRANSFORM counts AS GROUP items AGGREGATE COUNT(value) AS non_null, COUNT(*) AS all_rows
+                OUTPUT counts TO CSV "reread.csv"
+                """);
+        var columns = List.of("id", "value", "missing", "present", "retained", "empty_as_null");
+        var present = List.of(row("2", "", "false", "true", "", null),
+                row("3", "   ", "false", "true", "   ", "   "),
+                row("4", "\"\"", "false", "true", "\"\"", "\"\""),
+                row("5", "NULL", "false", "true", "NULL", "NULL"),
+                row("7", "", "false", "true", "", null),
+                row("8", "\\N", "false", "true", "\\N", "\\N"),
+                row("9", multiline, "false", "true", multiline, multiline));
+        var all = new ArrayList<>(present);
+        all.add(row("1", null, "true", "false", "UNKNOWN", null));
+        all.add(row("6", null, "true", "false", "UNKNOWN", null));
+        for (String backend : BACKENDS) {
+            assertSuccess(cli("run", file, backend));
+            assertCsv(temp.resolve("output/null-and-empty.csv"), columns, List.of(), all);
+            assertCsv(temp.resolve("output/null-and-empty-present.csv"), columns, List.of(), present);
+            assertCsv(temp.resolve("output/null-and-empty-unique.csv"), List.of("value"), List.of(),
+                    List.of(row((String) null), row(""), row("   "), row("\"\""), row("NULL"), row("\\N"), row(multiline)));
+            assertCsv(temp.resolve("output/null-and-empty-counts.csv"), List.of("value", "non_null", "all_rows"), List.of(),
+                    List.of(row(null, "0", "2"), row("", "2", "2"), row("   ", "1", "1"), row("\"\"", "1", "1"),
+                            row("NULL", "1", "1"), row("\\N", "1", "1"), row(multiline, "1", "1")));
+            assertCsv(temp.resolve("output/null-and-empty-joins.csv"), List.of("id", "empty_values_id"), List.of(),
+                    List.of(row("2", "2"), row("2", "7"), row("7", "2"), row("7", "7")));
+            assertSuccess(cli("run", expressions, backend));
+            assertCsv(temp.resolve("expressions.csv"), List.of("empty_is_null", "empty_is_present", "null_is_null",
+                            "trimmed", "null_trim", "upper_empty", "removed", "retained", "fallback", "empty_search"),
+                    List.of(), List.of(row("false", "true", "true", "", null, "", "", "", "UNKNOWN", "😊")));
+            for (String reader : BACKENDS) {
+                assertSuccess(cli("run", reread, reader));
+                assertCsv(temp.resolve("reread.csv"), List.of("non_null", "all_rows"), List.of(), List.of(row("6", "7")));
+            }
+        }
+    }
+
+    @Test
+    void infersQuotedEmptyTextWithoutDroppingBareNulls() throws Exception {
+        var input = Files.writeString(temp.resolve("values.csv"), "id,value\n1,42\n2,\n");
+        var file = Files.writeString(temp.resolve("infer.etl"), """
+                PIPELINE InferEmpty
+                SOURCE input FROM CSV "values.csv" SCHEMA INFER
+                OUTPUT input TO CSV "result.csv"
+                """);
+        var numeric = cli("explain", file, null);
+        assertSuccess(numeric);
+        assertTrue(numeric.log().contains("value, type=INTEGER"), numeric.log());
+        Files.writeString(input, "id,value\n1,42\n2,\n3,\"\"\n");
+        var text = cli("explain", file, null);
+        assertSuccess(text);
+        assertTrue(text.log().contains("value, type=STRING"), text.log());
+    }
+
+    @Test
+    void handlesUnicodeNullsAndSkipsUnusedConditionalOperands() throws Exception {
+        Files.writeString(temp.resolve("input.csv"), """
+                id,label,gate,raw
+                1,"\u00A0Straße 😊\u3000",true,invalid
+                2,,false,17
+                3,"\u3000",,19
+                """);
+        var file = Files.writeString(temp.resolve("branches.etl"), """
+                PIPELINE Branches
+                SOURCE inputs FROM CSV "input.csv" SCHEMA (id INTEGER, label STRING, gate BOOLEAN, raw STRING)
+                TRANSFORM result AS SELECT inputs COLUMNS id,
+                    COALESCE(TRIM(label), "empty") AS cleaned,
+                    UPPER(TRIM(label)) AS loud, LOWER("İ") AS dotted,
+                    REPLACE(TRIM(label), "😊", "♥") AS replaced,
+                    REPLACE("a.a", ".", "$") AS literal_replacement,
+                    REPLACE("abc", "b", "") AS deleted,
+                    REPLACE("abc", "abc", "") IS NULL AS emptied,
+                    REPLACE("abc", "b", NULL) IS NULL AS null_replacement,
+                    COALESCE(NULL, NULL) IS NULL AS all_null,
+                    CASE WHEN gate THEN 7 WHEN CAST(raw AS LONG) > 0 THEN CAST(raw AS LONG) ELSE 0 END AS choice,
+                    COALESCE(CASE WHEN gate THEN 11 END, CAST(raw AS LONG), 0) AS first_value,
+                    CASE WHEN gate THEN DATE "2024-02-29" ELSE TIMESTAMP "2024-03-01T12:00:00.123456" END AS booked,
+                    CASE WHEN gate THEN 1 END AS no_else
+                OUTPUT result TO CSV "branch-out.csv"
+                TRANSFORM numeric_rows AS FILTER inputs WHERE id > 1
+                TRANSFORM checked_rows AS FILTER numeric_rows WHERE CASE WHEN CAST(raw AS LONG) > 17 THEN TRUE END
+                TRANSFORM ids AS SELECT checked_rows COLUMNS id
+                OUTPUT ids TO CSV "checked-out.csv"
+                """);
+        for (String backend : BACKENDS) {
+            assertSuccess(cli("run", file, backend));
+            assertCsv(temp.resolve("branch-out.csv"), List.of("id", "cleaned", "loud", "dotted", "replaced",
+                            "literal_replacement", "deleted", "emptied", "null_replacement", "all_null", "choice",
+                            "first_value", "booked", "no_else"), List.of(),
+                    List.of(List.of("1", "Straße 😊", "STRASSE 😊", "i\u0307", "Straße ♥", "a$a", "ac", "false", "true",
+                                    "true", "7", "11", "2024-02-29T00:00:00.000000", "1"),
+                            row("2", "empty", null, "i\u0307", null, "a$a", "ac", "false", "true", "true",
+                                    "17", "17", "2024-03-01T12:00:00.123456", null),
+                            row("3", "", "", "i\u0307", "", "a$a", "ac", "false", "true", "true",
+                                    "19", "19", "2024-03-01T12:00:00.123456", null)));
+            assertCsv(temp.resolve("checked-out.csv"), List.of("id"), List.of(), List.of(List.of("3")));
+        }
+    }
+
+    @Test
+    void reportsFailuresFromEvaluatedConditionalExpressions() throws Exception {
+        Files.writeString(temp.resolve("input.csv"), "id,raw\n1,invalid\n");
+        var expressions = List.of(
+                "CASE WHEN id = 1 THEN CAST(raw AS LONG) ELSE 0 END",
+                "COALESCE(CAST(raw AS LONG), 0)",
+                "CASE WHEN CAST(raw AS LONG) > 0 THEN NULL END");
+        for (var expression : expressions) {
+            var file = Files.writeString(temp.resolve("failure.etl"), """
+                    PIPELINE CheckedBranch
+                    SOURCE inputs FROM CSV "input.csv" SCHEMA (id INTEGER, raw STRING)
+                    TRANSFORM result AS SELECT inputs COLUMNS %s AS choice
+                    OUTPUT result TO CSV "branch-out.csv"
+                    """.formatted(expression));
+            for (String backend : BACKENDS) {
+                var result = cli("run", file, backend);
+                assertEquals(1, result.code(), result.log());
+                assertTrue(result.log().contains("CAST from STRING to LONG at"), result.log());
+                assertFalse(Files.exists(temp.resolve("branch-out.csv")));
+            }
         }
     }
 
@@ -331,10 +609,10 @@ class PipelineIT {
             assertSuccess(cli("run", file, backend));
             assertCsv(temp.resolve("output/inferred-sales.csv"),
                     List.of("invoice_code", "posted", "booked_at", "units", "amount", "active", "memo", "blank"), List.of(),
-                    List.of(List.of("00101", "2024-02-29", "2024-02-29T12:00:00.123456", "2", "12345.1000",
-                                    "true", "A note, with a comma", ""),
-                            List.of("00102", "2024-03-01", "2024-03-01T09:00:00.000000", "2147483648", "0.0015",
-                                    "false", "second", "")));
+                    List.of(row("00101", "2024-02-29", "2024-02-29T12:00:00.123456", "2", "12345.1000",
+                                    "true", "A note, with a comma", null),
+                            row("00102", "2024-03-01", "2024-03-01T09:00:00.000000", "2147483648", "0.0015",
+                                    "false", "second", null)));
         }
         Files.writeString(temp.resolve("datasets/inferred-sales.csv"), "invoice_code,posted\n00101\n");
         var malformed = cli("validate", file, null);
@@ -492,6 +770,40 @@ class PipelineIT {
             sql.execute("CREATE SCHEMA " + schema);
             try {
                 verifyRevenueDatabase(sql, schema);
+            } finally {
+                sql.execute("DROP SCHEMA " + schema + " CASCADE");
+            }
+        }
+    }
+
+    @Test
+    void preservesEmptyAndNullPostgresValuesAndNotNullAcceptsEmptyText() throws Exception {
+        String schema = "etl_test_" + UUID.randomUUID().toString().replace("-", "");
+        try (var connection = postgresConnection(); var sql = connection.createStatement()) {
+            sql.execute("CREATE SCHEMA " + schema);
+            try {
+                sql.execute("CREATE TABLE " + schema + ".source_values (id integer, value varchar(8))");
+                sql.execute("INSERT INTO " + schema + ".source_values VALUES (1, ''), (2, NULL)");
+                sql.execute("CREATE TABLE " + schema + ".target_values (id integer, value varchar(8) NOT NULL)");
+                var file = Files.writeString(temp.resolve("pg-empty.etl"), """
+                        PIPELINE PgEmpty
+                        SOURCE items FROM POSTGRESQL "%s.source_values" SCHEMA INFER
+                        TRANSFORM known AS FILTER items WHERE value IS NOT NULL
+                        OUTPUT items TO CSV "pg-empty.csv"
+                        OUTPUT known TO POSTGRESQL "%s.target_values"
+                        """.formatted(schema, schema));
+                for (String backend : BACKENDS) {
+                    sql.execute("TRUNCATE " + schema + ".target_values");
+                    assertSuccess(cli("run", file, backend));
+                    assertCsv(temp.resolve("pg-empty.csv"), List.of("id", "value"), List.of(),
+                            List.of(row("1", ""), row("2", null)));
+                    try (var inserted = sql.executeQuery("SELECT id, value FROM " + schema + ".target_values")) {
+                        assertTrue(inserted.next());
+                        assertEquals(1, inserted.getInt(1));
+                        assertEquals("", inserted.getString(2));
+                        assertFalse(inserted.next());
+                    }
+                }
             } finally {
                 sql.execute("DROP SCHEMA " + schema + " CASCADE");
             }
@@ -710,7 +1022,8 @@ class PipelineIT {
     private void assertCsv(Path file, List<String> header, List<Integer> numeric, List<List<String>> expected)
             throws Exception {
         try (var reader = Files.newBufferedReader(file);
-             var parser = CSVFormat.DEFAULT.builder().setHeader().setSkipHeaderRecord(true).get().parse(reader)) {
+             var parser = CSVFormat.DEFAULT.builder().setHeader().setSkipHeaderRecord(true).setIgnoreEmptyLines(false)
+                     .setQuoteMode(QuoteMode.ALL_NON_NULL).setNullString("").get().parse(reader)) {
             assertEquals(header, parser.getHeaderNames());
             var actual = new ArrayList<List<String>>();
             for (var record : parser) {
@@ -725,7 +1038,11 @@ class PipelineIT {
     }
 
     private static String decimal(String value) {
-        return value.isEmpty() ? value : new BigDecimal(value).stripTrailingZeros().toPlainString();
+        return value == null ? null : new BigDecimal(value).stripTrailingZeros().toPlainString();
+    }
+
+    private static List<String> row(String... values) {
+        return Arrays.asList(values);
     }
 
     private Map<List<String>, Long> multiset(List<List<String>> rows) {

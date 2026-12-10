@@ -19,7 +19,7 @@ mvn clean verify
 
 Both revenue runs write `output/revenue.csv`. Each successful run replaces the file. The expected rows are Germany with 300 revenue and 1 order, and Poland with 450 revenue and 3 orders. Use `examples/filter.etl` for the basic filter and `examples/projections.etl` for selection, rename, map, cast, distinct, arithmetic, and AVG. `examples/invalid-type.etl` demonstrates a compile-time error. Exit codes are 0 for success, 2 for invalid DSL or command usage, and 1 for I/O or runtime failure.
 
-`mvn verify` runs the compiler tests, the two native runtime smoke tests, and CLI integration tests. This optional Python 3.10+ command compares a saved CSV with the fixture.
+`mvn verify` runs the compiler tests, the two native runtime smoke tests, and CLI integration tests. This optional Python 3.13+ command compares a saved CSV with the fixture and distinguishes unquoted NULL fields from quoted empty strings.
 
 ```powershell
 python integration-tests/compare_csv.py datasets/expected-revenue.csv output/revenue.csv --numeric total_revenue --numeric total_orders
@@ -55,7 +55,7 @@ SOURCE sales FROM CSV "../datasets/inferred-sales.csv"
 SCHEMA INFER OVERRIDE (posted DATE FORMAT "dd/MM/yyyy")
 ```
 
-CSV inference scans the entire UTF-8 file and keeps a running summary for each column. It recognizes booleans, ISO dates and timestamps, whole numbers, and exact decimals. Empty cells do not affect inference. A column that is all empty, has mixed kinds or significant leading zeros, or exceeds decimal capacity becomes `STRING`. The sample keeps `00101` as text, infers `LONG` for `units` and `DECIMAL(9,4)` for `amount`, and uses the override to parse `posted`. Use column names that follow the DSL's identifier rules. Overrides are checked against actual values when the pipeline runs, using the same conversion rules as an explicit schema. Keep the CSV unchanged between inference and execution.
+CSV inference scans the entire UTF-8 file and keeps a running summary for each column. It recognizes booleans, ISO dates and timestamps, whole numbers, and exact decimals. Unquoted empty fields are NULL and do not affect inference. A quoted empty string is text and makes its column `STRING`, even when the other values look numeric. A column that is all NULL, has mixed kinds or significant leading zeros, or exceeds decimal capacity becomes `STRING`. The sample keeps `00101` as text, infers `LONG` for `units` and `DECIMAL(9,4)` for `amount`, and uses the override to parse `posted`. Use column names that follow the DSL's identifier rules. Overrides are checked against actual values when the pipeline runs, using the same conversion rules as an explicit schema. Keep the CSV unchanged between inference and execution.
 
 PostgreSQL inference reads column metadata and keeps the database column order. It needs a live connection for `validate`, `explain`, `compile`, and `run`. For an unbounded `numeric` column, supply an override such as `SCHEMA INFER OVERRIDE (total DECIMAL(20,4))` to set the required precision and scale. The override must be compatible with the SQL column type. For unsupported types, declare the supported columns explicitly or expose converted values through a view. For custom date or number formats stored as PostgreSQL text, apply `FORMAT` in a projection cast. [PostgreSQL column metadata](https://www.postgresql.org/docs/17/infoschema-columns.html)
 
@@ -102,6 +102,8 @@ The validation command checks the mapping against the live database without inse
 ## Native Hop artifacts
 
 `compile --backend hop` writes the `.hpl` and its JSON metadata under `output/hop`. Use `--artifacts <directory>` to choose another folder. In Hop 2.20.0, use that directory as the project home or point your project's metadata base folder to its `metadata` subdirectory. Open the `.hpl` and select the `etl-local` run configuration. For PostgreSQL pipelines, launch Hop with the five environment variables above. Connection metadata holds variable references. The artifact contains the resolved source schema, DSL value checks, and output column mappings. Use the CLI's `run` command to apply checks and widening from the live PostgreSQL destination schema. Standalone Hop execution relies on compatible destination column definitions. The artifact records absolute CSV paths from the machine that compiled it. On a Turkish-locale JVM, use `-Duser.language=en -Duser.country=US` in Hop's JVM options to work around a reflective field-name issue. The DSL launcher sets these options for the Hop backend. [Apache Hop project metadata](https://hop.apache.org/manual/latest/projects/metadata.html)
+
+For standalone Hop, add `-DHOP_EMPTY_STRING_DIFFERS_FROM_NULL=Y` to `HOP_OPTIONS` before starting Hop. For an export that reads CSV, copy the reader jar from the export's `csv-runtime` directory into Hop's User Defined Java Class library folder at `plugins/transforms/janino/lib`. Hop 2.20.0 supplies the Commons CSV dependency. The DSL CLI supplies the property and reader when running Hop from this project. [Apache Hop configuration](https://hop.apache.org/manual/latest/installation-configuration.html)
 
 ## Dates, timestamps, and exact values
 
@@ -168,11 +170,162 @@ python integration-tests/compare_csv.py output/localized-invoices-hop.csv output
 
 The successful pipeline produces three invoice rows. The last command exits with code 1 and identifies the failing cast and its source position. Strict date parsing follows the JDK's calendar resolver. [Java 21 date/time formatting](https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/time/format/DateTimeFormatter.html)
 
+## NULL, text, and conditional expressions
+
+Use these expressions in a `SELECT` or `MAP` calculated column or in a `FILTER` predicate.
+
+```text
+TRANSFORM details AS SELECT transactions COLUMNS transaction_id,
+    customer IS NULL AS missing_customer,
+    COALESCE(UPPER(TRIM(customer)), "UNKNOWN") AS customer_label,
+    REPLACE(customer, "é", "e") AS customer_slug,
+    CASE
+        WHEN amount IS NULL THEN "missing"
+        WHEN amount >= 1000 THEN "large"
+        ELSE "standard"
+    END AS category
+TRANSFORM selected AS FILTER details WHERE customer_label IS NOT NULL AND category <> "missing"
+```
+
+| Expression | Behavior |
+| --- | --- |
+| `value IS NULL`, `value IS NOT NULL` | Return true or false. Comparisons such as `value = NULL` yield unknown under three-valued logic. |
+| `COALESCE(first, second, ...)` | Takes at least two arguments. Evaluates left to right and returns the first non-null value. If all arguments are null, the result is null. |
+| `TRIM(text)` | Removes Unicode whitespace from both ends of a string and preserves its declared length bound. |
+| `UPPER(text)`, `LOWER(text)` | Apply Unicode case conversion using the root locale. Results use unbounded `STRING` because some characters expand during case conversion. |
+| `REPLACE(text, search, replacement)` | Replaces every literal, case-sensitive occurrence of `search` and returns unbounded `STRING`. Use `""` as the replacement to delete matches. An empty search string leaves the text unchanged. |
+| `CASE WHEN condition THEN value … [ELSE value] END` | Checks Boolean conditions in order. The first true condition selects its result. False and null conditions are skipped. A missing `ELSE` yields null when no condition matches. Expressions can be nested. |
+
+String functions accept string arguments, including bounded strings, and propagate NULL. String results that become empty remain empty strings. `CASE` and `COALESCE` use the lossless common type of their results, ignoring untyped NULL during type selection. For example, an `INTEGER` result can widen to `LONG`, and a `DATE` can widen to a midnight `TIMESTAMP`. If no common type can hold every result exactly, use an explicit `CAST`. An all-untyped null result takes its type from context or uses `STRING` when projected. Unchosen `CASE` results and later `COALESCE` arguments are skipped.
+
+Run the example on both backends. It uses the existing transaction fixture and needs no PostgreSQL connection.
+
+```powershell
+.\etl.ps1 validate examples/data-manipulation.etl
+.\etl.ps1 explain examples/data-manipulation.etl
+.\etl.ps1 run examples/data-manipulation.etl --backend hop
+Copy-Item output/data-manipulation.csv output/data-manipulation-hop.csv
+Copy-Item output/data-manipulation-selected.csv output/data-manipulation-selected-hop.csv
+.\etl.ps1 run examples/data-manipulation.etl --backend spark
+python integration-tests/compare_csv.py output/data-manipulation-hop.csv output/data-manipulation.csv
+python integration-tests/compare_csv.py output/data-manipulation-selected-hop.csv output/data-manipulation-selected.csv
+Import-Csv output/data-manipulation.csv | Sort-Object transaction_id | Format-Table
+Import-Csv output/data-manipulation-selected.csv | Sort-Object transaction_id | Format-Table
+.\etl.ps1 compile examples/data-manipulation.etl --backend hop
+```
+
+- **TRN-04** Transaction `105` has `missing_customer=true` and `customer_label=UNKNOWN`. Its `known_amount` is null.
+- **TRN-05** Transaction `101` has `customer_label=CAFÉ😊`, `customer_key=café😊`, and `customer_slug=Cafe😊`.
+- **TRN-06** Transactions `101` and `103` are `large`. Transactions `102` and `104` are `standard`. Transaction `105` is `missing` and is excluded from the selected output. The comparison should report five rows in the first file and four in the second.
+
+`examples/guarded-conversions.etl` shows how branches can choose a safe conversion. For invoice `101`, `CASE` reads `1,250` with the US format and skips the plain integer cast. For invoice `103`, the result is zero units and a zero amount.
+
+```powershell
+.\etl.ps1 run examples/guarded-conversions.etl --backend hop
+Copy-Item output/guarded-conversions.csv output/guarded-conversions-hop.csv
+.\etl.ps1 run examples/guarded-conversions.etl --backend spark
+python integration-tests/compare_csv.py output/guarded-conversions-hop.csv output/guarded-conversions.csv
+```
+
+## CSV representation of NULL and empty strings
+
+The DSL treats `""` as a valid string and `NULL` as a missing or unknown value. For example, `COALESCE("", "UNKNOWN")` returns `""`, and `TRIM("   ")` returns `""`. To make an empty string NULL explicitly, use `CASE WHEN value = "" THEN NULL ELSE value END`.
+
+The CSV connector uses the following quoting convention. CSV has no universal encoding for NULL. [RFC 4180](https://www.rfc-editor.org/rfc/rfc4180)
+
+```csv
+id,value
+1,
+2,""
+3,"   "
+4,NULL
+```
+
+Row 1 has a NULL value. Row 2 contains an empty string. Row 3 contains three spaces, and row 4 contains the text `NULL`. Both backends write NULL as an unquoted blank and an empty string as `""`. A blank record in a single-column file represents one NULL row. A quoted empty string is invalid in an explicitly numeric or temporal CSV column. Use a bare blank for missing values, or read the column as `STRING` and clean it before casting. Reader or spreadsheet settings that discard blank records or rewrite quotes can erase the distinction. Previously exported bare blanks still read as NULL. PostgreSQL uses its native NULL and empty text values.
+
+The example shows the distinction in filtering, joins, grouping, and counting.
+
+```powershell
+.\etl.ps1 run examples/null-and-empty.etl --backend hop
+Copy-Item output/null-and-empty.csv output/null-and-empty-hop.csv
+.\etl.ps1 run examples/null-and-empty.etl --backend spark
+python integration-tests/compare_csv.py output/null-and-empty-hop.csv output/null-and-empty.csv
+Get-Content output/null-and-empty-counts.csv
+Get-Content output/null-and-empty-joins.csv
+```
+
+The counts file has separate groups for NULL and empty text. The NULL group has `non_null=0` and `all_rows=2`, and the empty text group has both counts equal to `2`. The join pairs IDs `2` and `7`, producing four matches.
+
+The full `mvn clean verify` run on 10 December 2026 passed all 36 tests with `ETL_VERIFY_PG=1` and PostgreSQL 17.7. Both Hop and Spark preserved empty text and SQL NULL on reads and wrote empty text to a `NOT NULL` PostgreSQL column. Both Python CSV comparator tests passed.
+
+## LEFT JOIN and LOOKUP
+
+Use `LEFT JOIN` to keep every row from the left dataset. An unmatched row has NULL in the right-side columns. Like an inner join, it emits a row for each duplicate match. A match requires every key comparison to be true. NULL keys never match, and empty string keys can match. Use qualified column equalities joined by `AND`. The compiler uses a lossless common type for each key pair and preserves the original output column types.
+
+```text
+TRANSFORM joined AS LEFT JOIN orders WITH accounts
+    ON orders.account_id = accounts.account_id AND orders.region = accounts.region
+```
+
+Use `LOOKUP` to enrich a source row with at most one reference row. In `ON (source_key TO reference_key, ...)`, list one or more key pairs. `RETURN` selects reference columns to append. Use `AS` when a returned name would conflict with another column. LOOKUP uses the same key type checks and NULL behavior as a join.
+
+```text
+TRANSFORM enriched AS LOOKUP orders WITH accounts
+    ON (account_id TO account_id, region TO region)
+    RETURN label AS account_label, priority AS chosen_priority
+    ON UNMATCHED KEEP
+    ON DUPLICATE FIRST BY priority DESC
+```
+
+| Policy | Behavior |
+| --- | --- |
+| `ON UNMATCHED KEEP` | Default. Keep the source row and fill the returned columns with NULL. |
+| `ON UNMATCHED DROP` | Omit the source row when no reference row matches. |
+| `ON UNMATCHED FAIL` | Fail execution and identify the lookup, reference, and source key columns. |
+| `ON DUPLICATE FAIL` | Default. Fail if more than one reference row matches a source row. |
+| `ON DUPLICATE FIRST BY priority [ASC\|DESC]` | Choose the lowest value with `ASC` (the default direction) or the highest with `DESC`. The ordering column must be numeric, `DATE`, or `TIMESTAMP`. NULL ranks sort last. A tie at the winning rank fails. |
+
+Duplicate reference keys that never match a source row do not cause a policy error. A reference row with NULL in a returned column still counts as a match. Both backends enforce policies at the LOOKUP stage, including when a later transform filters out the affected row.
+
+Run the CSV-only examples on both backends and compare their output. The comparison requires Python 3.13 or later.
+
+```powershell
+foreach ($example in 'left-join', 'lookup', 'lookup-drop') {
+    .\etl.ps1 run "examples/$example.etl" --backend hop
+    if ($LASTEXITCODE -ne 0) { throw "Hop failed for $example" }
+    Copy-Item "output/$example.csv" "output/$example-hop.csv"
+    .\etl.ps1 run "examples/$example.etl" --backend spark
+    if ($LASTEXITCODE -ne 0) { throw "Spark failed for $example" }
+    python integration-tests/compare_csv.py "output/$example-hop.csv" "output/$example.csv"
+    if ($LASTEXITCODE -ne 0) { throw "CSV comparison failed for $example" }
+}
+
+foreach ($backend in 'hop', 'spark') {
+    .\etl.ps1 run examples/lookup-fail-unmatched.etl --backend $backend
+    "$backend unmatched exit code $LASTEXITCODE"
+    .\etl.ps1 run examples/lookup-fail-duplicate.etl --backend $backend
+    "$backend duplicate exit code $LASTEXITCODE"
+}
+
+.\etl.ps1 explain examples/lookup.etl
+.\etl.ps1 compile examples/lookup.etl --backend hop
+```
+
+| Example | Expected result |
+| --- | --- |
+| `left-join.etl` | 12 rows. Orders `101` and `105` each match three reference rows. Unmatched orders survive with NULL labels. |
+| `lookup.etl` | Eight rows. Orders `101` and `105` get `Preferred` at rank `20`. |
+| `lookup-drop.etl` | Five rows. Orders `101` and `105` get `Basic` at rank `10`. Order `108` survives because it has a match whose label is NULL. |
+| `lookup-fail-unmatched.etl` | Exit code `1` with `no match in 'accounts'`. |
+| `lookup-fail-duplicate.etl` | Exit code `1` with `multiple matching reference rows`. |
+
+The Batch 2 `mvn clean verify` build passed all 41 tests with PostgreSQL 17.7 integration enabled. The native Hop export and both CLI backends produced the expected lookup rows.
+
 ## Language and execution semantics
 
 - Declare datasets before use. Keywords are case-insensitive, identifiers are matched as written, and columns within a schema must have distinct names even when case is ignored.
 - CSV inputs are local UTF-8 files with comma separators, double-quoted fields, and a header matching the declared column names and order. Relative paths resolve from the DSL file. Use forward slashes in Windows paths. CSV output is also a single UTF-8 file with a header. Output row order is unspecified.
-- Empty strings are represented as null. They read and write as empty CSV cells. Filter predicates admit rows that evaluate to true. Logic follows SQL's three-valued rules, and null join keys are excluded. Rows with null group keys form a group. `COUNT(*)` counts all rows, while `COUNT(column)`, `SUM`, and `AVG` ignore nulls. On empty input, an ungrouped aggregate emits one row with zero counts and null sums/averages.
+- Filter predicates admit rows that evaluate to true. Logic follows SQL's three-valued rules, and NULL join keys are excluded. Empty string keys can match. Grouping and distinct preserve empty strings separately from NULL. `COUNT(*)` counts all rows, and `COUNT(column)` counts every non-NULL value, including empty strings. `SUM` and `AVG` ignore NULL. On empty input, an ungrouped aggregate emits one row with zero counts and null sums/averages.
 - `INTEGER` is 32-bit, `LONG` is 64-bit, and integral arithmetic promotes to `LONG`. Text casts accept signed whole numbers for integral targets, decimal or exponent notation for `DECIMAL`, and `true` or `false` for `BOOLEAN`. Invalid conversions, division by zero, and overflow fail at runtime when evaluated.
 - `SELECT dataset COLUMNS ...` projects columns or named expressions. `MAP dataset ADD expression AS alias` adds columns. `RENAME dataset COLUMNS old TO new` renames columns. `DISTINCT dataset` compares the whole row. String comparison supports case-sensitive equality and inequality.
 - `JOIN left WITH right ON ...` is an inner equijoin using qualified keys with a lossless common type, with `AND` for composite keys. Left names are preserved. Colliding right columns get a dataset-name prefix and, if needed, additional leading underscores. Duplicate matches retain their multiplicity.

@@ -19,6 +19,7 @@ public final class TypeValues {
     public static final String INTEGRAL_TEXT = "[+-]?[0-9]+";
     public static final String GROUPING_POSITIONS = "(?<=[0-9])(?=(?:[0-9]{3})+$)";
     public static final String MIDNIGHT = "T00:00:00.000000";
+    public static final String EDGE_WHITESPACE = "(?U)\\A\\s+|\\s+\\z";
     private static final Pattern DECIMAL_PATTERN = Pattern.compile(DECIMAL_TEXT);
     private static final Pattern DATE_PATTERN = Pattern.compile(DATE_TEXT);
     private static final Pattern TIMESTAMP_PATTERN = Pattern.compile(TIMESTAMP_TEXT);

@@ -1,0 +1,21 @@
+PIPELINE NullAndEmpty
+SOURCE sample FROM CSV "../datasets/null-and-empty.csv" SCHEMA (id INTEGER, value STRING)
+
+TRANSFORM examined AS MAP sample ADD
+    value IS NULL AS missing,
+    value IS NOT NULL AS present,
+    COALESCE(value, "UNKNOWN") AS retained,
+    CASE WHEN value = "" THEN NULL ELSE value END AS empty_as_null
+TRANSFORM present_values AS FILTER examined WHERE present
+TRANSFORM keys AS SELECT sample COLUMNS value
+TRANSFORM unique_values AS DISTINCT keys
+TRANSFORM counted AS GROUP sample BY value AGGREGATE COUNT(value) AS non_null, COUNT(*) AS all_rows
+TRANSFORM empty_values AS FILTER sample WHERE value = ""
+TRANSFORM joined AS JOIN sample WITH empty_values ON sample.value = empty_values.value
+TRANSFORM pairs AS SELECT joined COLUMNS id, empty_values_id
+
+OUTPUT examined TO CSV "../output/null-and-empty.csv"
+OUTPUT present_values TO CSV "../output/null-and-empty-present.csv"
+OUTPUT unique_values TO CSV "../output/null-and-empty-unique.csv"
+OUTPUT counted TO CSV "../output/null-and-empty-counts.csv"
+OUTPUT pairs TO CSV "../output/null-and-empty-joins.csv"

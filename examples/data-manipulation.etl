@@ -1,0 +1,23 @@
+PIPELINE DataManipulation
+SOURCE transactions FROM CSV "../datasets/transactions.csv"
+SCHEMA (transaction_id LONG, customer STRING(8), business_date DATE, booked_at TIMESTAMP, amount DECIMAL(20,4))
+
+TRANSFORM details AS SELECT transactions COLUMNS transaction_id,
+    customer IS NULL AS missing_customer,
+    COALESCE(UPPER(TRIM(customer)), "UNKNOWN") AS customer_label,
+    LOWER(TRIM(customer)) AS customer_key,
+    REPLACE(customer, "é", "e") AS customer_slug,
+    CASE
+        WHEN amount IS NULL THEN "missing"
+        WHEN amount >= 1000 THEN "large"
+        ELSE "standard"
+    END AS category,
+    CASE WHEN customer IS NOT NULL THEN
+        CASE WHEN amount IS NULL THEN 0 ELSE amount END
+    END AS known_amount
+
+TRANSFORM selected AS FILTER details WHERE
+    CASE WHEN missing_customer THEN FALSE ELSE known_amount >= 0 END
+
+OUTPUT details TO CSV "../output/data-manipulation.csv"
+OUTPUT selected TO CSV "../output/data-manipulation-selected.csv"
