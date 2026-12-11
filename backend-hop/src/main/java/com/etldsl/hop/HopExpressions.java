@@ -88,7 +88,7 @@ final class HopExpressions {
         };
     }
 
-    private String guarded(String enabled, Supplier<String> calculation) {
+    private <T> T guarded(String enabled, Supplier<T> calculation) {
         String previous = guard;
         guard = enabled;
         try {
@@ -188,6 +188,40 @@ final class HopExpressions {
                     + string(TypeValues.EDGE_WHITESPACE) + ", \"\").isEmpty() ? " + failWhitespace + " : Boolean.TRUE)";
         }
         add(Type.BOOLEAN, value + " == null ? " + failNull + " : (" + valid + ")");
+    }
+
+    private List<String> classifyRule(Plan.ValidationRule rule, List<String> diagnostic) {
+        String oldReason = diagnostic.get(2);
+        String enabled = add(Type.BOOLEAN, "Boolean.valueOf(" + oldReason + " == null)");
+        return guarded(enabled, () -> {
+            String reason;
+            String category;
+            if (rule instanceof Plan.Check check) {
+                var value = expression(check.predicate());
+                reason = add(Type.STRING, "Boolean.TRUE.equals(" + value + ") ? null : " + value + " == null ? "
+                        + string(check.explain(check.reason(true))) + " : " + string(check.explain(check.reason(false))));
+                category = value + " == null ? \"CHECK_NULL\" : \"CHECK_FALSE\"";
+            } else if (rule instanceof Plan.Required required) {
+                var value = expression(required.column());
+                String nullReason = string(required.explain(required.reason("NULL")));
+                String textReason = required.column().type().isString()
+                        ? value + ".isEmpty() ? " + string(required.explain(required.reason("empty"))) + " : "
+                            + value + ".replaceAll(" + string(TypeValues.EDGE_WHITESPACE) + ", \"\").isEmpty() ? "
+                            + string(required.explain(required.reason("whitespace-only"))) + " : null"
+                        : "null";
+                reason = add(Type.STRING, value + " == null ? " + nullReason + " : " + textReason);
+                category = "\"REQUIRED\"";
+            } else {
+                throw new IllegalStateException("UNIQUE requires sorted rows.");
+            }
+            return List.of(add(Type.STRING, string(rule.name())), add(Type.STRING, category), reason);
+        });
+    }
+
+    List<String> firstDiagnostic(Plan.ValidationRule rule, List<String> previous) {
+        var current = classifyRule(rule, previous);
+        return java.util.stream.IntStream.range(0, current.size()).mapToObj(index -> add(Type.STRING,
+                current.getLast() + " == null ? " + previous.get(index) + " : " + current.get(index))).toList();
     }
 
     String cast(String field, Type from, Type to) {

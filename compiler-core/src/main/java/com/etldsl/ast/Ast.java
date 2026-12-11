@@ -18,15 +18,18 @@ public final class Ast {
     public record Endpoint(Format format, String location, Position position) {}
     public record FormatClause(String text, Position position) {}
     public record Field(String name, Type type, FormatClause format, Position position) {}
-    public record Source(String name, Endpoint endpoint, boolean infer, List<Field> fields, Position position)
+    public record ErrorPolicy(String action, String rejected, String limit, boolean percent, Position position) {}
+    public record Source(String name, Endpoint endpoint, boolean infer, List<Field> fields, ErrorPolicy errors, Position position)
             implements Statement {}
     public record Transform(String name, Operation operation, Position position) implements Statement {}
     public record Output(String dataset, Endpoint endpoint, List<Renaming> mapping, Position position) implements Statement {}
 
     public sealed interface Operation permits Filter, Validate, Select, MapColumns, Rename, Distinct, Deduplicate, Union,
-            Sort, Limit, Join, Lookup, Group {}
+            Sort, Limit, Join, Lookup, Group, Quality, Profile {}
     public record Filter(String input, Expr predicate) implements Operation {}
-    public record Validate(String input, List<ValidationRule> rules) implements Operation {}
+    public record Validate(String input, List<ValidationRule> rules, ErrorPolicy errors) implements Operation {}
+    public record Quality(String input, String breakdown) implements Operation {}
+    public record Profile(String input, List<Column> columns) implements Operation {}
     public sealed interface ValidationRule permits Check, Required, Unique {
         String name();
         String message();
@@ -35,8 +38,8 @@ public final class Ast {
     public record Check(String name, Expr predicate, String message, Position position) implements ValidationRule {}
     public record Required(String name, Column column, String message, Position position) implements ValidationRule {}
     public record Unique(String name, List<Column> keys, String message, Position position) implements ValidationRule {}
-    public record Select(String input, List<Projection> columns) implements Operation {}
-    public record MapColumns(String input, List<Projection> columns) implements Operation {}
+    public record Select(String input, List<Projection> columns, ErrorPolicy errors) implements Operation {}
+    public record MapColumns(String input, List<Projection> columns, ErrorPolicy errors) implements Operation {}
     public record Rename(String input, List<Renaming> columns) implements Operation {}
     public record Distinct(String input) implements Operation {}
     public record Deduplicate(String input, List<Column> keys, List<Ordering> order) implements Operation {}

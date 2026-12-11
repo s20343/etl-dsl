@@ -103,7 +103,7 @@ The validation command checks the mapping against the live database without inse
 
 `compile --backend hop` writes the `.hpl` and its JSON metadata under `output/hop`. Use `--artifacts <directory>` to choose another folder. In Hop 2.20.0, use that directory as the project home or point your project's metadata base folder to its `metadata` subdirectory. Open the `.hpl` and select the `etl-local` run configuration. For PostgreSQL pipelines, launch Hop with the five environment variables above. Connection metadata holds variable references. The artifact contains the resolved source schema, DSL value checks, and output column mappings. Use the CLI's `run` command to apply checks and widening from the live PostgreSQL destination schema. Standalone Hop execution relies on compatible destination column definitions. The artifact records absolute CSV paths from the machine that compiled it. On a Turkish-locale JVM, use `-Duser.language=en -Duser.country=US` in Hop's JVM options to work around a reflective field-name issue. The DSL launcher sets these options for the Hop backend. [Apache Hop project metadata](https://hop.apache.org/manual/latest/projects/metadata.html)
 
-For standalone Hop, add `-DHOP_EMPTY_STRING_DIFFERS_FROM_NULL=Y` to `HOP_OPTIONS` before starting Hop. For an export that reads CSV or uses advanced scalar functions, copy the runtime jar from the export's `csv-runtime` directory into Hop's Java Class and expression library folder at `plugins/transforms/janino/lib`. Hop 2.20.0 supplies the Commons CSV dependency. The DSL CLI supplies the property and runtime when running Hop from this project. [Apache Hop configuration](https://hop.apache.org/manual/latest/installation-configuration.html)
+For standalone Hop, add `-DHOP_EMPTY_STRING_DIFFERS_FROM_NULL=Y` to `HOP_OPTIONS` before starting Hop. For an export that reads CSV, uses advanced scalar functions, or classifies conversion errors, copy the runtime jars from the export's `csv-runtime` directory into Hop's Java Class and expression library folder at `plugins/transforms/janino/lib`. Hop 2.20.0 supplies the Commons CSV dependency. The DSL CLI supplies the property and runtime when running Hop from this project. [Apache Hop configuration](https://hop.apache.org/manual/latest/installation-configuration.html)
 
 ## Dates, timestamps, and exact values
 
@@ -398,7 +398,7 @@ TRANSFORM verified AS VALIDATE eligible
 
 `MESSAGE "text"` adds a custom message to any rule. Diagnostics identify the validation stage, input dataset, rule name, and reason. A rule expression that itself raises an error, such as a cast of invalid text, reports the underlying expression error and its source location when available.
 
-Validation fails execution when a violation is detected. Rules apply to every row reaching this stage, including rows discarded by downstream filters, projections, or limits. Empty datasets pass. When more than one violation exists, the first reported violation can depend on execution order. Uniqueness checks may reorder rows. Output commit behavior remains per destination.
+By default, validation fails execution when a violation is detected. Rules apply to every row reaching this stage, including rows discarded by downstream filters, projections, or limits. Empty datasets pass. When more than one row violates a rule, the first reported violation under the default policy can depend on execution order. Uniqueness checks may reorder rows. Output commit behavior remains per destination.
 
 ```powershell
 foreach ($backend in 'hop', 'spark') {
@@ -416,6 +416,160 @@ The successful pipeline writes four unchanged transactions, IDs `101` through `1
 To check the other failure modes, copy `examples/validation.etl` within the `examples` directory and run the copy on both backends. In one run, change `price_range` to `CHECK amount > 0 AND amount <= 10000` and expect `CHECK evaluated to FALSE` for `price_range`. In a separate run, restore that rule and change `transaction_key` to `UNIQUE (customer)`. Expect `Duplicate key for columns [customer]` because `Acme` appears three times. Both changes should produce exit code `1`.
 
 The 11 December 2026 `mvn clean verify` run passed all 51 tests with PostgreSQL 17.7 integration enabled. The validation tests ran on both Hop and Spark.
+
+## Row-level error handling
+
+Put `ON ERROR` at the end of a CSV `SOURCE`, a `VALIDATE` rule list, or a `SELECT` or `MAP` column list containing an explicit top-level `CAST`. Each policy belongs to that stage.
+
+```text
+SOURCE incoming FROM CSV "orders.csv" SCHEMA (id INTEGER, code STRING, quantity INTEGER)
+    ON ERROR REJECT TO unreadable_orders
+TRANSFORM clean AS VALIDATE incoming
+    RULE code_required REQUIRED code MESSAGE "Enter an order code.",
+    RULE positive_quantity CHECK quantity > 0
+    ON ERROR REJECT TO invalid_orders
+TRANSFORM narrowed AS SELECT clean COLUMNS id, CAST(code AS STRING(4)) AS short_code
+    ON ERROR SKIP
+OUTPUT unreadable_orders TO CSV "conversion-errors.csv"
+OUTPUT invalid_orders TO CSV "validation-errors.csv"
+OUTPUT narrowed TO CSV "orders-clean.csv"
+```
+
+| Policy | Result |
+| --- | --- |
+| `ON ERROR FAIL` | Stops execution on a data error. Omitting the clause has the same behavior. |
+| `ON ERROR SKIP` | Excludes the row from the stage result and continues. |
+| `ON ERROR REJECT TO name` | Excludes the row from the stage result and adds it to the named dataset. Subsequent statements can read either dataset. |
+
+Recovery covers failed `CHECK`, `REQUIRED`, and `UNIQUE` rules and the checked conversion of CSV fields and projected `CAST` results. Conversion categories are `INVALID_CONVERSION`, `NUMERIC_OVERFLOW`, `PRECISION_LOSS`, and `STRING_TRUNCATION`. Validation categories are `CHECK_FALSE`, `CHECK_NULL`, `REQUIRED`, and `DUPLICATE_KEY`.
+
+With SKIP or REJECT, each row receives at most one diagnostic. The first failing rule or conversion in declaration order supplies its reason. Every row sharing a duplicate `UNIQUE` key fails that rule, including rows whose error was already recorded by an earlier rule. The duplicate check uses the entire input to that validation stage. A later filter or limit cannot change these decisions. Accepted or rejected rows can be sorted explicitly before output.
+
+Recovery applies to a parsed CSV record or a typed row. Unreadable files, invalid CSV headers or record structure, failed database operations, invalid DSL, and runtime failures outside the covered conversions or rules still fail execution. A CAST inside a larger expression, such as a CHECK condition or a CASE branch, uses strict evaluation. To recover that conversion, put it in a preceding SELECT or MAP as a selected CAST. Destination constraints and checks still use strict handling.
+
+Rejected datasets contain the original stage input columns, followed by five text columns.
+
+| Column | Contents |
+| --- | --- |
+| `_etl_source` | Input dataset for the stage, or the CSV source name when conversion occurred at ingestion |
+| `_etl_stage` | Name of the SOURCE or TRANSFORM that rejected the row |
+| `_etl_item` | Input column, calculated column alias, or validation rule name |
+| `_etl_category` | Stable category from the lists above |
+| `_etl_reason` | Reason for the failure, including the rule's optional custom message |
+
+CSV source rejects preserve all fields as unbounded text, including invalid values and leading zeros. Transformation rejects retain the types and values of their input dataset. Both preserve NULL, empty text, and whitespace according to the existing connector semantics. REJECT requires these diagnostic names to be available in the rejected schema. Use SELECT or RENAME before a later rejection to resolve collisions. Write rejected datasets with normal CSV or PostgreSQL OUTPUT statements. PostgreSQL destinations need compatible types, such as `text` for raw CSV fields and diagnostic columns.
+
+### Verify the three policies
+
+From the repository root in PowerShell, after building with Java 21, run the three examples on both backends.
+
+```powershell
+foreach ($backend in 'hop', 'spark') {
+    .\etl.ps1 run examples/quality-fail.etl --backend $backend
+    if ($LASTEXITCODE -ne 1) { throw "Expected FAIL to stop on $backend." }
+
+    .\etl.ps1 run examples/quality-skip.etl --backend $backend
+    if ($LASTEXITCODE -ne 0) { throw "SKIP failed on $backend." }
+    .\etl.ps1 run examples/quality-reject.etl --backend $backend
+    if ($LASTEXITCODE -ne 0) { throw "REJECT failed on $backend." }
+
+    foreach ($name in 'quality-skipped', 'quality-valid', 'quality-conversion-errors', 'quality-validation-errors') {
+        Copy-Item "output/$name.csv" "output/$name-$backend.csv"
+    }
+}
+foreach ($name in 'quality-skipped', 'quality-valid', 'quality-conversion-errors', 'quality-validation-errors') {
+    python integration-tests/compare_csv.py "output/$name-hop.csv" "output/$name-spark.csv"
+}
+```
+
+FAIL reports invalid text for `orders.quantity`. SKIP and REJECT both accept IDs `1` and `12`. The two REJECT outputs contain four conversion errors (IDs `5`–`8`) and six validation errors (IDs `2`–`4` and `9`–`11`), accounting for all 12 input records. Both duplicates, IDs `9` and `10`, have category `DUPLICATE_KEY`. To verify standalone Hop, export with `.\etl.ps1 compile examples/quality-reject.etl --backend hop` and run `QualityReject.hpl` with the `etl-local` configuration and exported runtime jars.
+
+To check PostgreSQL loading, start the Compose database and load the connection variables from the build and run section. Create a test table, then add a PostgreSQL output to a copy of the REJECT example.
+
+```powershell
+@'
+CREATE TABLE IF NOT EXISTS public.quality_audit (
+    id text, code text, quantity text, amount text, label text,
+    _etl_source text, _etl_stage text, _etl_item text, _etl_category text, _etl_reason text
+);
+'@ | docker compose exec -T postgres psql -v ON_ERROR_STOP=1 -U $env:ETL_PG_USER -d $env:ETL_PG_DATABASE
+
+Copy-Item examples/quality-reject.etl examples/quality-reject-postgres.etl
+Add-Content examples/quality-reject-postgres.etl 'OUTPUT conversion_errors TO POSTGRESQL "public.quality_audit"'
+.\etl.ps1 run examples/quality-reject-postgres.etl --backend hop
+.\etl.ps1 run examples/quality-reject-postgres.etl --backend spark
+docker compose exec -T postgres psql -U $env:ETL_PG_USER -d $env:ETL_PG_DATABASE -c 'SELECT id, quantity, _etl_category FROM public.quality_audit ORDER BY id'
+```
+
+Each run appends four raw conversion rejects. An initially empty table has eight rows after both runs. For example, each row with ID `5` has the original quantity `oops` and category `INVALID_CONVERSION`.
+
+The 11 December 2026 `mvn clean verify` run passed all 57 tests with PostgreSQL 17.7 integration enabled. Both backends passed the rejected-row PostgreSQL test.
+
+## Quality thresholds and reports
+
+```text
+TRANSFORM clean AS VALIDATE orders
+    RULE code_required REQUIRED code,
+    RULE positive_quantity CHECK quantity > 0
+    ON ERROR REJECT TO rejected MAX ERRORS 5 PERCENT
+TRANSFORM totals AS QUALITY clean
+TRANSFORM by_rule AS QUALITY clean BY RULE
+OUTPUT totals TO CSV "quality-totals.csv"
+```
+
+Attach `MAX ERRORS n` or `MAX ERRORS n PERCENT` to an `ON ERROR SKIP` or `ON ERROR REJECT TO name` clause. Counts are whole numbers from zero through LONG's maximum. Percent limits may be fractional and range from zero through 100. The denominator is all rows entering that stage, before its accepted and rejected outputs and before any downstream operations. Each invalid row contributes once. Equality passes, and empty stages pass every allowed limit. The limit uses the exact ratio. For example, one error in three rows exceeds `33.333333 PERCENT`.
+
+A limit gates every output that depends on the stage, including its quality reports. Failed stages do not publish their reports, and fatal errors retain strict handling. Destinations independent of the failed stage follow their usual commit behavior.
+
+The CLI stages Hop CSV outputs and writes headers for successful empty results. An exported standalone Hop pipeline opens threshold-dependent CSV files when the first output row arrives. A successful empty result therefore creates no file for that standalone destination.
+
+`QUALITY` reads a stage using SKIP or REJECT, with or without a threshold.
+
+| Report | Schema |
+| --- | --- |
+| `QUALITY stage` | `stage STRING`, then `total_records`, `accepted_records`, `invalid_records`, `skipped_records`, and `rejected_records` as LONG, then `acceptance_percent` and `error_percent` as DECIMAL(9,6). |
+| `QUALITY stage BY CATEGORY` | `stage STRING`, `category STRING`, `invalid_records LONG`. |
+| `QUALITY stage BY RULE` | `stage STRING`, `rule STRING`, `invalid_records LONG`. Use a VALIDATE stage for this report. |
+
+Summary reports always emit one row, with zero counts and percentages for empty inputs. Percentages round half up to six decimal places. Breakdown reports emit one row per observed first-failure category or rule. An input without invalid rows has an empty breakdown. Reports use the stage's classification, including SKIP decisions, and can be output to compatible PostgreSQL tables.
+
+```powershell
+foreach ($backend in 'hop', 'spark') {
+    .\etl.ps1 run examples/quality-monitor.etl --backend $backend
+    Import-Csv output/quality-monitor-source.csv
+    Import-Csv output/quality-monitor-validation.csv
+}
+```
+
+The source report has 12 processed, 8 accepted, and 4 skipped rows. The validation report has 8 processed, 2 accepted, and 6 rejected rows at exactly 75 percent. The preview has zero rows. Lowering the validation threshold to `74.99 PERCENT` fails execution with `6 invalid of 8 records`.
+
+## Dataset profiling
+
+Use `PROFILE dataset` for all input columns or `PROFILE dataset COLUMNS name, ...` for a subset. The result contains one row per selected column. It can be queried with the usual transformations or written to CSV or PostgreSQL.
+
+| Output columns | Type and meaning |
+| --- | --- |
+| `column_name`, `data_type` | STRING column name and the resolved DSL type, including type parameters. |
+| `total_rows`, `non_null_count`, `null_count`, `distinct_non_null_count` | LONG exact counts for every column type. |
+| `null_percent` | DECIMAL(9,6), rounded half up. An empty input gives zero. |
+| `empty_string_count`, `whitespace_only_count` | LONG counts for text, and NULL for other column types. The whitespace count includes only nonempty text containing Unicode whitespace. |
+| `min_value`, `max_value` | Canonical STRING representations of the exact extrema for numeric, DATE, and TIMESTAMP columns. |
+| `average_value` | Canonical STRING representation of the numeric AVG. It uses DECIMAL(38, max(8, input scale)) with one half-up rounding, like GROUP AVG. |
+
+Extrema and averages share a stable STRING schema so a single report can hold dates, timestamps, and full-precision numbers. Metrics that do not apply or have no non-NULL input are NULL. An empty input still produces a row for each selected column. Exact distinct counting can use substantial memory on high-cardinality data.
+
+```powershell
+foreach ($backend in 'hop', 'spark') {
+    .\etl.ps1 run examples/quality-profile.etl --backend $backend
+    Import-Csv output/quality-profile.csv | Format-Table
+}
+.\etl.ps1 compile examples/quality-monitor.etl --backend hop
+.\etl.ps1 compile examples/quality-profile.etl --backend hop
+```
+
+The profile has three rows, each based on the eight orders accepted at ingestion. The `code` row has one NULL, one empty string, one whitespace-only value, and five distinct non-NULL values. The `quantity` row has minimum `-5`, maximum `4`, and average `1.37500000`. The two exports can be run in standalone Hop with the `etl-local` configuration and exported runtime jars.
+
+The final 11 December 2026 `mvn clean verify` run passed all 64 tests with PostgreSQL 17.7 enabled. Both backends passed threshold enforcement and PostgreSQL report output checks. Standalone Hop matched Spark's five nonempty report CSVs and preserved an existing dependent CSV when a threshold failed.
 
 ## Language and execution semantics
 

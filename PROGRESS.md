@@ -153,6 +153,40 @@ Final `mvn clean verify` with `ETL_VERIFY_PG=1` passed on 11 December 2026 in 12
 | Execution and tests | Updated `HopExpressions.java`, `HopPipelineBuilder.java`, `SparkBackend.java`, `EtlCompilerTest.java`, and `PipelineIT.java`. |
 | Examples and docs | Added `validation.etl` and `validation-failure.etl` using the existing transaction fixture. Updated `README.md` and `PROGRESS.md`. |
 
+## Milestone 4 Batch 2 row-level error handling
+
+| Item | Implementation |
+| --- | --- |
+| DQ-02 | CSV source conversion and selected casts use shared checked conversions with explicit categories. Validation classifies rule failures. Structural input, I/O, database, compiler, and unrelated expression errors retain strict handling. |
+| DQ-03 | The typed plan supports FAIL, SKIP, and REJECT. FAIL is the default. The first failing rule or conversion is recorded for each row under SKIP or REJECT. Every duplicate member fails UNIQUE, using keys from the entire stage input. |
+| DQ-04 | A rejected dataset references its owning stage and contains the original input plus five text diagnostic columns. CSV source rejects retain raw text. Rejected datasets participate in normal transforms and outputs. |
+
+Hop classifies rows in native pipeline transforms and gives each consumer a draining sort before branching. Spark materializes each classified dataset before filtering it into accepted and rejected rows. Both views use the same classification, including when they feed blocking transforms.
+
+The REJECT example produced the same two accepted rows, four conversion errors, and six validation errors on Hop and Spark. Standalone Hop 2.20.0 ran the compiled `QualityReject.hpl` with the exported runtime jars and matched all three Spark CSV outputs, including a run with a numeric format on the CSV amount column. A larger Hop pipeline joined 12,025 accepted and rejected pairs through the same classification stage.
+
+A separate cross-backend check matched the accepted and rejected CSVs for formatted dates, invalid booleans, and timestamp-to-date precision loss. The rejected timestamp rows retained their original microseconds.
+
+The test runner requests UTF-8 output and preserves the subprocess exit status when native diagnostics contain non-UTF-8 bytes. This corrected a Windows log decoding error in the formatted CAST integration test.
+
+Final `mvn clean verify` with `ETL_VERIFY_PG=1` passed on 11 December 2026 in 12 minutes 45 seconds. All 57 tests passed, including 20 compiler tests, two backend smoke tests, and 35 integration tests, with zero failures, errors, or skips. The PostgreSQL rejection test loaded raw values and diagnostic columns through both Hop and Spark. The temporary PostgreSQL 17.7 server stopped after verification.
+
+## Milestone 4 Batch 3 quality monitoring
+
+The typed plan now carries stage-level count and percentage thresholds and named quality report datasets. Both backends aggregate the original row classifications. Hop gates threshold-dependent branches with a buffering Group By transform, and Spark checks the materialized classification before writing outputs. Exact threshold comparisons are independent of percentage rounding in reports.
+
+The Batch 3 focused `mvn verify` on 11 December 2026 passed in 2 minutes 29 seconds. It ran 21 compiler tests, two backend smoke tests, and three monitoring integration tests with zero failures, errors, or skips. The monitoring tests ran both backends and covered thresholds, exact percentage boundaries, stage-level reporting, and empty and all-invalid inputs.
+
+## Milestone 4 Batch 4 dataset profiling
+
+The typed `PROFILE` stage accepts all or selected columns. Both adapters calculate exact counts and supported extrema and averages in one native aggregate. A fixed report schema keeps mixed-type statistics in canonical text without reducing precision.
+
+The focused Batch 4 run with PostgreSQL enabled passed on 11 December 2026 in 1 minute 41 seconds. It ran 22 compiler tests, two backend smoke tests, and three integration tests with zero failures, errors, or skips. Both adapters produced exact profiles and loaded the monitoring and profiling reports into PostgreSQL. The database test confirmed that threshold failures added no rows to either dependent destination.
+
+The focused PostgreSQL rerun verified the additional guard for outputs that combine a gated stream with other inputs. Standalone Hop 2.20.0 matched all five nonempty monitoring and profiling CSVs produced by Spark. An exported pipeline with an exceeded threshold and a UNION exited with code 1 and preserved an existing dependent CSV.
+
+Final `mvn clean verify` with `ETL_VERIFY_PG=1` passed on 11 December 2026 in 14 minutes 29 seconds. All 64 tests passed, including 22 compiler tests, two backend smoke tests, and 40 integration tests, with zero failures, errors, or skips. The temporary PostgreSQL 17.7 server stopped after verification. This completes all eight Milestone 4 data quality tasks.
+
 ## Supported operations
 
 | Operation | Apache Hop | Apache Spark |
@@ -170,6 +204,8 @@ Final `mvn clean verify` with `ETL_VERIFY_PG=1` passed on 11 December 2026 in 12
 | Numeric and temporal scalar functions | Java expressions using the shared scalar runtime | DataFrame scalar expressions using the shared runtime |
 | Ordered sort and limit | Sort Rows and Java Class row limit | Ordered single-partition DataFrame and limit |
 | Declarative validation | Checked expressions and sorted key validation | Checked predicates and partition counts |
+| Quality thresholds and reports | Group By over classified rows with buffered threshold enforcement | Aggregates over cached classifications before output |
+| Exact dataset profiling | One Group By with exact distinct counts | One DataFrame aggregate with exact distinct counts |
 
 ## Technical decisions
 

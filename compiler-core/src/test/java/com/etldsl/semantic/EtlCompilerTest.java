@@ -46,6 +46,85 @@ class EtlCompilerTest {
     }
 
     @Test
+    void validatesMonitoringLimitsAndReportOwners() {
+        var plan = compiler.compile(source + """
+                TRANSFORM q AS VALIDATE input RULE required_id REQUIRED id ON ERROR SKIP MAX ERRORS 12.5 PERCENT
+                TRANSFORM stats AS QUALITY q
+                TRANSFORM breakdown AS QUALITY q BY RULE
+                OUTPUT stats TO CSV "stats.csv"
+                OUTPUT breakdown TO CSV "breakdown.csv"
+                """);
+        var threshold = ((Plan.Validate) plan.datasets().get(1)).errors().threshold();
+        assertTrue(threshold.percent());
+        assertEquals("12.5", threshold.limit().toPlainString());
+        assertEquals(Type.LONG, plan.datasets().get(2).schema().field("invalid_records").type());
+        assertEquals(Type.STRING, plan.datasets().get(3).schema().field("rule").type());
+        for (String value : List.of("-1", "1.5", "9223372036854775808", "100.01 PERCENT", "-0.1 PERCENT")) {
+            assertInvalid("TRANSFORM q AS VALIDATE input RULE id_ok REQUIRED id ON ERROR SKIP MAX ERRORS "
+                    + value + "\nOUTPUT q TO CSV \"q.csv\"\n", "MAX ERRORS");
+        }
+        assertInvalid("TRANSFORM q AS VALIDATE input RULE id_ok REQUIRED id ON ERROR FAIL MAX ERRORS 1\n"
+                + "OUTPUT q TO CSV \"q.csv\"\n", "requires ON ERROR SKIP or REJECT");
+        assertInvalid("TRANSFORM q AS QUALITY input\nOUTPUT q TO CSV \"q.csv\"\n", "requires a stage using");
+        assertInvalid("SOURCE s FROM CSV \"s.csv\" SCHEMA (id INTEGER) ON ERROR SKIP\n"
+                + "TRANSFORM q AS QUALITY s BY RULE\nOUTPUT q TO CSV \"q.csv\"\n", "requires a VALIDATE stage");
+    }
+
+    @Test
+    void typesProfileColumnsAndValidatesTheirNames() {
+        var plan = compiler.compile(source + """
+                TRANSFORM selected AS PROFILE input COLUMNS input.country, amount
+                TRANSFORM all_columns AS PROFILE input
+                OUTPUT selected TO CSV "selected.csv"
+                OUTPUT all_columns TO CSV "all.csv"
+                """);
+        var selected = (Plan.Profile) plan.datasets().get(1);
+        assertEquals(List.of(new Plan.Column("country", Type.STRING), new Plan.Column("amount", Type.DECIMAL)),
+                selected.columns());
+        assertEquals(3, ((Plan.Profile) plan.datasets().get(2)).columns().size());
+        assertEquals(Plan.PERCENTAGE, selected.schema().field("null_percent").type());
+        assertEquals(Type.STRING, selected.schema().field("average_value").type());
+        assertInvalid("TRANSFORM q AS PROFILE input COLUMNS missing\nOUTPUT q TO CSV \"q.csv\"\n", "Unknown column");
+        assertInvalid("TRANSFORM q AS PROFILE input COLUMNS id, input.id\nOUTPUT q TO CSV \"q.csv\"\n", "Repeated PROFILE column");
+    }
+
+    @Test
+    void typesRejectedBranchesAndValidatesErrorPolicyLocations() {
+        var plan = compiler.compile("""
+                PIPELINE Recovery
+                SOURCE input FROM CSV "input.csv" SCHEMA (id INTEGER, code STRING)
+                    ON ERROR REJECT TO bad_input
+                TRANSFORM typed AS MAP input ADD CAST(code AS INTEGER) AS converted ON ERROR REJECT TO bad_cast
+                TRANSFORM checked AS VALIDATE typed RULE key UNIQUE (converted) ON ERROR SKIP
+                OUTPUT bad_input TO CSV "input_errors.csv"
+                OUTPUT bad_cast TO CSV "cast_errors.csv"
+                OUTPUT checked TO CSV "valid.csv"
+                """);
+        var raw = (Plan.Rejected) plan.datasets().get(1);
+        assertEquals(List.of("input"), raw.inputs());
+        assertEquals(Type.STRING, raw.schema().field("id").type());
+        assertEquals(List.of("id", "code", "_etl_source", "_etl_stage", "_etl_item", "_etl_category", "_etl_reason"),
+                raw.schema().names());
+        var typed = (Plan.Rejected) plan.datasets().get(3);
+        assertEquals(List.of("typed"), typed.inputs());
+        assertEquals(Type.INTEGER, typed.schema().field("id").type());
+        assertEquals(raw.schema().names(), typed.schema().names());
+        assertEquals(Plan.ErrorAction.SKIP, ((Plan.Validate) plan.datasets().getLast()).errors().action());
+        assertInvalid("TRANSFORM q AS VALIDATE input RULE req REQUIRED id ON ERROR REJECT TO input\n"
+                + "OUTPUT q TO CSV \"q.csv\"\n", "Duplicate dataset 'input'");
+        assertInvalid("TRANSFORM q AS SELECT input COLUMNS id ON ERROR SKIP\nOUTPUT q TO CSV \"q.csv\"\n",
+                "requires a selected CAST");
+        assertInvalid("""
+                SOURCE source_rows FROM CSV "input.csv" SCHEMA (_ETL_REASON STRING) ON ERROR REJECT TO errors
+                OUTPUT errors TO CSV "errors.csv"
+                """, "conflicts with an input column");
+        assertInvalid("""
+                SOURCE records FROM POSTGRESQL "records" SCHEMA (id INTEGER) ON ERROR SKIP
+                OUTPUT records TO CSV "records.csv"
+                """, "requires a CSV source");
+    }
+
+    @Test
     void typesUnionByNameAndValidatesDeduplicationColumns() {
         var plan = compiler.compile("""
                 PIPELINE DatasetOperations

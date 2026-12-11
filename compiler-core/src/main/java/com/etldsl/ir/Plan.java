@@ -4,6 +4,7 @@ import com.etldsl.diagnostics.Position;
 import com.etldsl.types.Schema;
 import com.etldsl.types.TextFormat;
 import com.etldsl.types.Type;
+import java.math.BigDecimal;
 import java.util.List;
 import java.util.Map;
 
@@ -18,15 +19,44 @@ public record Plan(String name, List<Dataset> datasets, List<Output> outputs) {
     public record Endpoint(Format format, String location) {}
     public record Output(String dataset, Schema schema, Endpoint endpoint, Position position) {}
 
-    public sealed interface Dataset permits Source, Filter, Validate, Projection, Distinct, Deduplicate, Union,
-            Sort, Limit, Join, Lookup, Group {
+    public enum ErrorAction { FAIL, SKIP, REJECT }
+    public record ErrorPolicy(ErrorAction action, String rejected, ErrorThreshold threshold) {
+        public static final ErrorPolicy FAIL = new ErrorPolicy(ErrorAction.FAIL, null, null);
+        public boolean recovers() { return action != ErrorAction.FAIL; }
+    }
+    public record ErrorThreshold(BigDecimal limit, boolean percent) {}
+    public static final Type PERCENTAGE = Type.decimal(9, 6);
+
+    public enum ErrorCategory { CHECK_FALSE, CHECK_NULL, REQUIRED, DUPLICATE_KEY }
+
+    public static final List<String> ERROR_COLUMNS = List.of("_etl_source", "_etl_stage", "_etl_item",
+            "_etl_category", "_etl_reason");
+
+    public sealed interface Dataset permits Recoverable, Rejected, Filter, Distinct, Deduplicate, Union,
+            Sort, Limit, Join, Lookup, Group, Quality, Profile {
         String name();
         Schema schema();
         Position position();
         List<String> inputs();
     }
+    public sealed interface Recoverable extends Dataset permits Source, Validate, Projection {
+        ErrorPolicy errors();
+    }
+    public record Rejected(String name, Schema schema, String owner, Position position) implements Dataset {
+        @Override public List<String> inputs() { return List.of(owner); }
+    }
+    public enum QualityBreakdown { SUMMARY, CATEGORY, RULE }
+    public record Quality(String name, Schema schema, String owner, QualityBreakdown breakdown, Position position)
+            implements Dataset {
+        @Override public List<String> inputs() { return List.of(owner); }
+    }
+    public record Profile(String name, Schema schema, String input, List<Column> columns, Position position)
+            implements Dataset {
+        public Profile { columns = List.copyOf(columns); }
+        @Override public List<String> inputs() { return List.of(input); }
+    }
     public record Source(String name, Schema schema, Endpoint endpoint, Map<String, TextFormat> formats,
-                         Position position) implements Dataset {
+                         ErrorPolicy errors, Position position) implements Recoverable {
         public Source { formats = Map.copyOf(formats); }
         @Override public List<String> inputs() { return List.of(); }
     }
@@ -34,21 +64,24 @@ public record Plan(String name, List<Dataset> datasets, List<Output> outputs) {
             implements Dataset {
         @Override public List<String> inputs() { return List.of(input); }
     }
-    public record Validate(String name, Schema schema, String input, List<ValidationRule> rules, Position position)
-            implements Dataset {
+    public record Validate(String name, Schema schema, String input, List<ValidationRule> rules, ErrorPolicy errors,
+                           Position position) implements Recoverable {
         public Validate { rules = List.copyOf(rules); }
         @Override public List<String> inputs() { return List.of(input); }
 
         public String failure(ValidationRule rule, String reason) {
-            return "VALIDATE '" + name + "' on dataset '" + input + "', rule '" + rule.name() + "': " + reason
-                    + (rule.message() == null ? "" : " " + rule.message());
+            return "VALIDATE '" + name + "' on dataset '" + input + "', rule '" + rule.name() + "': "
+                    + rule.explain(reason);
         }
     }
     public sealed interface ValidationRule permits Check, Required, Unique {
         String name();
         String message();
+        default String explain(String reason) { return message() == null ? reason : reason + " " + message(); }
     }
-    public record Check(String name, Expr predicate, String message) implements ValidationRule {}
+    public record Check(String name, Expr predicate, String message) implements ValidationRule {
+        public String reason(boolean missing) { return "CHECK evaluated to " + (missing ? "NULL" : "FALSE") + "."; }
+    }
     public record Required(String name, Column column, String message) implements ValidationRule {
         public String reason(String status) {
             return "Required field '" + column.name() + "' is " + status + ".";
@@ -58,8 +91,11 @@ public record Plan(String name, List<Dataset> datasets, List<Output> outputs) {
         public Unique { keys = List.copyOf(keys); }
         public String reason() { return "Duplicate key for columns " + keys + "."; }
     }
-    public record Projection(String name, Schema schema, String input, List<Selection> selections, Position position)
-            implements Dataset {
+    public record Projection(String name, Schema schema, String input, List<Selection> selections, ErrorPolicy errors,
+                             Position position) implements Recoverable {
+        public Projection(String name, Schema schema, String input, List<Selection> selections, Position position) {
+            this(name, schema, input, selections, ErrorPolicy.FAIL, position);
+        }
         public Projection { selections = List.copyOf(selections); }
         @Override public List<String> inputs() { return List.of(input); }
     }

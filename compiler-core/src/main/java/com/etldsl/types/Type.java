@@ -50,6 +50,8 @@ public record Type(Kind kind, int precision, int scale, int length) implements S
     public boolean isDecimal() { return kind == Kind.DECIMAL; }
     public boolean isString() { return kind == Kind.STRING; }
 
+    public Type averageType() { return decimal(MAX_PRECISION, Math.max(DECIMAL.scale(), scale)); }
+
     /** Exact decimal representation of an integral or decimal type. */
     public Type asDecimal() {
         return switch (kind) {

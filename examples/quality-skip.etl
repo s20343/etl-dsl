@@ -1,0 +1,11 @@
+PIPELINE QualitySkip
+SOURCE orders FROM CSV "../datasets/quality-records.csv"
+SCHEMA (id INTEGER, code STRING, quantity INTEGER, amount DECIMAL(5,2), label STRING(4))
+ON ERROR SKIP
+TRANSFORM clean AS VALIDATE orders
+    RULE code_required REQUIRED code MESSAGE "Enter an order code.",
+    RULE positive_quantity CHECK quantity > 0,
+    RULE order_key UNIQUE (code, quantity)
+    ON ERROR SKIP
+TRANSFORM sorted AS SORT clean BY id
+OUTPUT sorted TO CSV "../output/quality-skipped.csv"

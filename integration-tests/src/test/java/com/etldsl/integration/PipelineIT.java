@@ -5,6 +5,7 @@ import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 import java.io.File;
 import java.math.BigDecimal;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
@@ -197,6 +198,395 @@ class PipelineIT {
                 assertTrue(result.log().contains("VALIDATE 'checked' on dataset 'records', rule 'problem': "
                         + invalid.reason() + " Review the input."), result.log());
                 assertFalse(Files.exists(temp.resolve("should-not-write.csv")));
+            }
+        }
+    }
+
+    @Test
+    void rejectsConversionsAndValidationWithExactlyOneOriginalRecordPerFailure() throws Exception {
+        var file = example("quality-reject.etl");
+        Files.copy(ROOT.resolve("datasets/quality-records.csv"), temp.resolve("datasets/quality-records.csv"));
+        var output = temp.resolve("output");
+        var columns = List.of("id", "code", "quantity", "amount", "label");
+        var rejectedColumns = new ArrayList<>(columns);
+        rejectedColumns.addAll(List.of("_etl_source", "_etl_stage", "_etl_item", "_etl_category", "_etl_reason"));
+        assertSuccess(cli("compile", file, "hop"));
+        for (String backend : BACKENDS) {
+            assertSuccess(cli("run", file, backend));
+            assertCsv(output.resolve("quality-valid.csv"), columns, List.of(),
+                    List.of(row("1", "ok", "3", "1.25", "GOOD"), row("12", "ok", "4", "1.25", "")));
+            assertCsv(output.resolve("quality-conversion-errors.csv"), rejectedColumns, List.of(), List.of(
+                    row("5", "ok", "oops", "1.25", "OK", "orders", "orders", "quantity", "INVALID_CONVERSION",
+                            "orders.quantity: Invalid text for INTEGER"),
+                    row("6", "ok", "2147483648", "1.25", "OK", "orders", "orders", "quantity", "NUMERIC_OVERFLOW",
+                            "orders.quantity: numeric overflow for INTEGER"),
+                    row("7", "ok", "3", "1.234", "OK", "orders", "orders", "amount", "PRECISION_LOSS",
+                            "orders.amount: precision loss for DECIMAL(5,2)"),
+                    row("8", "ok", "0", "1.25", "TooLong", "orders", "orders", "label", "STRING_TRUNCATION",
+                            "orders.label: string truncation would exceed STRING(4)")));
+            assertCsv(output.resolve("quality-validation-errors.csv"), rejectedColumns, List.of(), List.of(
+                    row("2", null, "3", "2.50", "OK", "orders", "clean", "code_required", "REQUIRED",
+                            "Required field 'code' is NULL. Enter an order code."),
+                    row("3", "", "1", "2.50", "OK", "orders", "clean", "code_required", "REQUIRED",
+                            "Required field 'code' is empty. Enter an order code."),
+                    row("4", "   ", "1", "3.00", "OK", "orders", "clean", "code_required", "REQUIRED",
+                            "Required field 'code' is whitespace-only. Enter an order code."),
+                    row("9", "dup", "2", "1.25", "OK", "orders", "clean", "order_key", "DUPLICATE_KEY",
+                            "Duplicate key for columns [code, quantity]."),
+                    row("10", "dup", "2", "1.25", "OK", "orders", "clean", "order_key", "DUPLICATE_KEY",
+                            "Duplicate key for columns [code, quantity]."),
+                    row("11", "other", "-5", "1.25", "OK", "orders", "clean", "positive_quantity", "CHECK_FALSE",
+                            "CHECK evaluated to FALSE.")));
+        }
+    }
+
+    private static final List<String> QUALITY_HEADER = List.of("stage", "total_records", "accepted_records",
+            "invalid_records", "skipped_records", "rejected_records", "acceptance_percent", "error_percent");
+
+    @Test
+    void reportsStageQualityBeforeLimitsAndCountsEachInvalidRowOnce() throws Exception {
+        var file = example("quality-monitor.etl");
+        Files.copy(ROOT.resolve("datasets/quality-records.csv"), temp.resolve("datasets/quality-records.csv"));
+        var output = temp.resolve("output");
+        for (String backend : BACKENDS) {
+            assertSuccess(cli("run", file, backend));
+            assertCsv(output.resolve("quality-monitor-preview.csv"),
+                    List.of("id", "code", "quantity", "amount", "label"), List.of(), List.of());
+            assertCsv(output.resolve("quality-monitor-source.csv"), QUALITY_HEADER, List.of(),
+                    List.of(row("orders", "12", "8", "4", "4", "0", "66.666667", "33.333333")));
+            assertCsv(output.resolve("quality-monitor-validation.csv"), QUALITY_HEADER, List.of(),
+                    List.of(row("clean", "8", "2", "6", "0", "6", "25.000000", "75.000000")));
+            assertCsv(output.resolve("quality-monitor-categories.csv"), List.of("stage", "category", "invalid_records"),
+                    List.of(), List.of(row("orders", "INVALID_CONVERSION", "1"), row("orders", "NUMERIC_OVERFLOW", "1"),
+                            row("orders", "PRECISION_LOSS", "1"), row("orders", "STRING_TRUNCATION", "1")));
+            assertCsv(output.resolve("quality-monitor-rules.csv"), List.of("stage", "rule", "invalid_records"),
+                    List.of(), List.of(row("clean", "code_required", "3"), row("clean", "positive_quantity", "1"),
+                            row("clean", "order_key", "2")));
+        }
+    }
+
+    @Test
+    void enforcesQualityLimitsBeforeAnyDependentOutput() throws Exception {
+        Files.writeString(temp.resolve("quality.csv"), "id\n1\n2\n0\n");
+        var prefix = """
+                PIPELINE LimitErrors
+                SOURCE items FROM CSV "quality.csv" SCHEMA (id INTEGER)
+                TRANSFORM checked AS VALIDATE items RULE positive CHECK id > 0
+                    ON ERROR REJECT TO bad MAX ERRORS %s
+                TRANSFORM no_valid AS LIMIT checked 0
+                TRANSFORM report AS QUALITY checked
+                OUTPUT no_valid TO CSV "valid-limit.csv"
+                OUTPUT bad TO CSV "bad-limit.csv"
+                OUTPUT report TO CSV "report-limit.csv"
+                """;
+        for (String limit : List.of("0", "33.333333 PERCENT")) {
+            var file = Files.writeString(temp.resolve("threshold.etl"), prefix.formatted(limit));
+            for (String backend : BACKENDS) {
+                var result = cli("run", file, backend);
+                assertEquals(1, result.code(), result.log());
+                assertTrue(result.log().contains("exceeded MAX ERRORS " + limit + ": 1 invalid of 3"), result.log());
+                for (String name : List.of("valid-limit.csv", "bad-limit.csv", "report-limit.csv")) {
+                    assertFalse(Files.exists(temp.resolve(name)), name);
+                }
+            }
+        }
+        for (String limit : List.of("2", "34 PERCENT")) {
+            var file = Files.writeString(temp.resolve("threshold.etl"), prefix.formatted(limit));
+            for (String backend : BACKENDS) assertSuccess(cli("run", file, backend));
+        }
+    }
+
+    @Test
+    void reportsEmptyAndAllInvalidQualityStages() throws Exception {
+        Files.writeString(temp.resolve("empty.csv"), "id\n");
+        Files.writeString(temp.resolve("invalid.csv"), "id\n0\n");
+        var file = Files.writeString(temp.resolve("quality-edges.etl"), """
+                PIPELINE QualityEdges
+                SOURCE empty FROM CSV "empty.csv" SCHEMA (id INTEGER) ON ERROR SKIP MAX ERRORS 0 PERCENT
+                SOURCE invalid FROM CSV "invalid.csv" SCHEMA (id INTEGER)
+                TRANSFORM checked AS VALIDATE invalid
+                    RULE bad CHECK id > 0, RULE also_bad CHECK FALSE ON ERROR SKIP MAX ERRORS 100 PERCENT
+                TRANSFORM empty_stats AS QUALITY empty
+                TRANSFORM stats AS QUALITY checked
+                TRANSFORM reasons AS QUALITY checked BY CATEGORY
+                OUTPUT empty_stats TO CSV "empty-report.csv"
+                OUTPUT stats TO CSV "invalid-report.csv"
+                OUTPUT reasons TO CSV "invalid-reasons.csv"
+                """);
+        for (String backend : BACKENDS) {
+            assertSuccess(cli("run", file, backend));
+            assertCsv(temp.resolve("empty-report.csv"), QUALITY_HEADER, List.of(),
+                    List.of(row("empty", "0", "0", "0", "0", "0", "0.000000", "0.000000")));
+            assertCsv(temp.resolve("invalid-report.csv"), QUALITY_HEADER, List.of(),
+                    List.of(row("checked", "1", "0", "1", "1", "0", "0.000000", "100.000000")));
+            assertCsv(temp.resolve("invalid-reasons.csv"), List.of("stage", "category", "invalid_records"), List.of(),
+                    List.of(row("checked", "CHECK_FALSE", "1")));
+        }
+    }
+
+    @Test
+    void profilesExactCountsAndValuesAcrossTypesIncludingEmptyAndNullColumns() throws Exception {
+        var high = "12345678901234567890123456.";
+        Files.writeString(temp.resolve("profile.csv"), """
+                code,qty,amount,active,day,stamp,missing
+                ,1,%s123456789012,true,2024-01-02,2024-01-02T00:00:00.000001,
+                "",2,%s123456789014,false,2024-01-01,2024-01-01T00:00:00,
+                " \u00A0\u3000",2,,true,2024-01-02,2024-01-02T00:00:00.000001,
+                x,,,,,,
+                x,-1,,false,,,
+                """.formatted(high, high));
+        var file = Files.writeString(temp.resolve("profile.etl"), """
+                PIPELINE ProfileTest
+                SOURCE items FROM CSV "profile.csv"
+                    SCHEMA (code STRING, qty INTEGER, amount DECIMAL(38,12), active BOOLEAN,
+                        day DATE, stamp TIMESTAMP, missing STRING)
+                TRANSFORM stats AS PROFILE items
+                TRANSFORM no_rows AS LIMIT items 0
+                TRANSFORM zero AS PROFILE no_rows COLUMNS code, qty, stamp
+                OUTPUT stats TO CSV "stats.csv"
+                OUTPUT zero TO CSV "zero.csv"
+                """);
+        var header = List.of("column_name", "data_type", "total_rows", "non_null_count", "null_count", "null_percent",
+                "distinct_non_null_count", "empty_string_count", "whitespace_only_count", "min_value", "max_value",
+                "average_value");
+        for (String backend : BACKENDS) {
+            assertSuccess(cli("run", file, backend));
+            assertCsv(temp.resolve("stats.csv"), header, List.of(), List.of(
+                    row("code", "STRING", "5", "4", "1", "20.000000", "3", "1", "1", null, null, null),
+                    row("qty", "INTEGER", "5", "4", "1", "20.000000", "3", null, null, "-1", "2", "1.00000000"),
+                    row("amount", "DECIMAL(38,12)", "5", "2", "3", "60.000000", "2", null, null,
+                            high + "123456789012", high + "123456789014", high + "123456789013"),
+                    row("active", "BOOLEAN", "5", "4", "1", "20.000000", "2", null, null, null, null, null),
+                    row("day", "DATE", "5", "3", "2", "40.000000", "2", null, null, "2024-01-01", "2024-01-02", null),
+                    row("stamp", "TIMESTAMP", "5", "3", "2", "40.000000", "2", null, null,
+                            "2024-01-01T00:00:00.000000", "2024-01-02T00:00:00.000001", null),
+                    row("missing", "STRING", "5", "0", "5", "100.000000", "0", "0", "0", null, null, null)));
+            assertCsv(temp.resolve("zero.csv"), header, List.of(), List.of(
+                    row("code", "STRING", "0", "0", "0", "0.000000", "0", "0", "0", null, null, null),
+                    row("qty", "INTEGER", "0", "0", "0", "0.000000", "0", null, null, null, null, null),
+                    row("stamp", "TIMESTAMP", "0", "0", "0", "0.000000", "0", null, null, null, null, null)));
+        }
+    }
+
+    @Test
+    void writesQualityAndProfilesToPostgresAndProtectsDestinationsOnThresholdFailure() throws Exception {
+        String schema = "etl_test_" + UUID.randomUUID().toString().replace("-", "");
+        try (var connection = postgresConnection(); var sql = connection.createStatement()) {
+            sql.execute("CREATE SCHEMA " + schema);
+            try {
+                sql.execute("CREATE TABLE " + schema + ".quality (stage text, total_records bigint, accepted_records bigint, "
+                        + "invalid_records bigint, skipped_records bigint, rejected_records bigint, "
+                        + "acceptance_percent numeric(9,6), error_percent numeric(9,6))");
+                sql.execute("CREATE TABLE " + schema + ".profile (column_name text, data_type text, total_rows bigint, "
+                        + "non_null_count bigint, null_count bigint, null_percent numeric(9,6), distinct_non_null_count bigint, "
+                        + "empty_string_count bigint, whitespace_only_count bigint, min_value text, max_value text, average_value text)");
+                sql.execute("CREATE TABLE " + schema + ".combined (id integer)");
+                Files.writeString(temp.resolve("pg-monitor.csv"), "id\n5\ninvalid\n");
+                Files.writeString(temp.resolve("pg-fallback.csv"), "id\n9\n");
+                var program = """
+                        PIPELINE PgMonitor
+                        SOURCE items FROM CSV "pg-monitor.csv" SCHEMA (id INTEGER) ON ERROR SKIP MAX ERRORS %d
+                        TRANSFORM stats AS QUALITY items
+                        TRANSFORM profile_data AS PROFILE items
+                        SOURCE fallback FROM CSV "pg-fallback.csv" SCHEMA (id INTEGER)
+                        TRANSFORM combined AS UNION ALL fallback WITH items
+                        OUTPUT stats TO POSTGRESQL "%s.quality"
+                        OUTPUT profile_data TO POSTGRESQL "%s.profile"
+                        OUTPUT combined TO POSTGRESQL "%s.combined"
+                        """;
+                var file = temp.resolve("pg-monitor.etl");
+                for (String backend : BACKENDS) {
+                    Files.writeString(file, program.formatted(1, schema, schema, schema));
+                    assertSuccess(cli("run", file, backend));
+                    Files.writeString(file, program.formatted(0, schema, schema, schema));
+                    var failed = cli("run", file, backend);
+                    assertEquals(1, failed.code(), failed.log());
+                    assertTrue(failed.log().contains("exceeded MAX ERRORS 0"), failed.log());
+                    try (var rows = sql.executeQuery("SELECT total_records, skipped_records, error_percent FROM " + schema + ".quality")) {
+                        assertTrue(rows.next());
+                        assertEquals(2, rows.getLong(1));
+                        assertEquals(1, rows.getLong(2));
+                        assertEquals(new BigDecimal("50.000000"), rows.getBigDecimal(3));
+                        assertFalse(rows.next());
+                    }
+                    try (var rows = sql.executeQuery("SELECT distinct_non_null_count, average_value FROM " + schema + ".profile")) {
+                        assertTrue(rows.next());
+                        assertEquals(1, rows.getLong(1));
+                        assertEquals("5.00000000", rows.getString(2));
+                        assertFalse(rows.next());
+                    }
+                    try (var rows = sql.executeQuery("SELECT id FROM " + schema + ".combined ORDER BY id")) {
+                        assertTrue(rows.next());
+                        assertEquals(5, rows.getInt(1));
+                        assertTrue(rows.next());
+                        assertEquals(9, rows.getInt(1));
+                        assertFalse(rows.next());
+                    }
+                    sql.execute("TRUNCATE " + schema + ".quality, " + schema + ".profile, " + schema + ".combined");
+                }
+            } finally {
+                sql.execute("DROP SCHEMA " + schema + " CASCADE");
+            }
+        }
+    }
+
+    @Test
+    void handlesAllValidAllRejectedAndEmptyStagesBeforeDownstreamLimits() throws Exception {
+        Files.writeString(temp.resolve("quality.csv"), "id,code\n1,ok\n2,\n3,dup\n4,dup\n");
+        var file = Files.writeString(temp.resolve("edges.etl"), """
+                PIPELINE Edges
+                SOURCE input FROM CSV "quality.csv" SCHEMA (id INTEGER, code STRING)
+                TRANSFORM compact AS VALIDATE input
+                    RULE high CHECK id > 3, RULE unique_code UNIQUE (code) ON ERROR REJECT TO rejected
+                TRANSFORM discarded AS LIMIT compact 0
+                TRANSFORM report AS SELECT rejected COLUMNS id, _etl_item, _etl_category
+                OUTPUT discarded TO CSV "discarded.csv"
+                OUTPUT report TO CSV "rejected.csv"
+                TRANSFORM all_valid AS VALIDATE input RULE pass CHECK TRUE ON ERROR REJECT TO unexpected
+                TRANSFORM empty_input AS SELECT unexpected COLUMNS id, code
+                TRANSFORM none AS VALIDATE empty_input RULE fail CHECK FALSE ON ERROR REJECT TO impossible
+                TRANSFORM all_bad AS VALIDATE input RULE null_check CHECK NULL ON ERROR REJECT TO bad
+                OUTPUT all_valid TO CSV "all-valid.csv"
+                OUTPUT none TO CSV "none.csv"
+                OUTPUT impossible TO CSV "impossible.csv"
+                OUTPUT all_bad TO CSV "all-bad.csv"
+                OUTPUT bad TO CSV "all-rejected.csv"
+                """);
+        var columns = List.of("id", "code");
+        var errorColumns = List.of("id", "code", "_etl_source", "_etl_stage", "_etl_item", "_etl_category", "_etl_reason");
+        for (String backend : BACKENDS) {
+            assertSuccess(cli("run", file, backend));
+            assertCsv(temp.resolve("discarded.csv"), columns, List.of(), List.of());
+            assertCsv(temp.resolve("rejected.csv"), List.of("id", "_etl_item", "_etl_category"), List.of(),
+                    List.of(row("1", "high", "CHECK_FALSE"), row("2", "high", "CHECK_FALSE"),
+                            row("3", "high", "CHECK_FALSE"), row("4", "unique_code", "DUPLICATE_KEY")));
+            assertCsv(temp.resolve("all-valid.csv"), columns, List.of(),
+                    List.of(row("1", "ok"), row("2", null), row("3", "dup"), row("4", "dup")));
+            assertCsv(temp.resolve("none.csv"), columns, List.of(), List.of());
+            assertCsv(temp.resolve("impossible.csv"), errorColumns, List.of(), List.of());
+            assertCsv(temp.resolve("all-bad.csv"), columns, List.of(), List.of());
+            assertCsv(temp.resolve("all-rejected.csv"), errorColumns, List.of(),
+                    List.of(row("1", "ok", "input", "all_bad", "null_check", "CHECK_NULL", "CHECK evaluated to NULL."),
+                            row("2", null, "input", "all_bad", "null_check", "CHECK_NULL", "CHECK evaluated to NULL."),
+                            row("3", "dup", "input", "all_bad", "null_check", "CHECK_NULL", "CHECK evaluated to NULL."),
+                            row("4", "dup", "input", "all_bad", "null_check", "CHECK_NULL", "CHECK evaluated to NULL.")));
+        }
+    }
+
+    @Test
+    void appliesPoliciesToSelectedCastsAndKeepsDecisionsWhenBranchesRejoin() throws Exception {
+        Files.writeString(temp.resolve("cast.csv"), """
+                id,value,code
+                1,"1,24",ok
+                2,oops,toolong
+                3,"1,234",ok
+                4,,ok
+                5,"2,00",toolong
+                6,"9.999,00",ok
+                """);
+        var file = Files.writeString(temp.resolve("cast.etl"), """
+                PIPELINE CastRecovery
+                SOURCE input FROM CSV "cast.csv" SCHEMA (id INTEGER, value STRING, code STRING)
+                TRANSFORM converted AS MAP input ADD
+                    CAST(value AS DECIMAL(5,2) FORMAT "de-DE") AS amount,
+                    CAST(code AS STRING(4)) AS short_code
+                    ON ERROR REJECT TO errors
+                TRANSFORM second_pass AS SELECT converted COLUMNS id, CAST(amount AS INTEGER TRUNCATE) AS whole
+                    ON ERROR SKIP
+                TRANSFORM invalid_ids AS SELECT errors COLUMNS id
+                TRANSFORM impossible AS JOIN second_pass WITH invalid_ids ON second_pass.id = invalid_ids.id
+                OUTPUT second_pass TO CSV "converted.csv"
+                OUTPUT errors TO CSV "cast-errors.csv"
+                OUTPUT impossible TO CSV "impossible.csv"
+                """);
+        for (String backend : BACKENDS) {
+            assertSuccess(cli("run", file, backend));
+            assertCsv(temp.resolve("converted.csv"), List.of("id", "whole"), List.of(), List.of(row("1", "1"), row("4", null)));
+            assertCsv(temp.resolve("impossible.csv"), List.of("id", "whole", "invalid_ids_id"), List.of(), List.of());
+            try (var reader = Files.newBufferedReader(temp.resolve("cast-errors.csv"));
+                 var csv = CSVFormat.DEFAULT.builder().setHeader().setSkipHeaderRecord(true).get().parse(reader)) {
+                var failures = new HashMap<String, List<String>>();
+                for (var record : csv) {
+                    assertNull(failures.put(record.get("id"), row(record.get("value"), record.get("code"),
+                            record.get("_etl_item"), record.get("_etl_category"))));
+                }
+                assertEquals(Map.of(
+                        "2", row("oops", "toolong", "amount", "INVALID_CONVERSION"),
+                        "3", row("1,234", "ok", "amount", "PRECISION_LOSS"),
+                        "5", row("2,00", "toolong", "short_code", "STRING_TRUNCATION"),
+                        "6", row("9.999,00", "ok", "amount", "NUMERIC_OVERFLOW")), failures);
+            }
+        }
+    }
+
+    @Test
+    void enforcesFailAndSkipAndDoesNotRecoverMalformedCsv() throws Exception {
+        var examples = Files.createDirectories(temp.resolve("examples"));
+        var fixtures = Files.createDirectories(temp.resolve("datasets"));
+        Files.copy(ROOT.resolve("datasets/quality-records.csv"), fixtures.resolve("quality-records.csv"));
+        var skip = Files.copy(ROOT.resolve("examples/quality-skip.etl"), examples.resolve("quality-skip.etl"));
+        var fail = Files.writeString(examples.resolve("quality-fail.etl"), Files.readString(ROOT.resolve("examples/quality-fail.etl"))
+                .replace("OUTPUT orders", "TRANSFORM empty AS LIMIT orders 0\nOUTPUT empty"));
+        Files.writeString(temp.resolve("malformed.csv"), "id,code\n1,ok\n2,too,many\n");
+        for (String backend : BACKENDS) {
+            assertSuccess(cli("run", skip, backend));
+            assertCsv(temp.resolve("output/quality-skipped.csv"), List.of("id", "code", "quantity", "amount", "label"),
+                    List.of(), List.of(row("1", "ok", "3", "1.25", "GOOD"), row("12", "ok", "4", "1.25", "")));
+            var stopped = cli("run", fail, backend);
+            assertEquals(1, stopped.code(), stopped.log());
+            assertTrue(stopped.log().contains("orders.quantity: Invalid text for INTEGER"), stopped.log());
+            for (String policy : List.of("SKIP", "REJECT TO bad")) {
+                var file = Files.writeString(temp.resolve("malformed.etl"), """
+                        PIPELINE MalformedInput
+                        SOURCE items FROM CSV "malformed.csv" SCHEMA (id INTEGER, code STRING) ON ERROR %s
+                        TRANSFORM picked AS LIMIT items 0
+                        OUTPUT picked TO CSV "ignored.csv"
+                        """.formatted(policy));
+                var failed = cli("run", file, backend);
+                assertEquals(1, failed.code(), failed.log());
+                assertTrue(failed.log().contains("malformed.csv") && failed.log().contains("3 columns; expected 2"), failed.log());
+                assertFalse(Files.exists(temp.resolve("ignored.csv")));
+            }
+        }
+    }
+
+    @Test
+    void loadsRejectedRowsIntoPostgresWithRawValuesAndDiagnostics() throws Exception {
+        String schema = "etl_test_" + UUID.randomUUID().toString().replace("-", "");
+        try (var connection = postgresConnection(); var sql = connection.createStatement()) {
+            sql.execute("CREATE SCHEMA " + schema);
+            try {
+                sql.execute("CREATE TABLE " + schema + ".audit (id text, quantity text, note text, "
+                        + "_etl_source text, _etl_stage text, _etl_item text, _etl_category text, _etl_reason text)");
+                Files.writeString(temp.resolve("audit.csv"), "id,quantity,note\n001,broken,\"  \"\n2,3,\n3,\"\",\"\"\n");
+                var file = Files.writeString(temp.resolve("audit.etl"), """
+                        PIPELINE Audit
+                        SOURCE incoming FROM CSV "audit.csv" SCHEMA (id INTEGER, quantity INTEGER, note STRING)
+                            ON ERROR REJECT TO errors
+                        OUTPUT errors TO POSTGRESQL "%s.audit"
+                        """.formatted(schema));
+                for (String backend : BACKENDS) {
+                    assertSuccess(cli("run", file, backend));
+                    try (var rows = sql.executeQuery("SELECT * FROM " + schema + ".audit ORDER BY id")) {
+                        assertTrue(rows.next());
+                        assertEquals("001", rows.getString("id"));
+                        assertEquals("broken", rows.getString("quantity"));
+                        assertEquals("  ", rows.getString("note"));
+                        assertEquals("incoming", rows.getString("_etl_source"));
+                        assertEquals("incoming", rows.getString("_etl_stage"));
+                        assertEquals("quantity", rows.getString("_etl_item"));
+                        assertEquals("INVALID_CONVERSION", rows.getString("_etl_category"));
+                        assertEquals("incoming.quantity: Invalid text for INTEGER", rows.getString("_etl_reason"));
+                        assertTrue(rows.next());
+                        assertEquals("3", rows.getString("id"));
+                        assertEquals("", rows.getString("quantity"));
+                        assertEquals("", rows.getString("note"));
+                        assertFalse(rows.next());
+                    }
+                    sql.execute("TRUNCATE " + schema + ".audit");
+                }
+            } finally {
+                sql.execute("DROP SCHEMA " + schema + " CASCADE");
             }
         }
     }
@@ -1196,6 +1586,8 @@ class PipelineIT {
         var args = new ArrayList<String>();
         args.add(Path.of(System.getProperty("java.home"), "bin", "java").toString());
         args.add("-Duser.timezone=Europe/Berlin");
+        args.add("-Dstdout.encoding=UTF-8");
+        args.add("-Dstderr.encoding=UTF-8");
         var classpath = new ArrayList<String>();
         for (String module : List.of("cli", "backend-api", "compiler-core")) classpath.add(jar(module));
         classpath.add(runtime("cli"));
@@ -1217,9 +1609,11 @@ class PipelineIT {
                 .redirectOutput(log.toFile()).start();
         if (!process.waitFor(90, TimeUnit.SECONDS)) {
             process.destroyForcibly();
-            fail("CLI timed out: " + Files.readString(log));
+            fail("CLI timed out: " + new String(Files.readAllBytes(log), StandardCharsets.UTF_8));
         }
-        return new Result(process.exitValue(), Files.readString(log));
+        // Native runtime messages can still use the host encoding. Preserve the exit
+        // status and diagnostics even if such a message contains a malformed byte.
+        return new Result(process.exitValue(), new String(Files.readAllBytes(log), StandardCharsets.UTF_8));
     }
 
     private String jar(String module) {

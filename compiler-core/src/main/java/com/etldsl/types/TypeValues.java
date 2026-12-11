@@ -12,6 +12,18 @@ import java.util.regex.Pattern;
 
 /** Value rules for the framework-independent type system. */
 public final class TypeValues {
+    public static final class ConversionFailure extends IllegalArgumentException {
+        public enum Category { INVALID_CONVERSION, NUMERIC_OVERFLOW, PRECISION_LOSS, STRING_TRUNCATION }
+        private final Category category;
+
+        private ConversionFailure(Category category, String message) {
+            super(message);
+            this.category = category;
+        }
+
+        public Category category() { return category; }
+    }
+
     public static final String DECIMAL_TEXT = "[+-]?(?:[0-9]+(?:\\.[0-9]*)?|\\.[0-9]+)(?:[eE][+-]?[0-9]+)?";
     public static final String DATE_TEXT = "(?!0000)[0-9]{4}-[0-9]{2}-[0-9]{2}";
     public static final String TIMESTAMP_TEXT = DATE_TEXT + "[T ][0-9]{2}:[0-9]{2}:[0-9]{2}(?:\\.[0-9]{1,6})?";
@@ -39,7 +51,7 @@ public final class TypeValues {
         } catch (DateTimeParseException invalid) {
             // Report the same diagnostic for an invalid calendar date or format.
         }
-        throw new IllegalArgumentException(temporalError(Type.DATE, format, label));
+        throw new ConversionFailure(ConversionFailure.Category.INVALID_CONVERSION, temporalError(Type.DATE, format, label));
     }
 
     public static String timestamp(String text, String label) {
@@ -58,7 +70,7 @@ public final class TypeValues {
         } catch (DateTimeParseException invalid) {
             // Report the same diagnostic for an invalid calendar date, time or format.
         }
-        throw new IllegalArgumentException(temporalError(Type.TIMESTAMP, format, label));
+        throw new ConversionFailure(ConversionFailure.Category.INVALID_CONVERSION, temporalError(Type.TIMESTAMP, format, label));
     }
 
     public static String temporalError(Type type, TextFormat.Temporal format, String label) {
@@ -80,7 +92,7 @@ public final class TypeValues {
             }
             return new BigDecimal(trimmed);
         } catch (NumberFormatException invalid) {
-            throw new IllegalArgumentException(numberError(target, format, label), invalid);
+            throw new ConversionFailure(ConversionFailure.Category.INVALID_CONVERSION, numberError(target, format, label));
         }
     }
 
@@ -91,14 +103,17 @@ public final class TypeValues {
 
     public static Long integral(BigDecimal value, Type target, boolean truncate, String label) {
         if (value == null) return null;
-        if (!truncate && value.stripTrailingZeros().scale() > 0) {
-            throw new ArithmeticException(integralPrecisionError(target, label));
+        if (!truncate && value.scale() > 0 && value.stripTrailingZeros().scale() > 0) {
+            throw new ConversionFailure(ConversionFailure.Category.PRECISION_LOSS, integralPrecisionError(target, label));
+        }
+        if (value.signum() != 0 && (long) value.precision() - value.scale() > target.asDecimal().precision()) {
+            throw new ConversionFailure(ConversionFailure.Category.NUMERIC_OVERFLOW, label + ": numeric overflow for " + target);
         }
         try {
             var whole = value.setScale(0, RoundingMode.DOWN);
             return target.equals(Type.INTEGER) ? (long) whole.intValueExact() : whole.longValueExact();
         } catch (ArithmeticException overflow) {
-            throw new ArithmeticException(label + ": numeric overflow for " + target);
+            throw new ConversionFailure(ConversionFailure.Category.NUMERIC_OVERFLOW, label + ": numeric overflow for " + target);
         }
     }
 
@@ -110,12 +125,14 @@ public final class TypeValues {
         if (text == null) return null;
         if (text.trim().equalsIgnoreCase("true")) return true;
         if (text.trim().equalsIgnoreCase("false")) return false;
-        throw new IllegalArgumentException(label + ": invalid BOOLEAN (expected true or false)");
+        throw new ConversionFailure(ConversionFailure.Category.INVALID_CONVERSION, label + ": invalid BOOLEAN (expected true or false)");
     }
 
     public static String timestampToDate(String text, boolean truncate, String label) {
         if (text == null) return null;
-        if (!truncate && !text.endsWith(MIDNIGHT)) throw new IllegalArgumentException(datePrecisionError(label));
+        if (!truncate && !text.endsWith(MIDNIGHT)) {
+            throw new ConversionFailure(ConversionFailure.Category.PRECISION_LOSS, datePrecisionError(label));
+        }
         return text.substring(0, 10);
     }
 
@@ -140,24 +157,28 @@ public final class TypeValues {
         if (value == null) return null;
         if (value.signum() == 0) return BigDecimal.ZERO.setScale(scale);
         if ((long) value.precision() - value.scale() > (long) precision - scale) {
-            throw new ArithmeticException(label + ": numeric overflow for DECIMAL(" + precision + "," + scale + ")");
+            throw new ConversionFailure(ConversionFailure.Category.NUMERIC_OVERFLOW,
+                    label + ": numeric overflow for DECIMAL(" + precision + "," + scale + ")");
         }
         if (value.stripTrailingZeros().scale() > scale) {
-            throw new ArithmeticException(label + ": precision loss for DECIMAL(" + precision + "," + scale + ")");
+            throw new ConversionFailure(ConversionFailure.Category.PRECISION_LOSS,
+                    label + ": precision loss for DECIMAL(" + precision + "," + scale + ")");
         }
         return value.setScale(scale, RoundingMode.UNNECESSARY);
     }
 
     public static String boundedString(String text, int length, String label) {
         if (text != null && text.codePointCount(0, text.length()) > length) {
-            throw new IllegalArgumentException(label + ": string truncation would exceed STRING(" + length + ")");
+            throw new ConversionFailure(ConversionFailure.Category.STRING_TRUNCATION,
+                    label + ": string truncation would exceed STRING(" + length + ")");
         }
         return text;
     }
 
     public static String timestampScale(String value, int scale, String label) {
         if (value != null && !value.substring(20 + scale).chars().allMatch(ch -> ch == '0')) {
-            throw new IllegalArgumentException(label + ": precision loss for TIMESTAMP(" + scale + ")");
+            throw new ConversionFailure(ConversionFailure.Category.PRECISION_LOSS,
+                    label + ": precision loss for TIMESTAMP(" + scale + ")");
         }
         return value;
     }

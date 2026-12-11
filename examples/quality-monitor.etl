@@ -1,0 +1,19 @@
+PIPELINE QualityMonitor
+SOURCE orders FROM CSV "../datasets/quality-records.csv"
+SCHEMA (id INTEGER, code STRING, quantity INTEGER, amount DECIMAL(5,2), label STRING(4))
+ON ERROR SKIP MAX ERRORS 4
+TRANSFORM clean AS VALIDATE orders
+    RULE code_required REQUIRED code,
+    RULE positive_quantity CHECK quantity > 0,
+    RULE order_key UNIQUE (code, quantity)
+    ON ERROR REJECT TO rejected MAX ERRORS 75 PERCENT
+TRANSFORM source_metrics AS QUALITY orders
+TRANSFORM validation_metrics AS QUALITY clean
+TRANSFORM categories AS QUALITY orders BY CATEGORY
+TRANSFORM rules AS QUALITY clean BY RULE
+TRANSFORM preview AS LIMIT clean 0
+OUTPUT preview TO CSV "../output/quality-monitor-preview.csv"
+OUTPUT source_metrics TO CSV "../output/quality-monitor-source.csv"
+OUTPUT validation_metrics TO CSV "../output/quality-monitor-validation.csv"
+OUTPUT categories TO CSV "../output/quality-monitor-categories.csv"
+OUTPUT rules TO CSV "../output/quality-monitor-rules.csv"

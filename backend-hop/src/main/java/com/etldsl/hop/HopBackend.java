@@ -5,6 +5,7 @@ import com.etldsl.backend.CsvRecords;
 import com.etldsl.backend.ExecutionContext;
 import com.etldsl.backend.PgSettings;
 import com.etldsl.ir.Plan;
+import com.etldsl.types.TypeValues;
 
 import java.nio.file.FileAlreadyExistsException;
 import java.nio.file.Files;
@@ -38,11 +39,13 @@ public final class HopBackend implements Backend.NativeCompiler {
     @Override
     public Path compile(Plan plan, ExecutionContext context) throws Exception {
         context.checkFiles(plan, false);
-        var artifact = generate(plan, context, variables(context), Map.of());
-        var location = Path.of(CsvRecords.class.getProtectionDomain().getCodeSource().getLocation().toURI());
-        if (Files.isRegularFile(location)) {
-            var libraries = Files.createDirectories(context.artifactDirectory().resolve("csv-runtime"));
-            Files.copy(location, libraries.resolve(location.getFileName()), StandardCopyOption.REPLACE_EXISTING);
+        var artifact = generate(plan, context, variables(context), Map.of(), true);
+        for (var runtime : List.of(CsvRecords.class, TypeValues.class)) {
+            var location = Path.of(runtime.getProtectionDomain().getCodeSource().getLocation().toURI());
+            if (Files.isRegularFile(location)) {
+                var libraries = Files.createDirectories(context.artifactDirectory().resolve("csv-runtime"));
+                Files.copy(location, libraries.resolve(location.getFileName()), StandardCopyOption.REPLACE_EXISTING);
+            }
         }
         return artifact.file();
     }
@@ -52,7 +55,7 @@ public final class HopBackend implements Backend.NativeCompiler {
         context.checkFiles(plan, true);
         var prepared = context.postgres().prepare(plan);
         var variables = variables(context);
-        var artifact = generate(prepared.plan(), context, variables, prepared.checks());
+        var artifact = generate(prepared.plan(), context, variables, prepared.checks(), false);
         var pipeline = new PipelineMeta(artifact.file().toString(), artifact.provider(), variables);
         var files = new ArrayList<CsvDestination>();
         try {
@@ -80,7 +83,7 @@ public final class HopBackend implements Backend.NativeCompiler {
     }
 
     private Artifact generate(Plan plan, ExecutionContext context, Variables variables,
-                              Map<String, Map<String, PgSettings.Checks>> checks) throws Exception {
+                              Map<String, Map<String, PgSettings.Checks>> checks, boolean standalone) throws Exception {
         System.setProperty(Const.HOP_EMPTY_STRING_DIFFERS_FROM_NULL, "Y");
         HopEnvironment.init();
         var directory = context.artifactDirectory();
@@ -114,7 +117,7 @@ public final class HopBackend implements Backend.NativeCompiler {
             provider.getSerializer(DatabaseMeta.class).save(database);
         }
 
-        var pipeline = new HopPipelineBuilder(plan, context, checks).build();
+        var pipeline = new HopPipelineBuilder(plan, context, checks, standalone).build();
         var file = directory.resolve(plan.name() + ".hpl");
         Files.writeString(file, pipeline.getXml(variables));
         return new Artifact(file, provider);

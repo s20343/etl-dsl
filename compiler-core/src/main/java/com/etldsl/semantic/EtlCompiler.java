@@ -87,6 +87,45 @@ public final class EtlCompiler {
             if (datasets.putIfAbsent(name, dataset) != null) {
                 throw error(position, "Duplicate dataset '" + name + "'.");
             }
+            if (dataset instanceof Plan.Recoverable stage && stage.errors().action() == Plan.ErrorAction.REJECT) {
+                var fields = new LinkedHashMap<String, Field>();
+                if (stage instanceof Plan.Source) {
+                    stage.schema().names().forEach(column -> addField(fields, column, Type.STRING, position));
+                } else {
+                    datasets.get(stage.inputs().getFirst()).schema().fields().forEach(field -> fields.put(field.name(), field));
+                }
+                for (String column : Plan.ERROR_COLUMNS) {
+                    if (fields.keySet().stream().anyMatch(column::equalsIgnoreCase)) {
+                        throw error(position, "Rejected dataset diagnostic column '" + column
+                                + "' conflicts with an input column. Rename the input column before using REJECT.");
+                    }
+                    addField(fields, column, Type.STRING, position);
+                }
+                String rejected = stage.errors().rejected();
+                define(rejected, position, new Plan.Rejected(rejected, schema(fields), name, position));
+            }
+        }
+
+        private Plan.ErrorPolicy errorPolicy(Ast.ErrorPolicy policy) {
+            if (policy == null) return Plan.ErrorPolicy.FAIL;
+            var action = Plan.ErrorAction.valueOf(policy.action());
+            Plan.ErrorThreshold threshold = null;
+            if (policy.limit() != null) {
+                if (action == Plan.ErrorAction.FAIL) {
+                    throw error(policy.position(), "MAX ERRORS requires ON ERROR SKIP or REJECT.");
+                }
+                var limit = new BigDecimal(policy.limit());
+                if (policy.percent()) {
+                    if (limit.signum() < 0 || limit.compareTo(BigDecimal.valueOf(100)) > 0) {
+                        throw error(policy.position(), "MAX ERRORS PERCENT must be between 0 and 100.");
+                    }
+                } else if (limit.signum() < 0 || !policy.limit().matches("[+]?[0-9]+")
+                        || limit.compareTo(BigDecimal.valueOf(Long.MAX_VALUE)) > 0) {
+                    throw error(policy.position(), "MAX ERRORS must be a nonnegative whole count within LONG range.");
+                }
+                threshold = new Plan.ErrorThreshold(limit, policy.percent());
+            }
+            return new Plan.ErrorPolicy(action, policy.rejected(), threshold);
         }
 
         private Plan.Dataset dataset(String name, Position position) {
@@ -123,7 +162,11 @@ public final class EtlCompiler {
                 }
             }
             var endpoint = endpoint(source.endpoint());
-            if (!source.infer()) return new Plan.Source(source.name(), schema(fields), endpoint, formats, source.position());
+            var errors = errorPolicy(source.errors());
+            if (errors.recovers() && endpoint.format() != Plan.Format.CSV) {
+                throw error(source.errors().position(), "SOURCE ON ERROR SKIP or REJECT requires a CSV source.");
+            }
+            if (!source.infer()) return new Plan.Source(source.name(), schema(fields), endpoint, formats, errors, source.position());
 
             var overrides = new LinkedHashMap<String, Type>();
             fields.forEach((name, field) -> overrides.put(name, field.type()));
@@ -145,7 +188,7 @@ public final class EtlCompiler {
                     throw error(field.position(), "Unknown override column '" + field.name() + "' in '" + source.name() + "'.");
                 }
             }
-            return new Plan.Source(source.name(), schema(resolved), endpoint, formats, source.position());
+            return new Plan.Source(source.name(), schema(resolved), endpoint, formats, errors, source.position());
         }
 
         private TextFormat parseFormat(Type type, Ast.FormatClause format) {
@@ -166,9 +209,11 @@ public final class EtlCompiler {
                     require(Type.BOOLEAN, predicate, filter.predicate().position(), "FILTER predicate");
                     yield new Plan.Filter(name, input.schema(), input.name(), predicate, pos);
                 }
-                case Ast.Validate validation -> validate(transform, dataset(validation.input(), pos), validation.rules());
-                case Ast.Select select -> project(transform, dataset(select.input(), pos), select.columns(), false);
-                case Ast.MapColumns map -> project(transform, dataset(map.input(), pos), map.columns(), true);
+                case Ast.Validate validation -> validate(transform, dataset(validation.input(), pos), validation);
+                case Ast.Quality quality -> quality(transform, quality);
+                case Ast.Profile profile -> profile(transform, dataset(profile.input(), pos), profile);
+                case Ast.Select select -> project(transform, dataset(select.input(), pos), select.columns(), false, select.errors());
+                case Ast.MapColumns map -> project(transform, dataset(map.input(), pos), map.columns(), true, map.errors());
                 case Ast.Rename rename -> rename(transform, dataset(rename.input(), pos), rename.columns());
                 case Ast.Distinct distinct -> {
                     var input = dataset(distinct.input(), pos);
@@ -191,10 +236,55 @@ public final class EtlCompiler {
             };
         }
 
-        private Plan.Validate validate(Ast.Transform transform, Plan.Dataset input, List<Ast.ValidationRule> rules) {
+        private Plan.Profile profile(Ast.Transform transform, Plan.Dataset input, Ast.Profile profile) {
+            var columns = new ArrayList<Plan.Column>();
+            var seen = new HashSet<String>();
+            for (var field : profile.columns()) {
+                var column = column(field, input);
+                if (!seen.add(column.name())) throw error(field.position(), "Repeated PROFILE column '" + column.name() + "'.");
+                columns.add(column);
+            }
+            if (columns.isEmpty()) {
+                input.schema().fields().forEach(field -> columns.add(new Plan.Column(field.name(), field.type())));
+            }
+            var schema = new Schema(List.of(
+                    new Field("column_name", Type.STRING), new Field("data_type", Type.STRING),
+                    new Field("total_rows", Type.LONG), new Field("non_null_count", Type.LONG),
+                    new Field("null_count", Type.LONG), new Field("null_percent", Plan.PERCENTAGE),
+                    new Field("distinct_non_null_count", Type.LONG), new Field("empty_string_count", Type.LONG),
+                    new Field("whitespace_only_count", Type.LONG), new Field("min_value", Type.STRING),
+                    new Field("max_value", Type.STRING), new Field("average_value", Type.STRING)));
+            return new Plan.Profile(transform.name(), schema, input.name(), columns, transform.position());
+        }
+
+        private Plan.Quality quality(Ast.Transform transform, Ast.Quality quality) {
+            var input = dataset(quality.input(), transform.position());
+            var breakdown = Plan.QualityBreakdown.valueOf(quality.breakdown());
+            if (!(input instanceof Plan.Recoverable stage) || !stage.errors().recovers()) {
+                throw error(transform.position(), "QUALITY requires a stage using ON ERROR SKIP or REJECT.");
+            }
+            if (breakdown == Plan.QualityBreakdown.RULE && !(stage instanceof Plan.Validate)) {
+                throw error(transform.position(), "QUALITY BY RULE requires a VALIDATE stage.");
+            }
+            var fields = new ArrayList<Field>();
+            fields.add(new Field("stage", Type.STRING));
+            if (breakdown == Plan.QualityBreakdown.SUMMARY) {
+                for (String name : List.of("total_records", "accepted_records", "invalid_records", "skipped_records", "rejected_records")) {
+                    fields.add(new Field(name, Type.LONG));
+                }
+                fields.add(new Field("acceptance_percent", Plan.PERCENTAGE));
+                fields.add(new Field("error_percent", Plan.PERCENTAGE));
+            } else {
+                fields.add(new Field(breakdown == Plan.QualityBreakdown.RULE ? "rule" : "category", Type.STRING));
+                fields.add(new Field("invalid_records", Type.LONG));
+            }
+            return new Plan.Quality(transform.name(), new Schema(fields), input.name(), breakdown, transform.position());
+        }
+
+        private Plan.Validate validate(Ast.Transform transform, Plan.Dataset input, Ast.Validate validation) {
             var names = new HashSet<String>();
             var compiled = new ArrayList<Plan.ValidationRule>();
-            for (var rule : rules) {
+            for (var rule : validation.rules()) {
                 if (!names.add(rule.name().toLowerCase(java.util.Locale.ROOT))) {
                     throw error(rule.position(), "Duplicate validation rule name '" + rule.name() + "'.");
                 }
@@ -219,7 +309,8 @@ public final class EtlCompiler {
                     }
                 });
             }
-            return new Plan.Validate(transform.name(), input.schema(), input.name(), compiled, transform.position());
+            return new Plan.Validate(transform.name(), input.schema(), input.name(), compiled,
+                    errorPolicy(validation.errors()), transform.position());
         }
 
         private int nonnegativeInteger(String text, int max, Position position, String role) {
@@ -283,7 +374,7 @@ public final class EtlCompiler {
         }
 
         private Plan.Projection project(Ast.Transform transform, Plan.Dataset input,
-                                        List<Ast.Projection> projections, boolean append) {
+                                        List<Ast.Projection> projections, boolean append, Ast.ErrorPolicy policy) {
             var fields = new LinkedHashMap<String, Field>();
             var selections = new ArrayList<Plan.Selection>();
             if (append) {
@@ -304,7 +395,12 @@ public final class EtlCompiler {
                 addField(fields, alias, value.type(), projection.position());
                 selections.add(new Plan.Selection(alias, value));
             }
-            return new Plan.Projection(transform.name(), schema(fields), input.name(), selections, transform.position());
+            var errors = errorPolicy(policy);
+            if (errors.recovers() && selections.stream().noneMatch(selection ->
+                    selection.expression() instanceof Plan.Cast cast && cast.conversion() != Plan.Conversion.IMPLICIT)) {
+                throw error(policy.position(), "SELECT or MAP with SKIP or REJECT requires a selected CAST(...).");
+            }
+            return new Plan.Projection(transform.name(), schema(fields), input.name(), selections, errors, transform.position());
         }
 
         private Plan.Projection rename(Ast.Transform transform, Plan.Dataset input, List<Ast.Renaming> renamings) {
@@ -455,9 +551,8 @@ public final class EtlCompiler {
                         if (argument == null || !argument.type().numeric()) {
                             throw error(aggregate.position(), aggregate.function() + " requires a numeric column.");
                         }
-                        int scale = argument.type().scale();
-                        if (aggregate.function() == Ast.Function.AVG) scale = Math.max(Type.DECIMAL.scale(), scale);
-                        yield Type.decimal(Type.MAX_PRECISION, scale);
+                        yield aggregate.function() == Ast.Function.AVG ? argument.type().averageType()
+                                : Type.decimal(Type.MAX_PRECISION, argument.type().scale());
                     }
                 };
                 addField(fields, aggregate.alias(), type, aggregate.position());

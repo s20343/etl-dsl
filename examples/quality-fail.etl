@@ -1,0 +1,5 @@
+PIPELINE QualityFail
+SOURCE orders FROM CSV "../datasets/quality-records.csv"
+SCHEMA (id INTEGER, code STRING, quantity INTEGER, amount DECIMAL(5,2), label STRING(4))
+ON ERROR FAIL
+OUTPUT orders TO CSV "../output/quality-fail.csv"

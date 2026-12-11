@@ -4,7 +4,7 @@ options { caseInsensitive = true; }
 
 program: PIPELINE identifier ';'? (source | transform | output)+ EOF;
 source: SOURCE identifier FROM endpoint SCHEMA
-    ('(' field (',' field)* ')' | INFER (OVERRIDE '(' field (',' field)* ')')?) ';'?;
+    ('(' field (',' field)* ')' | INFER (OVERRIDE '(' field (',' field)* ')')?) errorPolicy? ';'?;
 endpoint: (CSV | POSTGRESQL) TEXT;
 field: identifier type textFormat?;
 textFormat: FORMAT TEXT;
@@ -14,9 +14,11 @@ typeParameter: ('+' | '-')? NUMBER;
 transform: TRANSFORM identifier AS operation ';'?;
 operation
     : FILTER identifier WHERE expr                                  # filterOp
-    | VALIDATE identifier validationRule (',' validationRule)*      # validateOp
-    | SELECT identifier COLUMNS projection (',' projection)*        # selectOp
-    | MAP identifier ADD projection (',' projection)*               # mapOp
+    | VALIDATE identifier validationRule (',' validationRule)* errorPolicy? # validateOp
+    | QUALITY identifier (BY (CATEGORY | RULE))?                     # qualityOp
+    | PROFILE identifier (COLUMNS column (',' column)*)?             # profileOp
+    | SELECT identifier COLUMNS projection (',' projection)* errorPolicy?   # selectOp
+    | MAP identifier ADD projection (',' projection)* errorPolicy?          # mapOp
     | RENAME identifier COLUMNS rename (',' rename)*                 # renameOp
     | DISTINCT identifier                                           # distinctOp
     | DEDUPLICATE identifier BY column (',' column)* ORDER BY ordering (',' ordering)* # deduplicateOp
@@ -31,6 +33,7 @@ operation
     ;
 projection: expr (AS identifier)?;
 validationRule: RULE identifier (CHECK expr | REQUIRED column | UNIQUE '(' column (',' column)* ')') (MESSAGE TEXT)?;
+errorPolicy: ON ERROR (FAIL | SKIP_KW | REJECT TO identifier) (MAX ERRORS typeParameter PERCENT?)?;
 ordering: column direction=(ASC | DESC)?;
 rename: identifier TO identifier;
 lookupColumn: identifier (AS identifier)?;
@@ -72,7 +75,8 @@ identifier: ID | DATE | TIMESTAMP | FORMAT | TRUNCATE | INFER | OVERRIDE
     | COALESCE | TRIM | UPPER | LOWER | REPLACE | CASE | WHEN | THEN | ELSE | END
     | LEFT | OUTER | LOOKUP | RETURN | UNMATCHED | DUPLICATE | KEEP | DROP | FAIL | FIRST | ASC | DESC
     | DEDUPLICATE | ORDER | UNION | ALL | SORT | LIMIT | MIN | MAX | ABS | ROUND | FLOOR | CEIL
-    | VALIDATE | RULE | CHECK | MESSAGE | REQUIRED | UNIQUE
+    | VALIDATE | RULE | CHECK | MESSAGE | REQUIRED | UNIQUE | ERROR | SKIP_KW | REJECT
+    | QUALITY | CATEGORY | ERRORS | PERCENT | PROFILE
     | YEAR | MONTH | DAY | HOUR | MINUTE | SECOND | DATE_ADD | DATE_SUB | DATE_DIFF
     | TIMESTAMP_ADD | TIMESTAMP_SUB | TIMESTAMP_DIFF;
 
@@ -98,6 +102,14 @@ CHECK: 'CHECK';
 MESSAGE: 'MESSAGE';
 REQUIRED: 'REQUIRED';
 UNIQUE: 'UNIQUE';
+ERROR: 'ERROR';
+SKIP_KW: 'SKIP';
+REJECT: 'REJECT';
+QUALITY: 'QUALITY';
+CATEGORY: 'CATEGORY';
+ERRORS: 'ERRORS';
+PERCENT: 'PERCENT';
+PROFILE: 'PROFILE';
 WHERE: 'WHERE';
 SELECT: 'SELECT';
 COLUMNS: 'COLUMNS';

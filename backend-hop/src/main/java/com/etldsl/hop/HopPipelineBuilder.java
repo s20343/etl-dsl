@@ -2,14 +2,20 @@ package com.etldsl.hop;
 
 import com.etldsl.backend.ExecutionContext;
 import com.etldsl.backend.PgSettings;
+import com.etldsl.backend.RowConversions;
 import com.etldsl.ir.Plan;
 import com.etldsl.types.Schema;
 import com.etldsl.types.Type;
+import com.etldsl.types.TypeValues;
 
 import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.function.IntFunction;
+import java.util.function.Predicate;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 import org.apache.hop.core.row.IValueMeta;
@@ -39,17 +45,24 @@ import org.apache.hop.pipeline.transforms.userdefinedjavaclass.UserDefinedJavaCl
 
 final class HopPipelineBuilder {
     private static final String LOOKUP_MATCHES = "__etl_lookup_matches_";
+    private static final List<String> ROW_ERROR = List.of("__etl_error_item_", "__etl_error_category_", "__etl_error_reason_");
+    private static final String QUALITY_TOTAL = "__etl_quality_total_";
+    private static final String QUALITY_INVALID = "__etl_quality_invalid_";
     private final Plan plan;
     private final ExecutionContext context;
     private final Map<String, Map<String, PgSettings.Checks>> postgresChecks;
     private final Map<String, Plan.Dataset> datasets;
+    private final boolean standalone;
+    private final Map<String, Classified> classifications = new HashMap<>();
     private final PipelineMeta pipeline = new PipelineMeta();
     private int stepNumber;
 
-    HopPipelineBuilder(Plan plan, ExecutionContext context, Map<String, Map<String, PgSettings.Checks>> postgresChecks) {
+    HopPipelineBuilder(Plan plan, ExecutionContext context, Map<String, Map<String, PgSettings.Checks>> postgresChecks,
+                       boolean standalone) {
         this.plan = plan;
         this.context = context;
         this.postgresChecks = postgresChecks;
+        this.standalone = standalone;
         this.datasets = plan.datasets().stream().collect(Collectors.toMap(Plan.Dataset::name, dataset -> dataset));
     }
 
@@ -58,8 +71,19 @@ final class HopPipelineBuilder {
         for (var output : plan.outputs()) {
             // Independent branches avoid an upstream row buffer blocking both inputs of a merge.
             var input = dataset(output.dataset());
+            boolean threshold = hasAncestor(output.dataset(), new HashSet<>(),
+                    stage -> stage instanceof Plan.Recoverable recoverable && recoverable.errors().threshold() != null);
+            if (threshold && hasAncestor(output.dataset(), new HashSet<>(), stage -> stage.inputs().size() > 1)) {
+                // A UNION can deliver rows from an approved input while another input is
+                // still checking its threshold. Wait for the combined stream to finish.
+                var meta = new GroupByMeta();
+                meta.setDefault();
+                meta.setPassAllRows(true);
+                meta.setAggregations(List.of(aggregate("__etl_output_total_", null, Aggregation.TYPE_GROUP_COUNT_ANY)));
+                input = add("Wait for thresholds " + output.dataset(), meta, input);
+            }
             switch (output.endpoint().format()) {
-                case CSV -> csvOutput(input, output);
+                case CSV -> csvOutput(input, output, threshold);
                 case POSTGRESQL -> tableOutput(input, output);
             }
         }
@@ -68,7 +92,12 @@ final class HopPipelineBuilder {
     }
 
     private TransformMeta dataset(String name) {
-        return switch (datasets.get(name)) {
+        var dataset = datasets.get(name);
+        if (dataset instanceof Plan.Recoverable stage && stage.errors().recovers()) return classifiedView(stage, stage);
+        return switch (dataset) {
+            case Plan.Rejected rejected -> classifiedView((Plan.Recoverable) datasets.get(rejected.owner()), rejected);
+            case Plan.Quality quality -> quality(quality);
+            case Plan.Profile profile -> profile(profile);
             case Plan.Source source -> source(source);
             case Plan.Filter filter -> filter(filter);
             case Plan.Validate validation -> validate(validation);
@@ -82,6 +111,251 @@ final class HopPipelineBuilder {
             case Plan.Lookup lookup -> lookup(lookup);
             case Plan.Group group -> group(group);
         };
+    }
+
+    private record Classified(TransformMeta rows, List<String> original, List<String> valid) {}
+    private record ConversionColumn(String value, RowConversions.Spec spec) {}
+
+    private TransformMeta classifiedView(Plan.Recoverable stage, Plan.Dataset view) {
+        var classified = classification(stage);
+        var input = bufferedView(stage, view.name(), classified.rows());
+        String condition = ROW_ERROR.getLast() + " == null";
+        if (view instanceof Plan.Rejected) {
+            var extra = new HopExpressions(List.of(), "__etl_rejected_");
+            var source = stage instanceof Plan.Source ? stage.name() : stage.inputs().getFirst();
+            var selected = new ArrayList<>(classified.original());
+            selected.add(extra.add(Type.STRING, HopExpressions.string(source)));
+            selected.add(extra.add(Type.STRING, HopExpressions.string(stage.name())));
+            selected.addAll(ROW_ERROR);
+            input = calculate("Rejection details " + view.name(), extra, input);
+            input = filterRows(view.name(), input, "!(" + condition + ")", selected);
+            return select("Rejected schema " + view.name(), input, selected, physical(view.schema()));
+        }
+        input = filterRows(view.name(), input, condition, classified.valid());
+        return select("Accepted schema " + view.name(), input, classified.valid(), physical(view.schema()));
+    }
+
+    private boolean sharesClassification(Plan.Recoverable stage) {
+        return stage.errors().threshold() != null || stage.errors().action() == Plan.ErrorAction.REJECT || plan.datasets().stream()
+                .anyMatch(dataset -> dataset instanceof Plan.Quality quality && quality.owner().equals(stage.name()));
+    }
+
+    private Classified classification(Plan.Recoverable stage) {
+        var classified = classifications.get(stage.name());
+        if (classified == null) {
+            classified = classify(stage);
+            var threshold = stage.errors().threshold();
+            if (threshold != null) {
+                var meta = new GroupByMeta();
+                meta.setDefault();
+                meta.setPassAllRows(true);
+                meta.setAggregations(qualityCounts());
+                var totals = add("Count errors " + stage.name(), meta, classified.rows());
+                var formulas = new HopExpressions(List.of(), "__etl_threshold_");
+                formulas.add(Type.BOOLEAN, "Boolean.valueOf(com.etldsl.backend.QualityMetrics.check("
+                        + HopExpressions.string(stage.name()) + ", " + QUALITY_INVALID + ", " + QUALITY_TOTAL + ", "
+                        + HopExpressions.string(threshold.limit().toPlainString()) + ", " + threshold.percent() + "))");
+                classified = new Classified(calculate("Enforce MAX ERRORS " + stage.name(), formulas, totals),
+                        classified.original(), classified.valid());
+            }
+            if (sharesClassification(stage)) {
+                classified.rows().setDistributes(false);
+                classifications.put(stage.name(), classified);
+            }
+        }
+        return classified;
+    }
+
+    private TransformMeta bufferedView(Plan.Recoverable stage, String name, TransformMeta input) {
+        // Drain each copy before emitting rows so blocking consumers cannot stall their siblings.
+        return sharesClassification(stage) ? sort("Buffer " + name, input, List.of(ROW_ERROR.getLast())) : input;
+    }
+
+    private List<Aggregation> qualityCounts() {
+        return List.of(aggregate(QUALITY_TOTAL, null, Aggregation.TYPE_GROUP_COUNT_ANY),
+                aggregate(QUALITY_INVALID, ROW_ERROR.getLast(), Aggregation.TYPE_GROUP_COUNT_ALL));
+    }
+
+    private TransformMeta quality(Plan.Quality quality) {
+        var stage = (Plan.Recoverable) datasets.get(quality.owner());
+        var input = bufferedView(stage, quality.name(), classification(stage).rows());
+        var formulas = new HopExpressions(List.of(), "__etl_quality_");
+        var label = formulas.add(Type.STRING, HopExpressions.string(stage.name()));
+        List<String> fields;
+        if (quality.breakdown() == Plan.QualityBreakdown.SUMMARY) {
+            input = groupRows(quality.name(), input, List.of(), qualityCounts());
+            var accepted = formulas.add(Type.LONG, "Long.valueOf(" + QUALITY_TOTAL + " - " + QUALITY_INVALID + ")");
+            boolean skip = stage.errors().action() == Plan.ErrorAction.SKIP;
+            var skipped = formulas.add(Type.LONG, skip ? QUALITY_INVALID : "0L");
+            var rejected = formulas.add(Type.LONG, skip ? "0L" : QUALITY_INVALID);
+            var helper = "com.etldsl.backend.QualityMetrics.percent";
+            var acceptance = formulas.add(Plan.PERCENTAGE, helper + "(" + accepted + ", " + QUALITY_TOTAL + ")");
+            var errors = formulas.add(Plan.PERCENTAGE, helper + "(" + QUALITY_INVALID + ", " + QUALITY_TOTAL + ")");
+            fields = List.of(label, QUALITY_TOTAL, accepted, QUALITY_INVALID, skipped, rejected, acceptance, errors);
+        } else {
+            var key = ROW_ERROR.get(quality.breakdown() == Plan.QualityBreakdown.RULE ? 0 : 1);
+            input = filterRows(quality.name(), input, key + " != null", List.of(key));
+            input = groupRows(quality.name(), sort(quality.name(), input, List.of(key)), List.of(key),
+                    List.of(aggregate(QUALITY_INVALID, null, Aggregation.TYPE_GROUP_COUNT_ANY)));
+            fields = List.of(label, key, QUALITY_INVALID);
+        }
+        return select("Quality schema " + quality.name(), calculate("Metrics " + quality.name(), formulas, input),
+                fields, physical(quality.schema()));
+    }
+
+    private Classified classify(Plan.Recoverable stage) {
+        return switch (stage) {
+            case Plan.Source source -> {
+                var fields = physical(source.schema());
+                var raw = select("Raw " + source.name(), csvInput(source), source.schema().names(), fields);
+                var columns = IntStream.range(0, fields.size()).mapToObj(index -> {
+                    var field = source.schema().fields().get(index);
+                    return new ConversionColumn(fields.get(index), new RowConversions.Spec(field.name(), Type.STRING,
+                            field.type(), false, source.formats().get(field.name()), source.name() + "." + field.name()));
+                }).toList();
+                yield classifyConversions(source.name(), raw, fields, columns);
+            }
+            case Plan.Projection projection -> {
+                var input = dataset(projection.input());
+                var schema = datasets.get(projection.input()).schema();
+                var formulas = new HopExpressions(schema.names());
+                var columns = projection.selections().stream().map(selection -> {
+                    if (selection.expression() instanceof Plan.Cast cast && cast.conversion() != Plan.Conversion.IMPLICIT) {
+                        var text = formulas.cast(formulas.expression(cast.operand()), cast.operand().type(), Type.STRING);
+                        return new ConversionColumn(text, new RowConversions.Spec(selection.name(), cast.operand().type(), cast.type(),
+                                cast.conversion() == Plan.Conversion.TRUNCATE, cast.format(), cast.label()));
+                    }
+                    var expression = selection.expression();
+                    return new ConversionColumn(formulas.add(expression.type(), formulas.expression(expression)), null);
+                }).toList();
+                yield classifyConversions(projection.name(), calculate("Conversion inputs " + projection.name(), formulas, input),
+                        physical(schema), columns);
+            }
+            case Plan.Validate validation -> classifyValidation(validation);
+        };
+    }
+
+    private Classified classifyConversions(String name, TransformMeta input, List<String> original, List<ConversionColumn> columns) {
+        var conversions = columns.stream().filter(column -> column.spec() != null).toList();
+        var specs = conversions.stream().map(column -> conversionSpec(column.spec())).collect(Collectors.joining(", "));
+        var operands = conversions.stream().map(column -> HopExpressions.string(column.value())).collect(Collectors.joining(", "));
+        var valid = new ArrayList<String>();
+        var fields = new ArrayList<UserDefinedJavaClassMeta.FieldInfo>();
+        for (var column : columns) {
+            if (column.spec() == null) {
+                valid.add(column.value());
+            } else {
+                var field = "__etl_converted_" + fields.size() + "_";
+                valid.add(field);
+                fields.add(javaField(field, column.spec().to()));
+            }
+        }
+        ROW_ERROR.forEach(field -> fields.add(javaField(field, Type.STRING)));
+        var code = """
+                private final com.etldsl.backend.RowConversions.Spec[] conversions = {%s};
+                private final String[] operands = {%s};
+                private int[] indexes;
+                public boolean processRow() throws HopException {
+                    Object[] row = getRow();
+                    if (row == null) {
+                        setOutputDone();
+                        return false;
+                    }
+                    if (indexes == null) {
+                        indexes = new int[operands.length];
+                        for (int i = 0; i < operands.length; i++) indexes[i] = getInputRowMeta().indexOfValue(operands[i]);
+                    }
+                    String[] values = new String[operands.length];
+                    for (int i = 0; i < operands.length; i++) values[i] = (String) row[indexes[i]];
+                    Object[] result = com.etldsl.backend.RowConversions.classify(values, conversions);
+                    int size = getInputRowMeta().size();
+                    Object[] output = createOutputRow(row, size + result.length);
+                    System.arraycopy(result, 0, output, size, result.length);
+                    putRow(data.outputRowMeta, output);
+                    return true;
+                }
+                """.formatted(specs, operands);
+        return new Classified(javaClass("Classify " + name, "ClassifyConversions", code, fields, input), original, valid);
+    }
+
+    private String conversionSpec(RowConversions.Spec spec) {
+        String format = spec.format() == null ? "null" : HopExpressions.string(spec.format().spec());
+        return "com.etldsl.backend.RowConversions.spec(" + HopExpressions.string(spec.item()) + ", "
+                + javaType(spec.from()) + ", " + javaType(spec.to()) + ", " + spec.truncate() + ", "
+                + format + ", " + HopExpressions.string(spec.label()) + ")";
+    }
+
+    private String javaType(Type type) {
+        return "new com.etldsl.types.Type(com.etldsl.types.Type.Kind." + type.kind()
+                + ", " + type.precision() + ", " + type.scale() + ", " + type.length() + ")";
+    }
+
+    private Classified classifyValidation(Plan.Validate validation) {
+        var original = physical(validation.schema());
+        var init = new HopExpressions(List.of());
+        var from = new ArrayList<>(original);
+        var fields = new ArrayList<>(original);
+        ROW_ERROR.forEach(field -> from.add(init.add(Type.STRING, "(String) null")));
+        fields.addAll(ROW_ERROR);
+        var input = select("Validation state " + validation.name(),
+                calculate("Begin " + validation.name(), init, dataset(validation.input())), from, fields);
+        for (var rule : validation.rules()) {
+            if (rule instanceof Plan.Unique unique) {
+                input = classifyUnique(validation, unique, input, original);
+            } else {
+                var formulas = new HopExpressions(validation.schema().names());
+                var selected = new ArrayList<>(original);
+                selected.addAll(formulas.firstDiagnostic(rule, ROW_ERROR));
+                input = select("Rule result " + rule.name(), calculate("Check " + rule.name(), formulas, input), selected, fields);
+            }
+        }
+        return new Classified(input, original, original);
+    }
+
+    private TransformMeta classifyUnique(Plan.Validate validation, Plan.Unique rule, TransformMeta input, List<String> original) {
+        var indexes = rule.keys().stream().map(key -> validation.schema().names().indexOf(key)).toList();
+        var sorted = sort("Validation keys " + rule.name(), input, indexes.stream().map(original::get).toList());
+        var code = """
+                private final int[] keys = %s;
+                private final int item = %d;
+                private Object[] previous;
+                private boolean wasDuplicate;
+                public boolean processRow() throws HopException {
+                    if (previous == null) previous = getRow();
+                    if (previous == null) {
+                        setOutputDone();
+                        return false;
+                    }
+                    Object[] next = getRow();
+                    boolean duplicatesNext = next != null && getInputRowMeta().compare(previous, next, keys) == 0;
+                    if ((wasDuplicate || duplicatesNext) && previous[item + 2] == null) {
+                        previous[item] = %s;
+                        previous[item + 1] = "DUPLICATE_KEY";
+                        previous[item + 2] = %s;
+                    }
+                    putRow(data.outputRowMeta, previous);
+                    wasDuplicate = duplicatesNext;
+                    previous = next;
+                    if (next != null) return true;
+                    setOutputDone();
+                    return false;
+                }
+                """.formatted("new int[]{" + indexes.stream().map(String::valueOf).collect(Collectors.joining(",")) + "}",
+                original.size(), HopExpressions.string(rule.name()), HopExpressions.string(rule.explain(rule.reason())));
+        return javaClass("Check " + rule.name(), "ClassifyUnique", code, List.of(), sorted);
+    }
+
+    private UserDefinedJavaClassMeta.FieldInfo javaField(String name, Type type) {
+        return new UserDefinedJavaClassMeta.FieldInfo(name, HopExpressions.valueType(type), -1, -1);
+    }
+
+    private TransformMeta javaClass(String label, String name, String code,
+                                    List<UserDefinedJavaClassMeta.FieldInfo> fields, TransformMeta input) {
+        var meta = new UserDefinedJavaClassMeta();
+        meta.setDefault();
+        meta.replaceDefinitions(List.of(new UserDefinedJavaClassDef(UserDefinedJavaClassDef.ClassType.TRANSFORM_CLASS, name, code)));
+        meta.setFieldInfo(fields);
+        return add(label, meta, input);
     }
 
     static String field(int index) {
@@ -484,6 +758,93 @@ final class HopPipelineBuilder {
         return select("Aggregate schema " + group.name(), normalized, fields, physical(group.schema()));
     }
 
+    private TransformMeta profile(Plan.Profile profile) {
+        var inputSchema = datasets.get(profile.input()).schema();
+        var prepare = new HopExpressions(inputSchema.names());
+        var finish = new HopExpressions(List.of());
+        var aggregates = new ArrayList<Aggregation>();
+        var packed = new ArrayList<String>();
+        var total = "__etl_profile_total_";
+        aggregates.add(aggregate(total, null, Aggregation.TYPE_GROUP_COUNT_ANY));
+        for (var column : profile.columns()) {
+            var value = field(inputSchema.names().indexOf(column.name()));
+            var type = column.type();
+            var prefix = "__etl_profile_" + aggregates.size() + "_";
+            var nonNull = prefix + "present";
+            var distinct = prefix + "distinct";
+            aggregates.add(aggregate(nonNull, value, Aggregation.TYPE_GROUP_COUNT_ALL));
+            aggregates.add(aggregate(distinct, value, Aggregation.TYPE_GROUP_COUNT_DISTINCT));
+            var missing = finish.add(Type.LONG, "Long.valueOf(" + total + " - " + nonNull + ")");
+            var missingPercent = finish.add(Plan.PERCENTAGE,
+                    "com.etldsl.backend.QualityMetrics.percent(" + missing + ", " + total + ")");
+            String empty;
+            String whitespace;
+            if (type.isString()) {
+                var emptyMarker = prepare.add(Type.LONG, value + " != null && " + value + ".isEmpty() ? Long.valueOf(1L) : null");
+                var whitespaceMarker = prepare.add(Type.LONG, value + " != null && !" + value + ".isEmpty() && "
+                        + value + ".replaceAll(" + HopExpressions.string(TypeValues.EDGE_WHITESPACE)
+                        + ", \"\").isEmpty() ? Long.valueOf(1L) : null");
+                empty = prefix + "empty";
+                whitespace = prefix + "whitespace";
+                aggregates.add(aggregate(empty, emptyMarker, Aggregation.TYPE_GROUP_COUNT_ALL));
+                aggregates.add(aggregate(whitespace, whitespaceMarker, Aggregation.TYPE_GROUP_COUNT_ALL));
+            } else {
+                empty = finish.add(Type.LONG, "(Long) null");
+                whitespace = finish.add(Type.LONG, "(Long) null");
+            }
+            String minimum;
+            String maximum;
+            String average;
+            if (type.numeric() || type.temporal()) {
+                aggregates.add(aggregate(prefix + "min", value, Aggregation.TYPE_GROUP_MIN));
+                aggregates.add(aggregate(prefix + "max", value, Aggregation.TYPE_GROUP_MAX));
+                minimum = finish.cast(prefix + "min", type, Type.STRING);
+                maximum = finish.cast(prefix + "max", type, Type.STRING);
+            } else {
+                minimum = finish.add(Type.STRING, "(String) null");
+                maximum = finish.add(Type.STRING, "(String) null");
+            }
+            if (type.numeric()) {
+                var mean = type.averageType();
+                var amount = prepare.cast(value, type, type.asDecimal());
+                aggregates.add(aggregate(prefix + "sum", amount, Aggregation.TYPE_GROUP_SUM));
+                average = finish.cast(finish.divide(prefix + "sum", nonNull, mean, "AVG " + column.name()), mean, Type.STRING);
+            } else {
+                average = finish.add(Type.STRING, "(String) null");
+            }
+            packed.addAll(List.of(finish.add(Type.STRING, HopExpressions.string(column.name())),
+                    finish.add(Type.STRING, HopExpressions.string(type.toString())), finish.add(Type.LONG, total),
+                    nonNull, missing, missingPercent, finish.add(Type.LONG, distinct + " == null ? 0L : " + distinct),
+                    empty, whitespace, minimum, maximum, average));
+        }
+        var label = profile.name();
+        var input = calculate("Profile inputs " + label, prepare, dataset(profile.input()));
+        var stats = calculate("Profile metrics " + label, finish, groupRows(label, input, List.of(), aggregates));
+        var wide = select("Pack profile " + label, stats, packed, names(packed.size(), i -> "__etl_stat_" + i + "_"));
+        var outputFields = physical(profile.schema());
+        var metadata = IntStream.range(0, outputFields.size()).mapToObj(i ->
+                javaField(outputFields.get(i), profile.schema().fields().get(i).type())).toList();
+        var code = """
+                public boolean processRow() throws HopException {
+                    Object[] row = getRow();
+                    if (row == null) {
+                        setOutputDone();
+                        return false;
+                    }
+                    int width = %d;
+                    int size = getInputRowMeta().size();
+                    for (int offset = 0; offset < size; offset += width) {
+                        Object[] output = java.util.Arrays.copyOf(row, size + width);
+                        System.arraycopy(row, offset, output, size, width);
+                        putRow(data.outputRowMeta, output);
+                    }
+                    return true;
+                }
+                """.formatted(outputFields.size());
+        var unpacked = javaClass("Unpack profile " + label, "UnpackProfile", code, metadata, wide);
+        return select("Profile schema " + label, unpacked, outputFields, outputFields);
+    }
+
     private TransformMeta groupRows(String label, TransformMeta input, List<String> keys, List<Aggregation> specs) {
         var meta = new GroupByMeta();
         meta.setDefault();
@@ -516,7 +877,7 @@ final class HopPipelineBuilder {
         return add("Sort " + label, meta, input);
     }
 
-    private void csvOutput(TransformMeta input, Plan.Output output) {
+    private void csvOutput(TransformMeta input, Plan.Output output, boolean threshold) {
         var expressions = new HopExpressions(output.schema().names());
         var fields = IntStream.range(0, output.schema().fields().size()).mapToObj(index -> {
             var type = output.schema().fields().get(index).type();
@@ -528,13 +889,21 @@ final class HopPipelineBuilder {
         meta.setDefault();
         meta.getFileSettings().setFileName(context.csvPath(output.endpoint()).toString());
         meta.getFileSettings().setExtension("");
-        meta.getFileSettings().setDoNotOpenNewFileInit(false);
+        // The CLI stages CSV files. An exported pipeline instead defers opening
+        // dependent files until it has received a row that passed the gate.
+        meta.getFileSettings().setDoNotOpenNewFileInit(standalone && threshold);
         meta.setEncoding("UTF-8");
         meta.setSeparator(",");
         meta.setEnclosure("\"");
         meta.setEnclosureFixDisabled(true);
         meta.setHeaderEnabled(true);
         add("Write CSV " + output.dataset(), meta, selected);
+    }
+
+    private boolean hasAncestor(String name, Set<String> visited, Predicate<Plan.Dataset> match) {
+        if (!visited.add(name)) return false;
+        var dataset = datasets.get(name);
+        return match.test(dataset) || dataset.inputs().stream().anyMatch(input -> hasAncestor(input, visited, match));
     }
 
     private void tableOutput(TransformMeta input, Plan.Output output) {

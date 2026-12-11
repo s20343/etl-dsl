@@ -104,7 +104,22 @@ public final class AstParser {
             var fields = ctx.field().stream().map(f -> new Ast.Field(f.identifier().getText(),
                     type(f.type()), format(f.textFormat()), position(f))).toList();
             return new Ast.Source(ctx.identifier().getText(), visitEndpoint(ctx.endpoint()), ctx.INFER() != null,
-                    fields, position(ctx));
+                    fields, errorPolicy(ctx.errorPolicy()), position(ctx));
+        }
+
+        private Ast.ErrorPolicy errorPolicy(EtlDslParser.ErrorPolicyContext ctx) {
+            if (ctx == null) return null;
+            String action = ctx.FAIL() != null ? "FAIL" : ctx.SKIP_KW() != null ? "SKIP" : "REJECT";
+            return new Ast.ErrorPolicy(action, ctx.identifier() == null ? null : ctx.identifier().getText(),
+                    ctx.typeParameter() == null ? null : ctx.typeParameter().getText(), ctx.PERCENT() != null, position(ctx));
+        }
+
+        @Override public Ast.Quality visitQualityOp(EtlDslParser.QualityOpContext ctx) {
+            return new Ast.Quality(ctx.identifier().getText(), ctx.CATEGORY() != null ? "CATEGORY" : ctx.RULE() != null ? "RULE" : "SUMMARY");
+        }
+
+        @Override public Ast.Profile visitProfileOp(EtlDslParser.ProfileOpContext ctx) {
+            return new Ast.Profile(ctx.identifier().getText(), ctx.column().stream().map(this::visitColumn).toList());
         }
 
         @Override public Ast.Endpoint visitEndpoint(EtlDslParser.EndpointContext ctx) {
@@ -126,7 +141,8 @@ public final class AstParser {
         }
 
         @Override public Ast.Validate visitValidateOp(EtlDslParser.ValidateOpContext ctx) {
-            return new Ast.Validate(ctx.identifier().getText(), ctx.validationRule().stream().map(this::visitValidationRule).toList());
+            return new Ast.Validate(ctx.identifier().getText(), ctx.validationRule().stream().map(this::visitValidationRule).toList(),
+                    errorPolicy(ctx.errorPolicy()));
         }
 
         @Override public Ast.ValidationRule visitValidationRule(EtlDslParser.ValidationRuleContext ctx) {
@@ -140,11 +156,13 @@ public final class AstParser {
         }
 
         @Override public Ast.Select visitSelectOp(EtlDslParser.SelectOpContext ctx) {
-            return new Ast.Select(ctx.identifier().getText(), ctx.projection().stream().map(this::visitProjection).toList());
+            return new Ast.Select(ctx.identifier().getText(), ctx.projection().stream().map(this::visitProjection).toList(),
+                    errorPolicy(ctx.errorPolicy()));
         }
 
         @Override public Ast.MapColumns visitMapOp(EtlDslParser.MapOpContext ctx) {
-            return new Ast.MapColumns(ctx.identifier().getText(), ctx.projection().stream().map(this::visitProjection).toList());
+            return new Ast.MapColumns(ctx.identifier().getText(), ctx.projection().stream().map(this::visitProjection).toList(),
+                    errorPolicy(ctx.errorPolicy()));
         }
 
         @Override public Ast.Projection visitProjection(EtlDslParser.ProjectionContext ctx) {

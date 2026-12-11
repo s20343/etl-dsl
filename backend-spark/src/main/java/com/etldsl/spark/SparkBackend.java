@@ -6,6 +6,8 @@ import com.etldsl.backend.Backend;
 import com.etldsl.backend.CsvRecords;
 import com.etldsl.backend.ExecutionContext;
 import com.etldsl.backend.PgSettings;
+import com.etldsl.backend.QualityMetrics;
+import com.etldsl.backend.RowConversions;
 import com.etldsl.backend.ScalarValues;
 import com.etldsl.ir.Plan;
 import com.etldsl.types.TextFormat;
@@ -49,6 +51,9 @@ import org.apache.spark.util.TaskCompletionListener;
 
 public final class SparkBackend implements Backend {
     private static final BigInteger SUM_BASE = BigInteger.TEN.pow(19);
+    private static final String ERROR = "$row_error";
+    private static final String CONVERTED = "$converted";
+    private static final List<String> ERROR_FIELDS = List.of("item", "category", "reason");
 
     @Override public String name() { return "spark"; }
 
@@ -71,7 +76,52 @@ public final class SparkBackend implements Backend {
         try (var spark = builder.getOrCreate()) {
             spark.sparkContext().setLogLevel("WARN");
             var datasets = new HashMap<String, Dataset<Row>>();
+            var rejectedRows = new HashMap<String, Dataset<Row>>();
+            var qualityInputs = new HashMap<String, Dataset<Row>>();
+            var qualityCounts = new HashMap<String, Dataset<Row>>();
+            var policies = new HashMap<String, Plan.ErrorPolicy>();
             for (var dataset : ExecutionContext.requiredDatasets(prepared.plan())) {
+                if (dataset instanceof Plan.Rejected rejected) {
+                    datasets.put(rejected.name(), rejectedRows.get(rejected.owner()));
+                    continue;
+                }
+                if (dataset instanceof Plan.Quality report) {
+                    var rows = qualityInputs.get(report.owner());
+                    var counts = report.breakdown() == Plan.QualityBreakdown.SUMMARY
+                            ? qualityCounts.computeIfAbsent(report.owner(), ignored -> qualityCounts(rows)) : null;
+                    datasets.put(report.name(), quality(report, policies.get(report.owner()), rows, counts));
+                    continue;
+                }
+                if (dataset instanceof Plan.Recoverable stage && stage.errors().recovers()) {
+                    Dataset<Row> input = stage instanceof Plan.Source source ? csvRows(source, spark, context)
+                            : datasets.get(stage.inputs().getFirst());
+                    materialize(input);
+                    var classified = classify(stage, input);
+                    materialize(classified.rows());
+                    var threshold = stage.errors().threshold();
+                    if (threshold != null) {
+                        var counts = qualityCounts(classified.rows()).persist(StorageLevel.MEMORY_AND_DISK());
+                        var totals = counts.first();
+                        QualityMetrics.check(stage.name(), totals.getLong(1), totals.getLong(0),
+                                threshold.limit().toPlainString(), threshold.percent());
+                        qualityCounts.put(stage.name(), counts);
+                    }
+                    qualityInputs.put(stage.name(), classified.rows());
+                    policies.put(stage.name(), stage.errors());
+                    var failed = col(ERROR).getField("reason").isNotNull();
+                    datasets.put(stage.name(), classified.rows().filter(not(failed)).select(classified.valid()));
+                    if (stage.errors().action() == Plan.ErrorAction.REJECT) {
+                        var fields = new ArrayList<Column>(Arrays.stream(input.columns()).map(org.apache.spark.sql.functions::col).toList());
+                        var names = Plan.ERROR_COLUMNS;
+                        fields.add(lit(stage instanceof Plan.Source ? stage.name() : stage.inputs().getFirst()).alias(names.get(0)));
+                        fields.add(lit(stage.name()).alias(names.get(1)));
+                        for (int i = 0; i < ERROR_FIELDS.size(); i++) {
+                            fields.add(col(ERROR).getField(ERROR_FIELDS.get(i)).alias(names.get(i + 2)));
+                        }
+                        rejectedRows.put(stage.name(), classified.rows().filter(failed).select(fields.toArray(Column[]::new)));
+                    }
+                    continue;
+                }
                 boolean checkedExpression = switch (dataset) {
                     case Plan.Validate ignored -> true;
                     case Plan.Filter filter -> hasCheckedExpression(filter.predicate());
@@ -112,6 +162,29 @@ public final class SparkBackend implements Backend {
         }
     }
 
+    private Dataset<Row> qualityCounts(Dataset<Row> rows) {
+        return rows.agg(count(lit(1)).alias("total_records"), count(col(ERROR).getField("reason")).alias("invalid_records"));
+    }
+
+    private Dataset<Row> quality(Plan.Quality report, Plan.ErrorPolicy policy, Dataset<Row> rows, Dataset<Row> counts) {
+        var stage = lit(report.owner()).alias("stage");
+        if (counts == null) {
+            boolean rule = report.breakdown() == Plan.QualityBreakdown.RULE;
+            var key = col(ERROR).getField(rule ? "item" : "category");
+            var name = rule ? "rule" : "category";
+            return rows.filter(key.isNotNull()).groupBy(key.alias(name)).agg(count(lit(1)).alias("invalid_records"))
+                    .select(stage, col(name), col("invalid_records"));
+        }
+        var total = col("total_records");
+        var invalid = col("invalid_records");
+        var accepted = total.minus(invalid);
+        var percent = udf((UDF2<Long, Long, BigDecimal>) QualityMetrics::percent, type(Plan.PERCENTAGE));
+        boolean skip = policy.action() == Plan.ErrorAction.SKIP;
+        return counts.select(stage, total, accepted.alias("accepted_records"), invalid,
+                (skip ? invalid : lit(0L)).alias("skipped_records"), (skip ? lit(0L) : invalid).alias("rejected_records"),
+                percent.apply(accepted, total).alias("acceptance_percent"), percent.apply(invalid, total).alias("error_percent"));
+    }
+
     private boolean hasCheckedExpression(Plan.Expr expression) {
         return contains(expression, this::requiresCheck);
     }
@@ -138,6 +211,9 @@ public final class SparkBackend implements Backend {
     private Dataset<Row> translate(Plan.Dataset dataset, Map<String, Dataset<Row>> datasets,
                                    SparkSession spark, ExecutionContext context) {
         return switch (dataset) {
+            case Plan.Rejected ignored -> throw new IllegalStateException("Rejected rows require a classified stage.");
+            case Plan.Quality ignored -> throw new IllegalStateException("Quality reports require a classified stage.");
+            case Plan.Profile profile -> profile(profile, datasets.get(profile.input()));
             case Plan.Source source -> read(source, spark, context);
             case Plan.Filter filter -> datasets.get(filter.input()).filter(expression(filter.predicate()));
             case Plan.Validate validation -> validate(validation, datasets.get(validation.input()));
@@ -162,13 +238,7 @@ public final class SparkBackend implements Backend {
 
     private Dataset<Row> read(Plan.Source source, SparkSession spark, ExecutionContext context) {
         if (source.endpoint().format() == Plan.Format.CSV) {
-            var fields = source.schema().fields().stream()
-                    .map(f -> DataTypes.createStructField(f.name(), DataTypes.StringType, true)).toList();
-            var header = source.schema().names();
-            var paths = JavaSparkContext.fromSparkContext(spark.sparkContext())
-                    .parallelize(List.of(context.csvPath(source.endpoint()).toString()), 1);
-            var rows = paths.mapPartitions(pathsInPartition -> readCsvRows(pathsInPartition.next(), header));
-            var raw = spark.createDataFrame(rows, DataTypes.createStructType(fields));
+            var raw = csvRows(source, spark, context);
             return raw.select(source.schema().fields().stream().map(f ->
                     cast(col(f.name()), Type.STRING, f.type(), false,
                             source.formats().get(f.name()), source.name() + "." + f.name())
@@ -185,6 +255,108 @@ public final class SparkBackend implements Backend {
             }
             return value.alias(f.name());
         }).toArray(Column[]::new));
+    }
+
+    private Dataset<Row> csvRows(Plan.Source source, SparkSession spark, ExecutionContext context) {
+        var fields = source.schema().fields().stream()
+                .map(f -> DataTypes.createStructField(f.name(), DataTypes.StringType, true)).toList();
+        var header = source.schema().names();
+        var paths = JavaSparkContext.fromSparkContext(spark.sparkContext())
+                .parallelize(List.of(context.csvPath(source.endpoint()).toString()), 1);
+        var rows = paths.mapPartitions(pathsInPartition -> readCsvRows(pathsInPartition.next(), header));
+        return spark.createDataFrame(rows, DataTypes.createStructType(fields));
+    }
+
+    private record Classified(Dataset<Row> rows, Column[] valid) {}
+    private record ConversionColumn(String name, Column value, RowConversions.Spec spec) {}
+
+    private Classified classify(Plan.Recoverable stage, Dataset<Row> input) {
+        return switch (stage) {
+            case Plan.Validate validation -> new Classified(classifyValidation(validation, input),
+                    Arrays.stream(input.columns()).map(org.apache.spark.sql.functions::col).toArray(Column[]::new));
+            case Plan.Source source -> classifyConversions(input, source.schema().fields().stream().map(field ->
+                    new ConversionColumn(field.name(), col(field.name()), new RowConversions.Spec(field.name(), Type.STRING,
+                            field.type(), false, source.formats().get(field.name()), source.name() + "." + field.name()))).toList());
+            case Plan.Projection projection -> classifyConversions(input, projection.selections().stream().map(selection -> {
+                if (selection.expression() instanceof Plan.Cast cast && cast.conversion() != Plan.Conversion.IMPLICIT) {
+                    return new ConversionColumn(selection.name(), formatText(expression(cast.operand()), cast.operand().type()),
+                            new RowConversions.Spec(selection.name(), cast.operand().type(), cast.type(),
+                                    cast.conversion() == Plan.Conversion.TRUNCATE, cast.format(), cast.label()));
+                }
+                return new ConversionColumn(selection.name(), expression(selection.expression()), null);
+            }).toList());
+        };
+    }
+
+    private Classified classifyConversions(Dataset<Row> input, List<ConversionColumn> columns) {
+        var selected = new ArrayList<Column>();
+        selected.add(col("*"));
+        var operands = new ArrayList<Column>();
+        var specs = new ArrayList<RowConversions.Spec>();
+        var fields = new ArrayList<org.apache.spark.sql.types.StructField>();
+        var valid = new Column[columns.size()];
+        for (int i = 0; i < columns.size(); i++) {
+            var column = columns.get(i);
+            var name = "$result" + i;
+            if (column.spec() == null) {
+                selected.add(column.value().alias(name));
+                valid[i] = col(name).alias(column.name());
+            } else {
+                var target = column.spec().to();
+                var translated = target.temporal() ? DataTypes.StringType
+                        : target.equals(Type.INTEGER) ? DataTypes.LongType : type(target);
+                fields.add(DataTypes.createStructField(name, translated, true));
+                specs.add(column.spec());
+                operands.add(column.value().alias(name));
+                valid[i] = col(CONVERTED).getField(name).cast(type(target)).alias(column.name());
+            }
+        }
+        ERROR_FIELDS.forEach(field -> fields.add(DataTypes.createStructField(field, DataTypes.StringType, true)));
+        var conversions = specs.toArray(RowConversions.Spec[]::new);
+        var evaluate = udf((UDF1<Row, Row>) row -> {
+            var values = new String[conversions.length];
+            for (int i = 0; i < values.length; i++) values[i] = row.getString(i);
+            return RowFactory.create(RowConversions.classify(values, conversions));
+        }, DataTypes.createStructType(fields));
+        selected.add(evaluate.apply(struct(operands.toArray(Column[]::new))).alias(CONVERTED));
+        var rows = input.select(selected.toArray(Column[]::new)).withColumn(ERROR,
+                struct(ERROR_FIELDS.stream().map(field -> col(CONVERTED).getField(field).alias(field)).toArray(Column[]::new)));
+        return new Classified(rows, valid);
+    }
+
+    private Dataset<Row> classifyValidation(Plan.Validate validation, Dataset<Row> input) {
+        var rows = input.withColumn(ERROR, lit(null).cast("struct<item:string,category:string,reason:string>"));
+        for (var rule : validation.rules()) {
+            Column failure;
+            switch (rule) {
+                case Plan.Check check -> {
+                    var predicate = whenCondition(check.predicate());
+                    failure = when(predicate.isNull(), diagnostic(check, Plan.ErrorCategory.CHECK_NULL, check.reason(true)))
+                            .when(not(predicate), diagnostic(check, Plan.ErrorCategory.CHECK_FALSE, check.reason(false)));
+                }
+                case Plan.Required required -> {
+                    var value = expression(required.column());
+                    failure = when(value.isNull(), diagnostic(required, Plan.ErrorCategory.REQUIRED, required.reason("NULL")));
+                    if (required.column().type().isString()) {
+                        failure = failure.when(value.equalTo(""),
+                                        diagnostic(required, Plan.ErrorCategory.REQUIRED, required.reason("empty")))
+                                .when(regexp_replace(value, TypeValues.EDGE_WHITESPACE, "").equalTo(""),
+                                        diagnostic(required, Plan.ErrorCategory.REQUIRED, required.reason("whitespace-only")));
+                    }
+                }
+                case Plan.Unique unique -> {
+                    var keys = unique.keys().stream().map(org.apache.spark.sql.functions::col).toArray(Column[]::new);
+                    var matches = count(lit(1)).over(Window.partitionBy(keys));
+                    failure = when(matches.gt(1), diagnostic(unique, Plan.ErrorCategory.DUPLICATE_KEY, unique.reason()));
+                }
+            }
+            rows = rows.withColumn(ERROR, when(col(ERROR).isNull(), failure).otherwise(col(ERROR)));
+        }
+        return rows;
+    }
+
+    private Column diagnostic(Plan.ValidationRule rule, Plan.ErrorCategory category, String reason) {
+        return struct(lit(rule.name()).alias("item"), lit(category.name()).alias("category"), lit(rule.explain(reason)).alias("reason"));
     }
 
     private static Iterator<Row> readCsvRows(String path, List<String> header) throws IOException {
@@ -345,6 +517,43 @@ public final class SparkBackend implements Backend {
             return value.alias(aggregate.alias());
         }).toArray(Column[]::new);
         return grouped.agg(aggregates[0], Arrays.copyOfRange(aggregates, 1, aggregates.length));
+    }
+
+    private Dataset<Row> profile(Plan.Profile profile, Dataset<Row> input) {
+        var total = count(lit(1));
+        var percent = udf((UDF2<Long, Long, BigDecimal>) QualityMetrics::percent, type(Plan.PERCENTAGE));
+        var records = profile.columns().stream().map(column -> {
+            var value = col(column.name());
+            var metricType = column.type();
+            var nonNull = count(value);
+            var missing = total.minus(nonNull);
+            var empty = lit(null).cast(DataTypes.LongType);
+            var whitespace = empty;
+            if (metricType.isString()) {
+                var blank = regexp_replace(value, TypeValues.EDGE_WHITESPACE, "").equalTo("");
+                empty = count(when(value.equalTo(""), lit(1)));
+                whitespace = count(when(value.notEqual("").and(blank), lit(1)));
+            }
+            var minimum = lit(null).cast(DataTypes.StringType);
+            var maximum = minimum;
+            var average = minimum;
+            if (metricType.numeric() || metricType.temporal()) {
+                minimum = formatText(min(value), metricType);
+                maximum = formatText(max(value), metricType);
+            }
+            if (metricType.numeric()) {
+                var meanType = metricType.averageType();
+                var aggregate = new Plan.Aggregate(Plan.Function.AVG, column.name(), column.name(), meanType);
+                average = formatText(decimalAggregate(aggregate, input), meanType);
+            }
+            var metrics = new Column[]{lit(column.name()), lit(metricType.toString()), total, nonNull, missing,
+                    percent.apply(missing, total), countDistinct(value), empty, whitespace, minimum, maximum, average};
+            return struct(java.util.stream.IntStream.range(0, metrics.length)
+                    .mapToObj(index -> metrics[index].alias(profile.schema().fields().get(index).name()))
+                    .toArray(Column[]::new));
+        }).toArray(Column[]::new);
+        return input.agg(array(records).alias("$profile_results"))
+                .select(explode(col("$profile_results")).alias("$metric")).select("$metric.*");
     }
 
     private Column decimalAggregate(Plan.Aggregate aggregate, Dataset<Row> input) {

@@ -91,6 +91,9 @@ public final class Etl implements Runnable {
                     case Plan.Filter filter -> "FILTER " + filter.predicate();
                     case Plan.Validate validation -> "VALIDATE " + validation.rules();
                     case Plan.Projection projection -> "PROJECT " + projection.selections();
+                    case Plan.Rejected rejected -> "REJECTED ROWS OF " + rejected.owner();
+                    case Plan.Quality quality -> "QUALITY " + quality.breakdown();
+                    case Plan.Profile profile -> "PROFILE " + profile.columns();
                     case Plan.Distinct ignored -> "DISTINCT";
                     case Plan.Deduplicate dedup -> "DEDUPLICATE " + dedup.keys() + " ORDER BY " + dedup.order();
                     case Plan.Union union -> union.all() ? "UNION ALL" : "UNION";
@@ -102,6 +105,14 @@ public final class Etl implements Runnable {
                             : "FIRST BY " + lookup.order().column() + (lookup.order().descending() ? " DESC" : " ASC"));
                     case Plan.Group group -> "GROUP " + group.keys() + " " + group.aggregates();
                 };
+                if (dataset instanceof Plan.Recoverable stage && stage.errors().recovers()) {
+                    operator += " ON ERROR " + stage.errors().action()
+                            + (stage.errors().rejected() == null ? "" : " TO " + stage.errors().rejected());
+                    var threshold = stage.errors().threshold();
+                    if (threshold != null) {
+                        operator += " MAX ERRORS " + threshold.limit().toPlainString() + (threshold.percent() ? " PERCENT" : "");
+                    }
+                }
                 out.printf("  %s <- %s %s%n    %s%n", dataset.name(), dataset.inputs(), operator, dataset.schema().fields());
             }
             for (var output : plan.outputs()) {

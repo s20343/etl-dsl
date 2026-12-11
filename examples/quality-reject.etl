@@ -1,0 +1,15 @@
+PIPELINE QualityReject
+SOURCE orders FROM CSV "../datasets/quality-records.csv"
+SCHEMA (id INTEGER, code STRING, quantity INTEGER, amount DECIMAL(5,2), label STRING(4))
+ON ERROR REJECT TO conversion_errors
+TRANSFORM clean AS VALIDATE orders
+    RULE code_required REQUIRED code MESSAGE "Enter an order code.",
+    RULE positive_quantity CHECK quantity > 0,
+    RULE order_key UNIQUE (code, quantity)
+    ON ERROR REJECT TO validation_errors
+TRANSFORM sorted AS SORT clean BY id
+TRANSFORM sorted_conversions AS SORT conversion_errors BY id
+TRANSFORM sorted_validations AS SORT validation_errors BY id
+OUTPUT sorted TO CSV "../output/quality-valid.csv"
+OUTPUT sorted_conversions TO CSV "../output/quality-conversion-errors.csv"
+OUTPUT sorted_validations TO CSV "../output/quality-validation-errors.csv"
