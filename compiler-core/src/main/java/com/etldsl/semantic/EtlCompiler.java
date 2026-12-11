@@ -173,10 +173,81 @@ public final class EtlCompiler {
                     var input = dataset(distinct.input(), pos);
                     yield new Plan.Distinct(name, input.schema(), input.name(), pos);
                 }
+                case Ast.Deduplicate dedup -> deduplicate(transform, dataset(dedup.input(), pos), dedup);
+                case Ast.Union union -> union(transform, dataset(union.left(), pos), dataset(union.right(), pos), union.all());
+                case Ast.Sort sort -> {
+                    var input = dataset(sort.input(), pos);
+                    yield new Plan.Sort(name, input.schema(), input.name(), orderKeys(sort.order(), input), pos);
+                }
+                case Ast.Limit limit -> {
+                    var input = dataset(limit.input(), pos);
+                    yield new Plan.Limit(name, input.schema(), input.name(),
+                            nonnegativeInteger(limit.count(), Integer.MAX_VALUE, limit.position(), "LIMIT"), pos);
+                }
                 case Ast.Join join -> join(transform, dataset(join.left(), pos), dataset(join.right(), pos), join);
                 case Ast.Lookup lookup -> lookup(transform, dataset(lookup.input(), pos), dataset(lookup.reference(), pos), lookup);
                 case Ast.Group group -> group(transform, dataset(group.input(), pos), group);
             };
+        }
+
+        private int nonnegativeInteger(String text, int max, Position position, String role) {
+            try {
+                if (text.matches("[+]?[0-9]+")) {
+                    int number = Integer.parseInt(text);
+                    if (number <= max) return number;
+                }
+            } catch (NumberFormatException ignored) {
+                // Use the same diagnostic for an out-of-range value and a non-integer.
+            }
+            throw error(position, role + " requires an integer from 0 to " + max + ".");
+        }
+
+        private Plan.Deduplicate deduplicate(Ast.Transform transform, Plan.Dataset input, Ast.Deduplicate dedup) {
+            var keys = new LinkedHashMap<String, Field>();
+            for (var key : dedup.keys()) {
+                var field = column(key, input);
+                addField(keys, field.name(), field.type(), key.position());
+            }
+            return new Plan.Deduplicate(transform.name(), input.schema(), input.name(), List.copyOf(keys.keySet()),
+                    orderKeys(dedup.order(), input), transform.position());
+        }
+
+        private List<Plan.OrderKey> orderKeys(List<Ast.Ordering> order, Plan.Dataset input) {
+            var seen = new HashSet<String>();
+            var keys = new ArrayList<Plan.OrderKey>();
+            for (var item : order) {
+                var field = column(item.column(), input);
+                if (!seen.add(field.name())) throw error(item.column().position(), "Duplicate ordering column '" + field.name() + "'.");
+                keys.add(new Plan.OrderKey(field.name(), item.descending()));
+            }
+            return keys;
+        }
+
+        private Plan.Union union(Ast.Transform transform, Plan.Dataset left, Plan.Dataset right, boolean all) {
+            if (!new HashSet<>(left.schema().names()).equals(new HashSet<>(right.schema().names()))) {
+                throw error(transform.position(), "UNION inputs require the same column names. Found "
+                        + left.schema().names() + " and " + right.schema().names() + ". Use SELECT or RENAME to align them.");
+            }
+            var fields = new ArrayList<Field>();
+            for (var field : left.schema().fields()) {
+                var other = right.schema().field(field.name()).type();
+                var type = TypeConversions.common(field.type(), other);
+                if (type == null) throw error(transform.position(), "UNION column '" + field.name()
+                        + "' has no lossless common type for " + field.type() + " and " + other + ". Use an explicit CAST.");
+                fields.add(new Field(field.name(), type));
+            }
+            var schema = new Schema(fields);
+            return new Plan.Union(transform.name(), schema, alignUnion(left, schema, transform.position()),
+                    alignUnion(right, schema, transform.position()), all, transform.position());
+        }
+
+        private String alignUnion(Plan.Dataset input, Schema schema, Position position) {
+            if (input.schema().equals(schema)) return input.name();
+            String name = "$union" + datasets.size();
+            var selections = schema.fields().stream().map(field -> new Plan.Selection(field.name(),
+                    widen(new Plan.Column(field.name(), input.schema().field(field.name()).type()), field.type(), position))).toList();
+            datasets.put(name, new Plan.Projection(name, schema, input.name(), selections, position));
+            return name;
         }
 
         private Plan.Projection project(Ast.Transform transform, Plan.Dataset input,
@@ -340,15 +411,23 @@ public final class EtlCompiler {
             }
             for (var aggregate : group.aggregates()) {
                 var argument = aggregate.column() == null ? null : column(aggregate.column(), input);
-                if (aggregate.function() != Ast.Function.COUNT && (argument == null || !argument.type().numeric())) {
-                    throw error(aggregate.position(), aggregate.function() + " requires a numeric column.");
-                }
-                Type type = Type.LONG;
-                if (aggregate.function() != Ast.Function.COUNT) {
-                    int scale = argument.type().scale();
-                    if (aggregate.function() == Ast.Function.AVG) scale = Math.max(Type.DECIMAL.scale(), scale);
-                    type = Type.decimal(Type.MAX_PRECISION, scale);
-                }
+                Type type = switch (aggregate.function()) {
+                    case COUNT -> Type.LONG;
+                    case MIN, MAX -> {
+                        if (argument == null || !argument.type().numeric() && !argument.type().temporal()) {
+                            throw error(aggregate.position(), aggregate.function() + " requires a numeric, DATE, or TIMESTAMP column.");
+                        }
+                        yield argument.type();
+                    }
+                    case SUM, AVG -> {
+                        if (argument == null || !argument.type().numeric()) {
+                            throw error(aggregate.position(), aggregate.function() + " requires a numeric column.");
+                        }
+                        int scale = argument.type().scale();
+                        if (aggregate.function() == Ast.Function.AVG) scale = Math.max(Type.DECIMAL.scale(), scale);
+                        yield Type.decimal(Type.MAX_PRECISION, scale);
+                    }
+                };
                 addField(fields, aggregate.alias(), type, aggregate.position());
                 aggregates.add(new Plan.Aggregate(Plan.Function.valueOf(aggregate.function().name()),
                         argument == null ? null : argument.name(), aggregate.alias(), type));
@@ -369,6 +448,9 @@ public final class EtlCompiler {
         }
 
         private Plan.Expr call(Ast.Call call, Plan.Dataset input) {
+            if (!List.of("COALESCE", "TRIM", "UPPER", "LOWER", "REPLACE").contains(call.function())) {
+                return advanced(call, input);
+            }
             var function = Plan.ScalarFunction.valueOf(call.function());
             int size = call.arguments().size();
             if (function == Plan.ScalarFunction.COALESCE) {
@@ -399,6 +481,93 @@ public final class EtlCompiler {
             }
             Type result = function == Plan.ScalarFunction.TRIM ? arguments.getFirst().type() : Type.STRING;
             return new Plan.Call(function, arguments, result);
+        }
+
+        private Plan.Advanced advanced(Ast.Call call, Plan.Dataset input) {
+            var function = Plan.AdvancedFunction.valueOf(call.function());
+            int count = switch (function) {
+                case ROUND, DATE_ADD, DATE_SUB, DATE_DIFF -> 2;
+                case TIMESTAMP_ADD, TIMESTAMP_SUB, TIMESTAMP_DIFF -> 3;
+                default -> 1;
+            };
+            if (call.arguments().size() != count) throw error(call.position(), function + " requires " + count + " argument(s).");
+            var first = expression(call.arguments().getFirst(), input);
+            if (function.numeric()) {
+                first = resolved(first, Type.LONG);
+                Type type = first.type();
+                if (!type.numeric()) throw error(call.position(), function + " requires a numeric first argument.");
+                int scale = 0;
+                if (function == Plan.AdvancedFunction.ROUND) {
+                    var arg = call.arguments().get(1);
+                    String text = arg instanceof Ast.Literal literal && literal.kind() == Ast.LiteralKind.NUMBER
+                            ? literal.value() : "";
+                    scale = nonnegativeInteger(text, Type.MAX_PRECISION, arg.position(), "ROUND precision");
+                }
+                if (type.isDecimal() && function != Plan.AdvancedFunction.ABS) {
+                    int whole = type.precision() - type.scale();
+                    int capacity = whole + scale + (scale < type.scale() ? 1 : 0);
+                    type = Type.decimal(Math.max(1, Math.min(Type.MAX_PRECISION, capacity)), scale);
+                }
+                return new Plan.Advanced(function, List.of(first), type, null, call.position());
+            }
+            return temporalFunction(function, call, input, first);
+        }
+
+        private Plan.Advanced temporalFunction(Plan.AdvancedFunction function, Ast.Call call, Plan.Dataset input, Plan.Expr first) {
+            var args = new ArrayList<Plan.Expr>();
+            Type result;
+            Plan.TimeUnit unit = null;
+            switch (function) {
+                case YEAR, MONTH, DAY -> {
+                    first = resolved(first, Type.DATE);
+                    if (!first.type().temporal()) throw error(call.position(), function + " requires DATE or TIMESTAMP.");
+                    args.add(first);
+                    result = Type.INTEGER;
+                }
+                case HOUR, MINUTE, SECOND -> {
+                    args.add(temporalArgument(first, Type.TIMESTAMP, call, 0));
+                    result = function == Plan.AdvancedFunction.SECOND ? Type.decimal(8, 6) : Type.INTEGER;
+                }
+                default -> {
+                    boolean timestamp = function.name().startsWith("TIMESTAMP_");
+                    boolean difference = function == Plan.AdvancedFunction.DATE_DIFF || function == Plan.AdvancedFunction.TIMESTAMP_DIFF;
+                    Type temporal = timestamp ? Type.TIMESTAMP : Type.DATE;
+                    args.add(temporalArgument(first, temporal, call, 0));
+                    var second = expression(call.arguments().get(1), input);
+                    if (difference) {
+                        args.add(temporalArgument(second, temporal, call, 1));
+                    } else {
+                        second = resolved(second, Type.LONG);
+                        if (!second.type().equals(Type.INTEGER) && !second.type().equals(Type.LONG)) {
+                            throw error(call.arguments().get(1).position(), function + " requires an INTEGER or LONG interval.");
+                        }
+                        args.add(widen(second, Type.LONG, call.position()));
+                    }
+                    unit = timestamp ? timeUnit(call.arguments().get(2)) : Plan.TimeUnit.DAY;
+                    result = difference ? Type.LONG : temporal;
+                }
+            }
+            return new Plan.Advanced(function, args, result, unit, call.position());
+        }
+
+        private Plan.Expr temporalArgument(Plan.Expr value, Type expected, Ast.Call call, int index) {
+            value = resolved(value, expected);
+            if (expected.equals(Type.TIMESTAMP) && value.type().equals(Type.DATE)) {
+                return widen(value, expected, call.arguments().get(index).position());
+            }
+            require(expected, value, call.arguments().get(index).position(), call.function() + " argument " + (index + 1));
+            return value;
+        }
+
+        private Plan.TimeUnit timeUnit(Ast.Expr argument) {
+            if (argument instanceof Ast.Literal literal && literal.kind() == Ast.LiteralKind.STRING) {
+                try {
+                    return Plan.TimeUnit.valueOf(literal.value().toUpperCase(java.util.Locale.ROOT));
+                } catch (IllegalArgumentException ignored) {
+                    // Report the accepted unit literals below.
+                }
+            }
+            throw error(argument.position(), "Timestamp unit must be a quoted DAY, HOUR, MINUTE, SECOND, MILLISECOND, or MICROSECOND.");
         }
 
         private Plan.Case conditional(Ast.Case conditional, Plan.Dataset input) {

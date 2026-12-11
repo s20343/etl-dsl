@@ -8,7 +8,7 @@ public final class Ast {
     private Ast() {}
 
     public enum Format { CSV, POSTGRESQL }
-    public enum Function { SUM, COUNT, AVG }
+    public enum Function { SUM, COUNT, AVG, MIN, MAX }
     public enum LiteralKind { NUMBER, STRING, BOOLEAN, DATE, TIMESTAMP, NULL }
 
     public record Program(String name, List<Statement> statements) {}
@@ -23,12 +23,18 @@ public final class Ast {
     public record Transform(String name, Operation operation, Position position) implements Statement {}
     public record Output(String dataset, Endpoint endpoint, List<Renaming> mapping, Position position) implements Statement {}
 
-    public sealed interface Operation permits Filter, Select, MapColumns, Rename, Distinct, Join, Lookup, Group {}
+    public sealed interface Operation permits Filter, Select, MapColumns, Rename, Distinct, Deduplicate, Union,
+            Sort, Limit, Join, Lookup, Group {}
     public record Filter(String input, Expr predicate) implements Operation {}
     public record Select(String input, List<Projection> columns) implements Operation {}
     public record MapColumns(String input, List<Projection> columns) implements Operation {}
     public record Rename(String input, List<Renaming> columns) implements Operation {}
     public record Distinct(String input) implements Operation {}
+    public record Deduplicate(String input, List<Column> keys, List<Ordering> order) implements Operation {}
+    public record Union(String left, String right, boolean all) implements Operation {}
+    public record Sort(String input, List<Ordering> order) implements Operation {}
+    public record Limit(String input, String count, Position position) implements Operation {}
+    public record Ordering(Column column, boolean descending) {}
     public record Join(String left, String right, Expr on, boolean leftOuter) implements Operation {}
     public record Lookup(String input, String reference, List<Renaming> keys, List<Renaming> columns,
                          List<LookupPolicy> policies) implements Operation {}

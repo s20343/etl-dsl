@@ -59,7 +59,32 @@ final class HopExpressions {
             case Plan.Unary unary -> unary(unary, expression(unary.operand()));
             case Plan.Binary binary -> binary(binary, expression(binary.left()), expression(binary.right()));
             case Plan.Call call -> call(call);
+            case Plan.Advanced advanced -> advanced(advanced);
             case Plan.Case conditional -> conditional(conditional);
+        };
+    }
+
+    private String advanced(Plan.Advanced call) {
+        String helper = "com.etldsl.backend.ScalarValues.";
+        var arguments = call.arguments().stream().map(this::expression).toList();
+        String first = arguments.getFirst();
+        String function = string(call.function().name());
+        String label = string(call.label());
+        Type type = call.type();
+        if (call.function().numeric()) {
+            if (!type.isDecimal()) {
+                return add(type, helper + "integral(" + function + ", " + first + ", " + type.equals(Type.INTEGER) + ", " + label + ")");
+            }
+            return decimal(add(type, helper + "decimal(" + function + ", " + first + ", " + type.scale() + ")"), type, call.label());
+        }
+        return switch (call.function()) {
+            case SECOND -> add(type, helper + "second(" + first + ")");
+            case YEAR, MONTH, DAY, HOUR, MINUTE -> add(type, helper + "extract(" + function + ", " + first + ")");
+            case DATE_DIFF, TIMESTAMP_DIFF -> add(type, helper + "difference(" + first + ", " + arguments.get(1) + ", "
+                    + string(call.unit().name()) + ", " + (call.function() == Plan.AdvancedFunction.DATE_DIFF) + ")");
+            default -> add(type, helper + "shift(" + first + ", " + arguments.get(1) + ", "
+                    + string(call.unit().name()) + ", " + type.equals(Type.DATE) + ", "
+                    + call.function().name().endsWith("_SUB") + ", " + label + ")");
         };
     }
 
@@ -139,6 +164,10 @@ final class HopExpressions {
                 ? reject("Boolean", lookup.unmatchedError()) : "Boolean.TRUE";
         add(Type.BOOLEAN, count + " == null ? " + missing + " : (" + count + " > 1L ? "
                 + reject("Boolean", lookup.duplicateError()) + " : Boolean.TRUE)");
+    }
+
+    void checkTie(String count, String message) {
+        add(Type.BOOLEAN, count + " > 1L ? " + reject("Boolean", message) + " : Boolean.TRUE");
     }
 
     String cast(String field, Type from, Type to) {

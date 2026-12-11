@@ -149,6 +149,27 @@ public final class AstParser {
             return new Ast.Distinct(ctx.identifier().getText());
         }
 
+        @Override public Ast.Deduplicate visitDeduplicateOp(EtlDslParser.DeduplicateOpContext ctx) {
+            return new Ast.Deduplicate(ctx.identifier().getText(), ctx.column().stream().map(this::visitColumn).toList(),
+                    ctx.ordering().stream().map(this::visitOrdering).toList());
+        }
+
+        @Override public Ast.Ordering visitOrdering(EtlDslParser.OrderingContext ctx) {
+            return new Ast.Ordering(visitColumn(ctx.column()), ctx.DESC() != null);
+        }
+
+        @Override public Ast.Union visitUnionOp(EtlDslParser.UnionOpContext ctx) {
+            return new Ast.Union(ctx.identifier(0).getText(), ctx.identifier(1).getText(), ctx.ALL() != null);
+        }
+
+        @Override public Ast.Sort visitSortOp(EtlDslParser.SortOpContext ctx) {
+            return new Ast.Sort(ctx.identifier().getText(), ctx.ordering().stream().map(this::visitOrdering).toList());
+        }
+
+        @Override public Ast.Limit visitLimitOp(EtlDslParser.LimitOpContext ctx) {
+            return new Ast.Limit(ctx.identifier().getText(), ctx.typeParameter().getText(), position(ctx.typeParameter()));
+        }
+
         @Override public Ast.Join visitJoinOp(EtlDslParser.JoinOpContext ctx) {
             return new Ast.Join(ctx.identifier(0).getText(), ctx.identifier(1).getText(), expression(ctx.expr()),
                     ctx.LEFT() != null);

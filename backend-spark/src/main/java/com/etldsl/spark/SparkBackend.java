@@ -6,6 +6,7 @@ import com.etldsl.backend.Backend;
 import com.etldsl.backend.CsvRecords;
 import com.etldsl.backend.ExecutionContext;
 import com.etldsl.backend.PgSettings;
+import com.etldsl.backend.ScalarValues;
 import com.etldsl.ir.Plan;
 import com.etldsl.types.TextFormat;
 import com.etldsl.types.Type;
@@ -71,19 +72,20 @@ public final class SparkBackend implements Backend {
             spark.sparkContext().setLogLevel("WARN");
             var datasets = new HashMap<String, Dataset<Row>>();
             for (var dataset : ExecutionContext.requiredDatasets(prepared.plan())) {
-                boolean checkedCast = switch (dataset) {
-                    case Plan.Filter filter -> hasExplicitCast(filter.predicate());
+                boolean checkedExpression = switch (dataset) {
+                    case Plan.Filter filter -> hasCheckedExpression(filter.predicate());
                     case Plan.Projection projection -> projection.selections().stream()
-                            .anyMatch(selection -> hasExplicitCast(selection.expression()));
+                            .anyMatch(selection -> hasCheckedExpression(selection.expression()));
                     default -> false;
                 };
-                // Earlier stages decide which rows reach a checked CAST. Caching the
+                // Earlier stages decide which rows reach a checked operation. Caching the
                 // boundary keeps Catalyst from combining or pushing down those predicates.
-                if (checkedCast) materialize(datasets.get(dataset.inputs().getFirst()));
+                if (checkedExpression) materialize(datasets.get(dataset.inputs().getFirst()));
                 var translated = translate(dataset, datasets, spark, context);
                 // Force the checks on declared inputs and calculated columns before Catalyst
                 // can discard them in a downstream projection or filter.
-                if (checkedCast || dataset instanceof Plan.Source || dataset instanceof Plan.Group || dataset instanceof Plan.Lookup
+                if (checkedExpression || dataset instanceof Plan.Source || dataset instanceof Plan.Group
+                        || dataset instanceof Plan.Lookup || dataset instanceof Plan.Deduplicate
                         || dataset instanceof Plan.Projection p && p.selections().stream()
                                 .anyMatch(selection -> !(selection.expression() instanceof Plan.Column))) {
                     materialize(translated);
@@ -109,12 +111,13 @@ public final class SparkBackend implements Backend {
         }
     }
 
-    private boolean hasExplicitCast(Plan.Expr expression) {
-        return contains(expression, this::isExplicitCast);
+    private boolean hasCheckedExpression(Plan.Expr expression) {
+        return contains(expression, this::requiresCheck);
     }
 
-    private boolean isExplicitCast(Plan.Expr expression) {
-        return expression instanceof Plan.Cast cast && cast.conversion() != Plan.Conversion.IMPLICIT;
+    private boolean requiresCheck(Plan.Expr expression) {
+        return expression instanceof Plan.Cast cast && cast.conversion() != Plan.Conversion.IMPLICIT
+                || expression instanceof Plan.Advanced;
     }
 
     private boolean contains(Plan.Expr expression, Predicate<Plan.Expr> matches) {
@@ -124,6 +127,7 @@ public final class SparkBackend implements Backend {
             case Plan.Binary binary -> contains(binary.left(), matches) || contains(binary.right(), matches);
             case Plan.Unary unary -> contains(unary.operand(), matches);
             case Plan.Call call -> call.arguments().stream().anyMatch(argument -> contains(argument, matches));
+            case Plan.Advanced call -> call.arguments().stream().anyMatch(argument -> contains(argument, matches));
             case Plan.Case conditional -> contains(conditional.otherwise(), matches) || conditional.branches().stream()
                     .anyMatch(branch -> contains(branch.condition(), matches) || contains(branch.value(), matches));
             default -> false;
@@ -139,6 +143,15 @@ public final class SparkBackend implements Backend {
                     projection.selections().stream().map(s -> expression(s.expression()).alias(s.name()))
                             .toArray(Column[]::new));
             case Plan.Distinct distinct -> datasets.get(distinct.input()).distinct();
+            case Plan.Deduplicate dedup -> deduplicate(dedup, datasets.get(dedup.input()));
+            case Plan.Union union -> {
+                var rows = datasets.get(union.left()).union(datasets.get(union.right()));
+                yield union.all() ? rows : rows.distinct();
+            }
+            case Plan.Sort sort -> datasets.get(sort.input()).coalesce(1).sortWithinPartitions(sort.order().stream()
+                    .map(key -> orderColumn(col(key.column()), sort.schema().field(key.column()).type(), key.descending()))
+                    .toArray(Column[]::new));
+            case Plan.Limit limit -> datasets.get(limit.input()).limit(limit.count());
             case Plan.Join join -> join(join, datasets.get(join.left()), datasets.get(join.right()));
             case Plan.Lookup lookup -> lookup(lookup, datasets.get(lookup.input()), datasets.get(lookup.reference()));
             case Plan.Group group -> group(group, datasets.get(group.input()));
@@ -195,6 +208,36 @@ public final class SparkBackend implements Backend {
         return joinRows(left, right, join.keys(), join.kind() == Plan.JoinKind.LEFT).select(selected);
     }
 
+    private Dataset<Row> deduplicate(Plan.Deduplicate dedup, Dataset<Row> input) {
+        var names = dedup.schema().names();
+        var values = java.util.stream.IntStream.range(0, names.size()).mapToObj(index -> "value_" + index).toList();
+        var data = input.toDF(values.toArray(String[]::new)).distinct();
+        var partition = dedup.keys().stream().map(key -> col(values.get(names.indexOf(key)))).toArray(Column[]::new);
+        var grouping = java.util.stream.Stream.concat(dedup.keys().stream(), dedup.order().stream().map(Plan.OrderKey::column))
+                .distinct().map(key -> col(values.get(names.indexOf(key)))).toArray(Column[]::new);
+        var order = dedup.order().stream().map(key -> orderColumn(col(values.get(names.indexOf(key.column()))),
+                dedup.schema().field(key.column()).type(), key.descending())).toArray(Column[]::new);
+        var candidates = data.groupBy(grouping).agg(count(lit(1)).alias("dedup_matches"),
+                first(struct(values.stream().map(org.apache.spark.sql.functions::col).toArray(Column[]::new))).alias("dedup_row"));
+        var best = bestRank(candidates, partition, order, "dedup_rank");
+        var valid = when(col("dedup_matches").gt(1), raise_error(lit(dedup.tieError())).cast(DataTypes.BooleanType))
+                .otherwise(true);
+        var selected = java.util.stream.IntStream.range(0, names.size())
+                .mapToObj(index -> col("dedup_row." + values.get(index)).alias(names.get(index))).toArray(Column[]::new);
+        return best.filter(observablePredicate(valid)).select(selected);
+    }
+
+    private Column orderColumn(Column value, Type type, boolean descending) {
+        // Hop compares Java strings by UTF-16 code units. Use the same binary order in Spark.
+        if (type.isString()) value = hex(encode(value, "UTF-16BE"));
+        return descending ? value.desc_nulls_last() : value.asc_nulls_last();
+    }
+
+    private Dataset<Row> bestRank(Dataset<Row> candidates, Column[] keys, Column[] order, String rank) {
+        var ranking = Window.partitionBy(keys).orderBy(order);
+        return candidates.withColumn(rank, row_number().over(ranking)).filter(col(rank).equalTo(1));
+    }
+
     private Dataset<Row> joinRows(Dataset<Row> left, Dataset<Row> right, List<Plan.JoinKey> keys, boolean keepUnmatched) {
         Column condition = lit(true);
         for (var key : keys) {
@@ -238,9 +281,8 @@ public final class SparkBackend implements Backend {
                 .agg(specs.getFirst(), specs.subList(1, specs.size()).toArray(Column[]::new));
         if (lookup.order() != null) {
             var order = col("lookup_order");
-            var ranking = Window.partitionBy(keyColumns.toArray(Column[]::new))
-                    .orderBy(lookup.order().descending() ? order.desc_nulls_last() : order.asc_nulls_last());
-            candidates = candidates.withColumn("lookup_rank", row_number().over(ranking)).filter(col("lookup_rank").equalTo(1));
+            candidates = bestRank(candidates, keyColumns.toArray(Column[]::new),
+                    new Column[]{lookup.order().descending() ? order.desc_nulls_last() : order.asc_nulls_last()}, "lookup_rank");
         }
         var joined = joinRows(source, candidates, keys, lookup.unmatched() != Plan.Unmatched.DROP);
         var matches = col("right_input.lookup_matches");
@@ -258,6 +300,8 @@ public final class SparkBackend implements Backend {
             var value = switch (aggregate.function()) {
                 case COUNT -> count(aggregate.column() == null ? lit(1) : col(aggregate.column()));
                 case SUM, AVG -> decimalAggregate(aggregate, input);
+                case MIN -> min(col(aggregate.column()));
+                case MAX -> max(col(aggregate.column()));
             };
             return value.alias(aggregate.alias());
         }).toArray(Column[]::new);
@@ -318,7 +362,44 @@ public final class SparkBackend implements Backend {
             }
             case Plan.Binary binary -> binary(binary);
             case Plan.Call call -> call(call);
+            case Plan.Advanced advanced -> advanced(advanced);
             case Plan.Case conditional -> conditional(conditional);
+        };
+    }
+
+    private Column advanced(Plan.Advanced call) {
+        var first = expression(call.arguments().getFirst());
+        String function = call.function().name();
+        String label = call.label();
+        Type result = call.type();
+        if (call.function().numeric()) {
+            if (result.isDecimal()) {
+                return udf((UDF1<BigDecimal, BigDecimal>) value ->
+                        exact(ScalarValues.decimal(function, value, result.scale()), result, label), type(result)).apply(first);
+            }
+            return udf((UDF1<Long, Long>) value -> ScalarValues.integral(function, value, result.equals(Type.INTEGER), label),
+                    DataTypes.LongType).apply(first.cast(DataTypes.LongType)).cast(type(result));
+        }
+        var text = formatText(first, call.arguments().getFirst().type());
+        return switch (call.function()) {
+            case SECOND -> udf((UDF1<String, BigDecimal>) ScalarValues::second, type(result)).apply(text);
+            case YEAR, MONTH, DAY, HOUR, MINUTE -> udf((UDF1<String, Long>) value -> ScalarValues.extract(function, value),
+                    DataTypes.LongType).apply(text).cast(type(result));
+            case DATE_DIFF, TIMESTAMP_DIFF -> {
+                var second = call.arguments().get(1);
+                String unit = call.unit().name();
+                boolean date = call.function() == Plan.AdvancedFunction.DATE_DIFF;
+                yield udf((UDF2<String, String, Long>) (start, end) -> ScalarValues.difference(start, end, unit, date),
+                        DataTypes.LongType).apply(text, formatText(expression(second), second.type()));
+            }
+            default -> {
+                String unit = call.unit().name();
+                boolean date = result.equals(Type.DATE);
+                boolean subtract = function.endsWith("_SUB");
+                yield udf((UDF2<String, Long, String>) (value, amount) ->
+                                ScalarValues.shift(value, amount, unit, date, subtract, label), DataTypes.StringType)
+                        .apply(text, expression(call.arguments().get(1))).cast(type(result));
+            }
         };
     }
 
@@ -333,7 +414,7 @@ public final class SparkBackend implements Backend {
 
     private Column whenCondition(Plan.Expr condition) {
         var predicate = expression(condition);
-        boolean checked = contains(condition, part -> isExplicitCast(part)
+        boolean checked = contains(condition, part -> requiresCheck(part)
                 || part instanceof Plan.Binary binary && binary.type().numeric()
                 || part instanceof Plan.Unary unary && unary.operator().equals("-") && unary.type().equals(Type.LONG));
         if (!checked) return predicate;
@@ -395,7 +476,7 @@ public final class SparkBackend implements Backend {
                     .apply(decimalOperand(left, binary.left().type()), decimalOperand(right, binary.right().type()));
             return comparison(operator, ordering, lit(0));
         }
-        if ((operator.equals("AND") || operator.equals("OR")) && hasExplicitCast(binary)) {
+        if ((operator.equals("AND") || operator.equals("OR")) && hasCheckedExpression(binary)) {
             // Both inputs to this scalar expression are evaluated for each row.
             boolean and = operator.equals("AND");
             return udf((UDF2<Boolean, Boolean, Boolean>) (a, b) -> {

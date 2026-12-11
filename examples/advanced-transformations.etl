@@ -1,0 +1,20 @@
+PIPELINE AdvancedTransformations
+SOURCE transactions FROM CSV "../datasets/transactions.csv"
+SCHEMA (transaction_id LONG, customer STRING(8), business_date DATE, booked_at TIMESTAMP, amount DECIMAL(20,4))
+
+TRANSFORM summary AS GROUP transactions AGGREGATE MIN(amount) AS smallest, MAX(amount) AS largest
+TRANSFORM metrics AS SELECT transactions COLUMNS transaction_id, business_date,
+    ABS(amount) AS magnitude, ROUND(amount, 2) AS rounded, FLOOR(amount) AS below, CEIL(amount) AS above,
+    YEAR(business_date) AS calendar_year, MONTH(business_date) AS calendar_month, DAY(business_date) AS calendar_day,
+    HOUR(booked_at) AS booking_hour, MINUTE(booked_at) AS booking_minute, SECOND(booked_at) AS booking_second,
+    DATE_ADD(business_date, 1) AS next_day, DATE_SUB(business_date, 1) AS prior_day,
+    DATE_DIFF(DATE "2024-01-01", business_date) AS elapsed_days,
+    TIMESTAMP_ADD(booked_at, 1, "MICROSECOND") AS next_instant,
+    TIMESTAMP_SUB(booked_at, 1, "MILLISECOND") AS earlier_instant,
+    TIMESTAMP_DIFF(business_date, booked_at, "MICROSECOND") AS booking_offset
+
+TRANSFORM ordered AS SORT metrics BY business_date DESC, transaction_id ASC
+TRANSFORM recent AS LIMIT ordered 2
+OUTPUT metrics TO CSV "../output/advanced-metrics.csv"
+OUTPUT recent TO CSV "../output/advanced-recent.csv"
+OUTPUT summary TO CSV "../output/advanced-summary.csv"

@@ -100,6 +100,40 @@ The typed plan records the join kind and lookup policies. Both engines reduce th
 | Execution and tests | Updated `HopPipelineBuilder.java`, `HopExpressions.java`, `SparkBackend.java`, `EtlCompilerTest.java`, and `PipelineIT.java`. |
 | Examples and docs | Added `left-join.etl`, `lookup.etl`, `lookup-drop.etl`, `lookup-fail-unmatched.etl`, `lookup-fail-duplicate.etl`, `lookup-orders.csv`, and `lookup-accounts.csv`. Updated `README.md` and `PROGRESS.md`. |
 
+## Milestone 3 Batch 3 dataset operations
+
+| Item | Implementation |
+| --- | --- |
+| TRN-07 | `DEDUPLICATE` preserves the input schema, groups one or more keys, and retains the row selected by explicit ordering. NULL sorts last. Identical rows can tie, while a tie between distinct winning rows fails. |
+| TRN-08 | `UNION` and `UNION ALL` align exact column names in first-input order and use lossless common types. `UNION` removes whole-row duplicates after widening. |
+
+Both backends reuse whole-row distinct and the lookup selection stages to resolve deduplication ranks. The compiler lowers union alignment to typed projections. Hop combines the aligned row streams in Select Values, while Spark uses DataFrame union.
+
+Focused verification passed before Batch 4 work began. Maven ran 16 compiler tests, two backend smoke tests, and two focused integration tests with zero failures, errors, or skips. Both backends agreed on composite and NULL keys, Unicode rank ordering, duplicate counts, winning-tie failures, empty inputs, reordered schemas, and exact decimal and timestamp widening.
+
+## Milestone 3 Batch 4 advanced transformations
+
+| Item | Implementation |
+| --- | --- |
+| TRN-09 | `MIN`, `MAX`, `ABS`, `ROUND`, `FLOOR`, and `CEIL` use the existing aggregate and expression plan, preserve applicable types and decimal precision, and report overflow. |
+| TRN-10 | Calendar and clock extraction, signed date and timestamp shifts, and interval differences use JDK local-calendar operations with explicit units and microsecond precision. |
+| TRN-11 | `SORT` defines multi-column order with NULL last. `LIMIT` restricts rows and preserves the order of the immediately preceding sort for CSV output. |
+
+Both backends share the numeric and temporal scalar implementation. Hop keeps native Group By and Sort Rows and uses its Java Class transform for the row limit. Spark uses DataFrame aggregates, ordering, and limit. The export includes the scalar runtime alongside its CSV reader.
+
+| Batches 3 and 4 files | Changes |
+| --- | --- |
+| Compiler and CLI | Updated `EtlDsl.g4`, `Ast.java`, `AstParser.java`, `Plan.java`, `EtlCompiler.java`, and `Etl.java`. |
+| Execution | Added `ScalarValues.java`. Updated `HopBackend.java`, `HopExpressions.java`, `HopPipelineBuilder.java`, and `SparkBackend.java`. |
+| Tests | Updated `EtlCompilerTest.java` and `PipelineIT.java`. |
+| Examples and docs | Added `dataset-operations.etl` and `advanced-transformations.etl` using existing datasets. Updated `README.md` and `PROGRESS.md`. |
+
+Standalone Hop 2.20.0 ran the exported `AdvancedTransformations.hpl` with the runtime jar and returned transactions `103` and `105` in order.
+
+Focused Batch 4 verification passed for numeric and temporal functions, leap-day and microsecond arithmetic, ordered selection, NULL propagation, and empty aggregates. The targeted overflow rerun passed for integer, decimal, date, and timestamp boundaries on both backends.
+
+Final `mvn clean verify` with `ETL_VERIFY_PG=1` passed on 10 December 2026 in 17 minutes 25 seconds. All 48 tests passed, with 18 compiler tests, two backend smoke tests, and 28 integration tests. There were zero failures, errors, or skips. The disposable PostgreSQL 17.7 instance stopped after verification. This completes the 11 mandatory Milestone 3 tasks.
+
 ## Supported operations
 
 | Operation | Apache Hop | Apache Spark |
@@ -110,9 +144,12 @@ The typed plan records the join kind and lookup policies. Both engines reduce th
 | Select, map, rename, arithmetic, and cast | Select Values and User Defined Java Expression | DataFrame projections and column expressions |
 | NULL, string functions, and CASE | Guarded User Defined Java Expression formulas | DataFrame expressions and Unicode case conversion |
 | Distinct | Sort Rows and Unique Rows | DataFrame distinct |
+| Key-based deduplication and union | Native sorting, grouping, and Select Values | DataFrame aggregation, ranking window, and union |
 | Inner and left equijoin | Sort and Merge Join, with NULL keys filtered on the matching side | DataFrame inner and left joins |
 | Lookup and match policies | Group By and Merge Join with checked expressions | DataFrame aggregation, ranking window, and checked joins |
-| Group By, SUM, COUNT, AVG | Sort Rows for grouped input, Group By, and scalar decimal rounding | DataFrame aggregations with scalar decimal rounding |
+| Group By, SUM, COUNT, AVG, MIN, MAX | Sort Rows for grouped input, Group By, and scalar decimal rounding | DataFrame aggregations with scalar decimal rounding |
+| Numeric and temporal scalar functions | Java expressions using the shared scalar runtime | DataFrame scalar expressions using the shared runtime |
+| Ordered sort and limit | Sort Rows and Java Class row limit | Ordered single-partition DataFrame and limit |
 
 ## Technical decisions
 

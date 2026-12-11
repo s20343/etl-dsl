@@ -237,6 +237,154 @@ class PipelineIT {
     }
 
     @Test
+    void combinesDatasetsAndRemovesDuplicatesByOrderedKeys() throws Exception {
+        var file = lookupExample("dataset-operations.etl");
+        Files.writeString(temp.resolve("datasets/union-left.csv"), "id,day,amount\n1,2024-02-29,3.10\n1,2024-02-29,3.10\n2,,\n");
+        Files.writeString(temp.resolve("datasets/union-right.csv"),
+                "amount,day,id\n3.1000,2024-02-29T00:00:00,1\n0.0001,2024-03-01T10:00:00.123456,2147483648\n");
+        Files.writeString(temp.resolve("datasets/text-order.csv"), "id,key,rank\n1,,z\n2,,😀\n2,,😀\n3,,\uE000\n4,\"\",\n");
+        Files.writeString(file, Files.readString(file) + """
+
+                SOURCE first_rows FROM CSV "../datasets/union-left.csv" SCHEMA (id INTEGER, day DATE, amount DECIMAL(8,2))
+                SOURCE more_rows FROM CSV "../datasets/union-right.csv" SCHEMA (amount DECIMAL(10,4), day TIMESTAMP, id LONG)
+                SOURCE text_rows FROM CSV "../datasets/text-order.csv" SCHEMA (id INTEGER, key STRING, rank STRING)
+                TRANSFORM texts AS DEDUPLICATE text_rows BY key ORDER BY rank DESC, id ASC
+                TRANSFORM exact_rows AS UNION first_rows WITH more_rows
+                TRANSFORM all_rows AS UNION ALL first_rows WITH more_rows
+                TRANSFORM none AS FILTER first_rows WHERE FALSE
+                TRANSFORM from_empty AS UNION ALL none WITH more_rows
+                OUTPUT texts TO CSV "../output/texts.csv"
+                OUTPUT exact_rows TO CSV "../output/exact.csv"
+                OUTPUT all_rows TO CSV "../output/all.csv"
+                OUTPUT from_empty TO CSV "../output/from-empty.csv"
+                """);
+        var pairHeader = List.of("account_id", "region");
+        var pairs = List.of(row("1", "North"), row("2", "North"), row("3", "North"), row(null, "North"),
+                row("4", ""), row("4", null), row("5", "North"), row("3", "South"));
+        var allPairs = new ArrayList<>(pairs);
+        allPairs.addAll(List.of(row("1", "North"), row("1", "North"), row("2", "North"), row(null, "North"),
+                row("4", ""), row("4", null), row("5", "North")));
+        var exactHeader = List.of("id", "day", "amount");
+        var common = row("1", "2024-02-29T00:00:00.000000", "3.1000");
+        var precise = row("2147483648", "2024-03-01T10:00:00.123456", "0.0001");
+        var missing = row("2", null, null);
+        assertSuccess(cli("compile", file, "hop"));
+        for (String backend : BACKENDS) {
+            assertSuccess(cli("run", file, backend));
+            assertCsv(temp.resolve("output/union.csv"), pairHeader, List.of(), pairs);
+            assertCsv(temp.resolve("output/union-all.csv"), pairHeader, List.of(), allPairs);
+            assertCsv(temp.resolve("output/texts.csv"), List.of("id", "key", "rank"), List.of(),
+                    List.of(row("3", null, "\uE000"), row("4", "", null)));
+            assertCsv(temp.resolve("output/exact.csv"), exactHeader, List.of(), List.of(common, precise, missing));
+            assertCsv(temp.resolve("output/all.csv"), exactHeader, List.of(), List.of(common, common, common, precise, missing));
+            assertCsv(temp.resolve("output/from-empty.csv"), exactHeader, List.of(), List.of(common, precise));
+        }
+    }
+
+    @Test
+    void evaluatesAdvancedFunctionsAndSelectsTopRowsInOrder() throws Exception {
+        var file = example("advanced-transformations.etl");
+        Files.copy(ROOT.resolve("datasets/transactions.csv"), temp.resolve("datasets/transactions.csv"));
+        Files.writeString(temp.resolve("datasets/advanced-boundaries.csv"),
+                "id,rank,amount,label\n1,2,-1.235,z\n2,,2.675,x\n3,2,0.005,A\n4,3,,n\n");
+        Files.writeString(file, Files.readString(file) + """
+
+                SOURCE boundaries FROM CSV "../datasets/advanced-boundaries.csv"
+                    SCHEMA (id INTEGER, rank INTEGER, amount DECIMAL(6,3), label STRING)
+                TRANSFORM sorted AS SORT boundaries BY rank DESC, label ASC
+                TRANSFORM top_rows AS LIMIT sorted 3
+                TRANSFORM zero AS LIMIT top_rows 0
+                TRANSFORM empty_stats AS GROUP zero AGGREGATE MIN(amount) AS smallest, MAX(amount) AS largest
+                TRANSFORM boundary_results AS SELECT boundaries COLUMNS id,
+                    ABS(amount) AS magnitude, ROUND(amount, 2) AS rounded, FLOOR(amount) AS below, CEIL(amount) AS above,
+                    DATE_ADD(DATE "2024-03-01", -1) AS leap,
+                    DATE_SUB(DATE "2024-02-28", -1) AS reverse_leap,
+                    TIMESTAMP_ADD(TIMESTAMP "2024-03-01T00:00:00", -1, "MICROSECOND") AS reverse_instant,
+                    TIMESTAMP_DIFF(TIMESTAMP "2024-03-01T00:00:00.001456", DATE "2024-03-01", "MILLISECOND") AS negative_delta,
+                    DATE_ADD(NULL, NULL) AS unknown
+                OUTPUT sorted TO CSV "../output/advanced-sorted.csv"
+                OUTPUT top_rows TO CSV "../output/advanced-top.csv"
+                OUTPUT zero TO CSV "../output/advanced-zero.csv"
+                OUTPUT empty_stats TO CSV "../output/advanced-empty.csv"
+                OUTPUT boundary_results TO CSV "../output/advanced-boundaries.csv"
+                """);
+        assertSuccess(cli("compile", file, "hop"));
+        assertTrue(Files.isRegularFile(temp.resolve("artifacts/AdvancedTransformations.hpl")));
+        var out = temp.resolve("output");
+        var rankHeader = List.of("id", "rank", "amount", "label");
+        var leap = "2024-02-29";
+        var lastMicros = "2024-02-29T23:59:59.999999";
+        for (String backend : BACKENDS) {
+            assertSuccess(cli("run", file, backend));
+            assertEquals(List.of("103", "105"), orderedCsvColumn(out.resolve("advanced-recent.csv"), "transaction_id"));
+            assertEquals(List.of("4", "3", "1", "2"), orderedCsvColumn(out.resolve("advanced-sorted.csv"), "id"));
+            assertEquals(List.of("4", "3", "1"), orderedCsvColumn(out.resolve("advanced-top.csv"), "id"));
+            assertCsv(out.resolve("advanced-zero.csv"), rankHeader, List.of(), List.of());
+            assertCsv(out.resolve("advanced-summary.csv"), List.of("smallest", "largest"), List.of(),
+                    List.of(row("0.0105", "9999999999999999.9999")));
+            assertCsv(out.resolve("advanced-empty.csv"), List.of("smallest", "largest"), List.of(), List.of(row(null, null)));
+            assertCsv(out.resolve("advanced-boundaries.csv"), List.of("id", "magnitude", "rounded", "below", "above",
+                            "leap", "reverse_leap", "reverse_instant", "negative_delta", "unknown"), List.of(),
+                    List.of(row("1", "1.235", "-1.24", "-2", "-1", leap, leap, lastMicros, "-1", null),
+                            row("2", "2.675", "2.68", "2", "3", leap, leap, lastMicros, "-1", null),
+                            row("3", "0.005", "0.01", "0", "1", leap, leap, lastMicros, "-1", null),
+                            row("4", null, null, null, null, leap, leap, lastMicros, "-1", null)));
+            assertEquals("16.123456", csvField(out.resolve("advanced-metrics.csv"), "transaction_id", "101", "booking_second"));
+            assertEquals("2024-02-29T14:15:16.123457",
+                    csvField(out.resolve("advanced-metrics.csv"), "transaction_id", "101", "next_instant"));
+        }
+    }
+
+    @Test
+    void reportsNumericAndTemporalOverflowFromAdvancedFunctions() throws Exception {
+        Files.writeString(temp.resolve("input.csv"), "id\n1\n");
+        record Invalid(String expression, String diagnostic) {}
+        var cases = List.of(new Invalid("ABS(-2147483648)", "numeric overflow for INTEGER"),
+                new Invalid("ABS(-9223372036854775808)", "numeric overflow for LONG"),
+                new Invalid("ROUND(1.0, 38)", "numeric overflow for DECIMAL(38,38)"),
+                new Invalid("DATE_ADD(DATE \"9999-12-31\", 1)", "temporal overflow"),
+                new Invalid("TIMESTAMP_SUB(TIMESTAMP \"0001-01-01T00:00:00\", 1, \"MICROSECOND\")", "temporal overflow"));
+        for (var invalid : cases) {
+            var file = Files.writeString(temp.resolve("overflow.etl"), """
+                    PIPELINE AdvancedOverflow
+                    SOURCE inputs FROM CSV "input.csv" SCHEMA (id INTEGER)
+                    TRANSFORM computed AS SELECT inputs COLUMNS %s AS result
+                    OUTPUT computed TO CSV "overflow.csv"
+                    """.formatted(invalid.expression()));
+            for (String backend : BACKENDS) {
+                var result = cli("run", file, backend);
+                assertEquals(1, result.code(), result.log());
+                assertTrue(result.log().contains(invalid.diagnostic()), result.log());
+            }
+        }
+    }
+
+    private List<String> orderedCsvColumn(Path file, String column) throws Exception {
+        try (var reader = Files.newBufferedReader(file);
+             var parser = CSVFormat.DEFAULT.builder().setHeader().get().parse(reader)) {
+            return parser.stream().map(row -> row.get(column)).toList();
+        }
+    }
+
+    private String csvField(Path file, String key, String value, String column) throws Exception {
+        try (var reader = Files.newBufferedReader(file);
+             var parser = CSVFormat.DEFAULT.builder().setHeader().get().parse(reader)) {
+            return parser.stream().filter(row -> row.get(key).equals(value)).findFirst().orElseThrow().get(column);
+        }
+    }
+
+    @Test
+    void rejectsDistinctRowsTiedForTheBestDeduplicationRank() throws Exception {
+        var file = lookupExample("dataset-operations.etl");
+        Files.writeString(file, Files.readString(file).replace("DEDUPLICATE eligible", "DEDUPLICATE accounts"));
+        for (String backend : BACKENDS) {
+            var result = cli("run", file, backend);
+            assertEquals(1, result.code(), result.log());
+            assertTrue(result.log().contains("distinct rows share the winning order"), result.log());
+        }
+    }
+
+    @Test
     void businessTypesAndWideDecimalAggregationAgree() throws Exception {
         var datasets = Files.createDirectories(temp.resolve("datasets"));
         Files.copy(ROOT.resolve("datasets/transactions.csv"), datasets.resolve("transactions.csv"));

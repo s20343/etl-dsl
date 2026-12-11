@@ -18,7 +18,7 @@ public record Plan(String name, List<Dataset> datasets, List<Output> outputs) {
     public record Endpoint(Format format, String location) {}
     public record Output(String dataset, Schema schema, Endpoint endpoint, Position position) {}
 
-    public sealed interface Dataset permits Source, Filter, Projection, Distinct, Join, Lookup, Group {
+    public sealed interface Dataset permits Source, Filter, Projection, Distinct, Deduplicate, Union, Sort, Limit, Join, Lookup, Group {
         String name();
         Schema schema();
         Position position();
@@ -39,6 +39,31 @@ public record Plan(String name, List<Dataset> datasets, List<Output> outputs) {
         @Override public List<String> inputs() { return List.of(input); }
     }
     public record Distinct(String name, Schema schema, String input, Position position) implements Dataset {
+        @Override public List<String> inputs() { return List.of(input); }
+    }
+    public record Deduplicate(String name, Schema schema, String input, List<String> keys, List<OrderKey> order,
+                              Position position) implements Dataset {
+        public Deduplicate {
+            keys = List.copyOf(keys);
+            order = List.copyOf(order);
+        }
+        @Override public List<String> inputs() { return List.of(input); }
+        public String tieError() {
+            return "DEDUPLICATE '" + name + "': distinct rows share the winning order for keys " + keys
+                    + ". Add a tie-breaking ORDER BY column.";
+        }
+    }
+    public record Union(String name, Schema schema, String left, String right, boolean all, Position position)
+            implements Dataset {
+        @Override public List<String> inputs() { return List.of(left, right); }
+    }
+    /** Ordered keys default to ascending with NULL values last in both directions. */
+    public record OrderKey(String column, boolean descending) {}
+    public record Sort(String name, Schema schema, String input, List<OrderKey> order, Position position) implements Dataset {
+        public Sort { order = List.copyOf(order); }
+        @Override public List<String> inputs() { return List.of(input); }
+    }
+    public record Limit(String name, Schema schema, String input, int count, Position position) implements Dataset {
         @Override public List<String> inputs() { return List.of(input); }
     }
     public enum JoinKind { INNER, LEFT }
@@ -86,11 +111,11 @@ public record Plan(String name, List<Dataset> datasets, List<Output> outputs) {
 
     public record Selection(String name, Expr expression) {}
     public record JoinKey(String left, String right, Type type) {}
-    public enum Function { SUM, COUNT, AVG }
+    public enum Function { SUM, COUNT, AVG, MIN, MAX }
     /** A null column means COUNT(*). */
     public record Aggregate(Function function, String column, String alias, Type type) {}
 
-    public sealed interface Expr permits Column, Literal, Binary, Unary, Cast, Call, Case {
+    public sealed interface Expr permits Column, Literal, Binary, Unary, Cast, Call, Advanced, Case {
         Type type();
     }
     public record Column(String name, Type type) implements Expr {}
@@ -107,6 +132,24 @@ public record Plan(String name, List<Dataset> datasets, List<Output> outputs) {
     public enum ScalarFunction { COALESCE, TRIM, UPPER, LOWER, REPLACE }
     public record Call(ScalarFunction function, List<Expr> arguments, Type type) implements Expr {
         public Call { arguments = List.copyOf(arguments); }
+    }
+
+    public enum AdvancedFunction {
+        ABS, ROUND, FLOOR, CEIL, YEAR, MONTH, DAY, HOUR, MINUTE, SECOND,
+        DATE_ADD, DATE_SUB, DATE_DIFF, TIMESTAMP_ADD, TIMESTAMP_SUB, TIMESTAMP_DIFF;
+
+        public boolean numeric() {
+            return switch (this) {
+                case ABS, ROUND, FLOOR, CEIL -> true;
+                default -> false;
+            };
+        }
+    }
+    public enum TimeUnit { DAY, HOUR, MINUTE, SECOND, MILLISECOND, MICROSECOND }
+    public record Advanced(AdvancedFunction function, List<Expr> arguments, Type type, TimeUnit unit, Position position)
+            implements Expr {
+        public Advanced { arguments = List.copyOf(arguments); }
+        public String label() { return function + " at " + position; }
     }
 
     public record Case(List<When> branches, Expr otherwise, Type type) implements Expr {

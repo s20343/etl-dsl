@@ -91,6 +91,10 @@ public final class Etl implements Runnable {
                     case Plan.Filter filter -> "FILTER " + filter.predicate();
                     case Plan.Projection projection -> "PROJECT " + projection.selections();
                     case Plan.Distinct ignored -> "DISTINCT";
+                    case Plan.Deduplicate dedup -> "DEDUPLICATE " + dedup.keys() + " ORDER BY " + dedup.order();
+                    case Plan.Union union -> union.all() ? "UNION ALL" : "UNION";
+                    case Plan.Sort sort -> "SORT BY " + sort.order();
+                    case Plan.Limit limit -> "LIMIT " + limit.count();
                     case Plan.Join join -> join.kind() + " JOIN " + join.keys();
                     case Plan.Lookup lookup -> "LOOKUP " + lookup.keys() + " RETURN " + lookup.columns()
                             + " ON UNMATCHED " + lookup.unmatched() + " ON DUPLICATE " + (lookup.order() == null ? "FAIL"

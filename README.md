@@ -103,7 +103,7 @@ The validation command checks the mapping against the live database without inse
 
 `compile --backend hop` writes the `.hpl` and its JSON metadata under `output/hop`. Use `--artifacts <directory>` to choose another folder. In Hop 2.20.0, use that directory as the project home or point your project's metadata base folder to its `metadata` subdirectory. Open the `.hpl` and select the `etl-local` run configuration. For PostgreSQL pipelines, launch Hop with the five environment variables above. Connection metadata holds variable references. The artifact contains the resolved source schema, DSL value checks, and output column mappings. Use the CLI's `run` command to apply checks and widening from the live PostgreSQL destination schema. Standalone Hop execution relies on compatible destination column definitions. The artifact records absolute CSV paths from the machine that compiled it. On a Turkish-locale JVM, use `-Duser.language=en -Duser.country=US` in Hop's JVM options to work around a reflective field-name issue. The DSL launcher sets these options for the Hop backend. [Apache Hop project metadata](https://hop.apache.org/manual/latest/projects/metadata.html)
 
-For standalone Hop, add `-DHOP_EMPTY_STRING_DIFFERS_FROM_NULL=Y` to `HOP_OPTIONS` before starting Hop. For an export that reads CSV, copy the reader jar from the export's `csv-runtime` directory into Hop's User Defined Java Class library folder at `plugins/transforms/janino/lib`. Hop 2.20.0 supplies the Commons CSV dependency. The DSL CLI supplies the property and reader when running Hop from this project. [Apache Hop configuration](https://hop.apache.org/manual/latest/installation-configuration.html)
+For standalone Hop, add `-DHOP_EMPTY_STRING_DIFFERS_FROM_NULL=Y` to `HOP_OPTIONS` before starting Hop. For an export that reads CSV or uses advanced scalar functions, copy the runtime jar from the export's `csv-runtime` directory into Hop's Java Class and expression library folder at `plugins/transforms/janino/lib`. Hop 2.20.0 supplies the Commons CSV dependency. The DSL CLI supplies the property and runtime when running Hop from this project. [Apache Hop configuration](https://hop.apache.org/manual/latest/installation-configuration.html)
 
 ## Dates, timestamps, and exact values
 
@@ -320,6 +320,63 @@ foreach ($backend in 'hop', 'spark') {
 | `lookup-fail-duplicate.etl` | Exit code `1` with `multiple matching reference rows`. |
 
 The Batch 2 `mvn clean verify` build passed all 41 tests with PostgreSQL 17.7 integration enabled. The native Hop export and both CLI backends produced the expected lookup rows.
+
+## Deduplication and unions
+
+`DEDUPLICATE accounts BY account_id, region ORDER BY priority DESC, updated ASC` retains the first row in each key group and preserves the original columns and types. Every ordering column defaults to `ASC` and places NULL last in either direction. String order uses case-sensitive UTF-16 code units. NULL keys form groups, and empty strings form separate groups. Identical rows at the winning rank are interchangeable. If different rows tie at that rank, execution fails and asks for a tie-breaking column.
+
+`UNION a WITH b` removes duplicate whole rows after aligning both schemas. `UNION ALL a WITH b` keeps every occurrence. The inputs must have the same exact column names. The output follows the first input's column order and uses the lossless common type for each column. Use `RENAME` to align different names and an explicit `CAST` for incompatible types. NULL compares equal to NULL for duplicate removal. Empty text remains a distinct value.
+
+```powershell
+foreach ($backend in 'hop', 'spark') {
+    .\etl.ps1 run examples/dataset-operations.etl --backend $backend
+    foreach ($file in 'deduplicated', 'union', 'union-all') {
+        Copy-Item "output/$file.csv" "output/$file-$backend.csv"
+    }
+}
+foreach ($file in 'deduplicated', 'union', 'union-all') {
+    python integration-tests/compare_csv.py "output/$file-hop.csv" "output/$file-spark.csv"
+}
+```
+
+Expect seven deduplicated accounts, eight distinct union rows, and 15 union-all rows. Account `1` in region `North` retains `Preferred` at rank `20`.
+
+## Numeric and temporal functions
+
+| Syntax | Result |
+| --- | --- |
+| `MIN(column)`, `MAX(column)` | Use in `AGGREGATE` with numeric, `DATE`, or `TIMESTAMP` columns. The result has the column's type. NULL inputs are skipped, and an empty ungrouped or all-NULL input returns NULL. |
+| `ABS(number)` | Absolute value with the input type. The minimum `INTEGER` and `LONG` values fail with overflow. |
+| `ROUND(number, precision)` | The precision is a whole-number literal from 0 to 38 specifying decimal places. Decimal results use that scale and round half up, so half ties move away from zero. Integral inputs keep their type and value. |
+| `FLOOR(number)`, `CEIL(number)` | Round toward negative or positive infinity, respectively. Integral inputs keep their type and value. Decimal inputs produce scale-zero decimals. |
+| `YEAR(value)`, `MONTH(value)`, `DAY(value)` | Extract an `INTEGER` field from a date or timestamp. |
+| `HOUR(value)`, `MINUTE(value)`, `SECOND(value)` | Extract local clock fields from a timestamp. Hours and minutes are `INTEGER`. Seconds are `DECIMAL(8,6)`. |
+| `DATE_ADD(date, days)`, `DATE_SUB(date, days)` | Return a date shifted by a signed whole number of days. |
+| `TIMESTAMP_ADD(value, amount, "unit")`, `TIMESTAMP_SUB(value, amount, "unit")` | Return a timestamp shifted by a signed whole number of the given unit. |
+| `DATE_DIFF(start, end)`, `TIMESTAMP_DIFF(start, end, "unit")` | Return `end - start` as a `LONG` count of whole days or the specified timestamp units. Partial units truncate toward zero. |
+
+Scalar functions propagate NULL from their value arguments. Decimal operations widen the result precision where needed, up to 38 digits. A result that exceeds that capacity fails. Timestamp functions accept a date through lossless promotion to local midnight. Timestamp units are case-insensitive quoted literals `"DAY"`, `"HOUR"`, `"MINUTE"`, `"SECOND"`, `"MILLISECOND"`, and `"MICROSECOND"`. Arithmetic uses the local proleptic Gregorian calendar, preserves microseconds, and fails outside years 0001–9999.
+
+## SORT and LIMIT
+
+```text
+TRANSFORM ordered AS SORT metrics BY business_date DESC, transaction_id ASC
+TRANSFORM recent AS LIMIT ordered 2
+```
+
+`SORT` accepts one or more columns, with ascending order by default. NULL sorts last in either direction. String ordering is case-sensitive and compares UTF-16 code units. An output directly from `SORT` or from `LIMIT` immediately following `SORT` retains that order in CSV. Add enough sort columns to break ties if the order or the rows at the limit boundary matter. `LIMIT input 0` yields no rows, and the maximum accepted count is 2147483647. `LIMIT` without `SORT` can select any rows. Subsequent joins, groups, deduplication, unions, and PostgreSQL tables have no output ordering guarantee.
+
+```powershell
+foreach ($backend in 'hop', 'spark') {
+    .\etl.ps1 run examples/advanced-transformations.etl --backend $backend
+    Import-Csv output/advanced-recent.csv | Select-Object transaction_id, business_date
+    Import-Csv output/advanced-summary.csv
+}
+```
+
+Expect orders `103` then `105` in the recent output, a minimum of `0.0105`, and a maximum of `9999999999999999.9999`. Transaction `101` in the metrics file has `booking_second=16.123456` and `next_instant=2024-02-29T14:15:16.123457`.
+
+The final Batches 3 and 4 clean Maven run passed all 48 tests with PostgreSQL 17.7 integration enabled. Standalone Hop also produced the expected ordered result from the exported advanced example.
 
 ## Language and execution semantics
 

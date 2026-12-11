@@ -39,13 +39,10 @@ public final class HopBackend implements Backend.NativeCompiler {
     public Path compile(Plan plan, ExecutionContext context) throws Exception {
         context.checkFiles(plan, false);
         var artifact = generate(plan, context, variables(context), Map.of());
-        if (ExecutionContext.requiredDatasets(plan).stream().anyMatch(d -> d instanceof Plan.Source source
-                && source.endpoint().format() == Plan.Format.CSV)) {
+        var location = Path.of(CsvRecords.class.getProtectionDomain().getCodeSource().getLocation().toURI());
+        if (Files.isRegularFile(location)) {
             var libraries = Files.createDirectories(context.artifactDirectory().resolve("csv-runtime"));
-            var location = Path.of(CsvRecords.class.getProtectionDomain().getCodeSource().getLocation().toURI());
-            if (Files.isRegularFile(location)) {
-                Files.copy(location, libraries.resolve(location.getFileName()), StandardCopyOption.REPLACE_EXISTING);
-            }
+            Files.copy(location, libraries.resolve(location.getFileName()), StandardCopyOption.REPLACE_EXISTING);
         }
         return artifact.file();
     }
@@ -134,6 +131,7 @@ public final class HopBackend implements Backend.NativeCompiler {
         variables.initializeFrom(null);
         variables.setVariables(context.postgres().variables());
         variables.setVariable("HOP_AGGREGATION_ALL_NULLS_ARE_ZERO", "N");
+        variables.setVariable(Const.HOP_AGGREGATION_MIN_NULL_IS_VALUED, "N");
         return variables;
     }
 

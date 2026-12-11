@@ -18,6 +18,10 @@ operation
     | MAP identifier ADD projection (',' projection)*               # mapOp
     | RENAME identifier COLUMNS rename (',' rename)*                 # renameOp
     | DISTINCT identifier                                           # distinctOp
+    | DEDUPLICATE identifier BY column (',' column)* ORDER BY ordering (',' ordering)* # deduplicateOp
+    | UNION ALL? identifier WITH identifier                         # unionOp
+    | SORT identifier BY ordering (',' ordering)*                   # sortOp
+    | LIMIT identifier typeParameter                                # limitOp
     | (LEFT OUTER?)? JOIN identifier WITH identifier ON expr          # joinOp
     | LOOKUP identifier WITH identifier ON '(' rename (',' rename)* ')'
       RETURN lookupColumn (',' lookupColumn)* lookupPolicy*           # lookupOp
@@ -25,13 +29,14 @@ operation
       AGGREGATE aggregate (',' aggregate)*                  # groupOp
     ;
 projection: expr (AS identifier)?;
+ordering: column direction=(ASC | DESC)?;
 rename: identifier TO identifier;
 lookupColumn: identifier (AS identifier)?;
 lookupPolicy
     : ON UNMATCHED action=(KEEP | DROP | FAIL)                       # unmatchedPolicy
     | ON DUPLICATE (FAIL | FIRST BY identifier direction=(ASC | DESC)?) # duplicatePolicy
     ;
-aggregate: (SUM | COUNT | AVG) '(' (column | '*') ')' AS identifier;
+aggregate: (SUM | COUNT | AVG | MIN | MAX) '(' (column | '*') ')' AS identifier;
 output: OUTPUT identifier TO endpoint (MAP '(' rename (',' rename)* ')')? ';'?;
 
 expr: orExpr;
@@ -55,13 +60,18 @@ atom
     | caseExpr
     | '(' expr ')'
     ;
-call: (COALESCE | TRIM | UPPER | LOWER | REPLACE) '(' (expr (',' expr)*)? ')';
+call: (COALESCE | TRIM | UPPER | LOWER | REPLACE | ABS | ROUND | FLOOR | CEIL
+    | YEAR | MONTH | DAY | HOUR | MINUTE | SECOND | DATE_ADD | DATE_SUB | DATE_DIFF
+    | TIMESTAMP_ADD | TIMESTAMP_SUB | TIMESTAMP_DIFF) '(' (expr (',' expr)*)? ')';
 caseExpr: CASE caseBranch+ (ELSE expr)? END;
 caseBranch: WHEN expr THEN expr;
 column: identifier ('.' identifier)?;
 identifier: ID | DATE | TIMESTAMP | FORMAT | TRUNCATE | INFER | OVERRIDE
     | COALESCE | TRIM | UPPER | LOWER | REPLACE | CASE | WHEN | THEN | ELSE | END
-    | LEFT | OUTER | LOOKUP | RETURN | UNMATCHED | DUPLICATE | KEEP | DROP | FAIL | FIRST | ASC | DESC;
+    | LEFT | OUTER | LOOKUP | RETURN | UNMATCHED | DUPLICATE | KEEP | DROP | FAIL | FIRST | ASC | DESC
+    | DEDUPLICATE | ORDER | UNION | ALL | SORT | LIMIT | MIN | MAX | ABS | ROUND | FLOOR | CEIL
+    | YEAR | MONTH | DAY | HOUR | MINUTE | SECOND | DATE_ADD | DATE_SUB | DATE_DIFF
+    | TIMESTAMP_ADD | TIMESTAMP_SUB | TIMESTAMP_DIFF;
 
 PIPELINE: 'PIPELINE';
 SOURCE: 'SOURCE';
@@ -87,6 +97,30 @@ ADD: 'ADD';
 RENAME: 'RENAME';
 TO: 'TO';
 DISTINCT: 'DISTINCT';
+DEDUPLICATE: 'DEDUPLICATE';
+ORDER: 'ORDER';
+UNION: 'UNION';
+ALL: 'ALL';
+SORT: 'SORT';
+LIMIT: 'LIMIT';
+MIN: 'MIN';
+MAX: 'MAX';
+ABS: 'ABS';
+ROUND: 'ROUND';
+FLOOR: 'FLOOR';
+CEIL: 'CEIL';
+YEAR: 'YEAR';
+MONTH: 'MONTH';
+DAY: 'DAY';
+HOUR: 'HOUR';
+MINUTE: 'MINUTE';
+SECOND: 'SECOND';
+DATE_ADD: 'DATE_ADD';
+DATE_SUB: 'DATE_SUB';
+DATE_DIFF: 'DATE_DIFF';
+TIMESTAMP_ADD: 'TIMESTAMP_ADD';
+TIMESTAMP_SUB: 'TIMESTAMP_SUB';
+TIMESTAMP_DIFF: 'TIMESTAMP_DIFF';
 JOIN: 'JOIN';
 LEFT: 'LEFT';
 OUTER: 'OUTER';

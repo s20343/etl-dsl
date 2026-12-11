@@ -1,0 +1,12 @@
+PIPELINE DatasetOperations
+SOURCE orders FROM CSV "../datasets/lookup-orders.csv" SCHEMA (order_id INTEGER, account_id INTEGER, region STRING)
+SOURCE accounts FROM CSV "../datasets/lookup-accounts.csv" SCHEMA (account_id LONG, region STRING, label STRING, priority INTEGER)
+TRANSFORM eligible AS FILTER accounts WHERE account_id IS NULL OR account_id <> 9
+TRANSFORM winners AS DEDUPLICATE eligible BY account_id, region ORDER BY priority DESC
+TRANSFORM source_keys AS SELECT orders COLUMNS account_id, region
+TRANSFORM reference_keys AS SELECT winners COLUMNS region, account_id
+TRANSFORM combined AS UNION source_keys WITH reference_keys
+TRANSFORM combined_all AS UNION ALL source_keys WITH reference_keys
+OUTPUT winners TO CSV "../output/deduplicated.csv"
+OUTPUT combined TO CSV "../output/union.csv"
+OUTPUT combined_all TO CSV "../output/union-all.csv"

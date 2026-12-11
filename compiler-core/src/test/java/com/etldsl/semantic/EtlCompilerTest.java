@@ -18,6 +18,34 @@ class EtlCompilerTest {
             """;
 
     @Test
+    void typesUnionByNameAndValidatesDeduplicationColumns() {
+        var plan = compiler.compile("""
+                PIPELINE DatasetOperations
+                SOURCE a FROM CSV "a.csv" SCHEMA (id INTEGER, day DATE, amount DECIMAL(8,2))
+                SOURCE b FROM CSV "b.csv" SCHEMA (amount DECIMAL(10,4), day TIMESTAMP, id LONG)
+                TRANSFORM keep AS DEDUPLICATE a BY id, day ORDER BY amount DESC, day
+                TRANSFORM result AS UNION ALL keep WITH b
+                OUTPUT result TO CSV "out.csv"
+                """);
+        var union = (Plan.Union) plan.datasets().getLast();
+        assertTrue(union.all());
+        assertEquals(List.of("id", "day", "amount"), union.schema().names());
+        assertEquals(List.of(Type.LONG, Type.TIMESTAMP, Type.decimal(10,4)),
+                union.schema().fields().stream().map(Schema.Field::type).toList());
+        var dedup = (Plan.Deduplicate) plan.datasets().get(2);
+        assertEquals(List.of("id", "day"), dedup.keys());
+        assertEquals(List.of(new Plan.OrderKey("amount", true), new Plan.OrderKey("day", false)), dedup.order());
+        assertInvalid("TRANSFORM q AS DEDUPLICATE input BY no_key ORDER BY amount\nOUTPUT q TO CSV \"q.csv\"",
+                "Unknown column 'no_key'");
+        assertInvalid("TRANSFORM q AS DEDUPLICATE input BY id ORDER BY amount, amount\nOUTPUT q TO CSV \"q.csv\"",
+                "Duplicate ordering column");
+        assertInvalid("SOURCE b FROM CSV \"b.csv\" SCHEMA (id LONG)\nTRANSFORM q AS UNION input WITH b\nOUTPUT q TO CSV \"q.csv\"",
+                "same column names");
+        assertInvalid("SOURCE b FROM CSV \"b.csv\" SCHEMA (id STRING, country STRING, amount DECIMAL)\n"
+                + "TRANSFORM q AS UNION input WITH b\nOUTPUT q TO CSV \"q.csv\"", "UNION column 'id' has no lossless common type");
+    }
+
+    @Test
     void distinguishesLeftJoinAndTypesCompositeLookupKeys() {
         var plan = compiler.compile("""
                 PIPELINE AccountDetails
@@ -100,6 +128,48 @@ class EtlCompilerTest {
         assertEquals(new Plan.Literal(null, Type.decimal(8, 3)), conditional.otherwise());
         var replace = (Plan.Call) projection.selections().get(6).expression();
         assertEquals(new Plan.Literal("", Type.STRING), replace.arguments().getLast());
+    }
+
+    @Test
+    void typesNumericTemporalAndOrderedExpressions() {
+        var plan = compiler.compile("""
+                PIPELINE Advanced
+                SOURCE inputs FROM CSV "input.csv" SCHEMA (day DATE, amount DECIMAL(8,3), id INTEGER)
+                TRANSFORM aggregates AS GROUP inputs AGGREGATE MIN(day) AS first_day, MAX(amount) AS highest
+                TRANSFORM computed AS SELECT inputs COLUMNS ABS(id) AS positive, ROUND(amount, 2) AS rounded,
+                    FLOOR(amount) AS floored, SECOND(day) AS seconds, DATE_ADD(day, -1) AS moved,
+                    TIMESTAMP_ADD(day, id, "hour") AS instant, TIMESTAMP_DIFF(day, day, "DAY") AS delta
+                TRANSFORM ordered AS SORT computed BY rounded DESC, positive
+                TRANSFORM one AS LIMIT ordered 1
+                OUTPUT one TO CSV "out.csv"
+                """);
+        var aggregate = (Plan.Group) plan.datasets().get(1);
+        assertEquals(List.of(Type.DATE, Type.decimal(8,3)), aggregate.schema().fields().stream().map(Schema.Field::type).toList());
+        var result = (Plan.Projection) plan.datasets().get(2);
+        assertEquals(List.of(Type.INTEGER, Type.decimal(8,2), Type.decimal(6,0), Type.decimal(8,6),
+                Type.DATE, Type.TIMESTAMP, Type.LONG), result.schema().fields().stream().map(Schema.Field::type).toList());
+        var timestamp = (Plan.Advanced) result.selections().get(5).expression();
+        assertEquals(Plan.TimeUnit.HOUR, timestamp.unit());
+        assertEquals(Type.TIMESTAMP, timestamp.arguments().getFirst().type());
+        assertEquals(new Plan.OrderKey("rounded", true), ((Plan.Sort) plan.datasets().get(3)).order().getFirst());
+        assertEquals(1, ((Plan.Limit) plan.datasets().getLast()).count());
+    }
+
+    @Test
+    void rejectsInvalidAdvancedArgumentsAndOrdering() {
+        assertInvalidExpression("ABS(country)", "requires a numeric first argument");
+        assertInvalidExpression("ROUND(amount, -1)", "ROUND precision requires an integer from 0 to 38");
+        assertInvalidExpression("ROUND(amount, 1.5)", "ROUND precision requires an integer from 0 to 38");
+        assertInvalidExpression("CEIL()", "CEIL requires 1 argument");
+        assertInvalidExpression("YEAR(country)", "requires DATE or TIMESTAMP");
+        assertInvalidExpression("DATE_ADD(DATE \"2024-02-29\", 1.5)", "requires an INTEGER or LONG interval");
+        assertInvalidExpression("TIMESTAMP_DIFF(NULL, NULL, \"MONTH\")", "Timestamp unit must be a quoted");
+        assertInvalidExpression("DATE_DIFF(TIMESTAMP \"2024-02-29T00:00:00\", NULL)", "requires DATE, got TIMESTAMP");
+        assertInvalid("TRANSFORM q AS GROUP input AGGREGATE MIN(*) AS least\nOUTPUT q TO CSV \"q.csv\"",
+                "MIN requires a numeric, DATE, or TIMESTAMP column");
+        assertInvalid("TRANSFORM q AS SORT input BY missing DESC\nOUTPUT q TO CSV \"q.csv\"", "Unknown column 'missing'");
+        assertInvalid("TRANSFORM q AS LIMIT input -1\nOUTPUT q TO CSV \"q.csv\"", "LIMIT requires an integer");
+        assertInvalid("TRANSFORM q AS LIMIT input 2147483648\nOUTPUT q TO CSV \"q.csv\"", "LIMIT requires an integer");
     }
 
     @Test

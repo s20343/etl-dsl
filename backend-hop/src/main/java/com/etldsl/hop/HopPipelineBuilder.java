@@ -73,6 +73,10 @@ final class HopPipelineBuilder {
             case Plan.Filter filter -> filter(filter);
             case Plan.Projection projection -> projection(projection);
             case Plan.Distinct distinct -> distinct(distinct);
+            case Plan.Deduplicate dedup -> deduplicate(dedup);
+            case Plan.Union union -> union(union);
+            case Plan.Sort sort -> ordered(sort);
+            case Plan.Limit limit -> limit(limit);
             case Plan.Join join -> join(join);
             case Plan.Lookup lookup -> lookup(lookup);
             case Plan.Group group -> group(group);
@@ -201,12 +205,74 @@ final class HopPipelineBuilder {
     }
 
     private TransformMeta distinct(Plan.Distinct distinct) {
-        var fields = physical(distinct.schema());
-        var sorted = sort(distinct.name(), dataset(distinct.input()), fields);
+        return distinctRows(distinct.name(), dataset(distinct.input()), physical(distinct.schema()));
+    }
+
+    private TransformMeta distinctRows(String label, TransformMeta input, List<String> fields) {
+        var sorted = sort(label, input, fields);
         var meta = new UniqueRowsMeta();
         meta.setDefault();
         meta.setCompareFields(fields.stream().map(field -> new UniqueField(field, false)).toList());
-        return add("Distinct " + distinct.name(), meta, sorted);
+        return add("Distinct " + label, meta, sorted);
+    }
+
+    private TransformMeta union(Plan.Union union) {
+        var fields = physical(union.schema());
+        var merged = select("Union " + union.name(), List.of(dataset(union.left()), dataset(union.right())), fields, fields);
+        return union.all() ? merged : distinctRows(union.name(), merged, fields);
+    }
+
+    private TransformMeta ordered(Plan.Sort sort) {
+        var fields = physical(sort.schema());
+        var order = sort.order().stream().map(key -> new Plan.OrderKey(
+                fields.get(sort.schema().names().indexOf(key.column())), key.descending())).toList();
+        return select("Sorted schema " + sort.name(), orderedRows(sort.name(), dataset(sort.input()), List.of(), order),
+                fields, fields);
+    }
+
+    private TransformMeta limit(Plan.Limit limit) {
+        var meta = new UserDefinedJavaClassMeta();
+        meta.setDefault();
+        var code = """
+                private int remaining = %d;
+                public boolean processRow() throws HopException {
+                    Object[] row = getRow();
+                    if (row == null) {
+                        setOutputDone();
+                        return false;
+                    }
+                    if (remaining > 0) {
+                        putRow(data.outputRowMeta, row);
+                        remaining--;
+                    }
+                    return true;
+                }
+                """.formatted(limit.count());
+        meta.replaceDefinitions(List.of(new UserDefinedJavaClassDef(
+                UserDefinedJavaClassDef.ClassType.TRANSFORM_CLASS, "LimitRows", code)));
+        return add("Limit " + limit.name(), meta, dataset(limit.input()));
+    }
+
+    private TransformMeta deduplicate(Plan.Deduplicate dedup) {
+        var fields = physical(dedup.schema());
+        var keys = dedup.keys().stream().map(key -> fields.get(dedup.schema().names().indexOf(key))).toList();
+        var order = dedup.order().stream().map(key -> new Plan.OrderKey(
+                fields.get(dedup.schema().names().indexOf(key.column())), key.descending())).toList();
+        var grouping = java.util.stream.Stream.concat(keys.stream(), order.stream().map(Plan.OrderKey::column))
+                .distinct().toList();
+        var unique = distinctRows(dedup.name(), dataset(dedup.input()), fields);
+        var values = names(fields.size(), index -> "__etl_dedup_value_" + index + "_");
+        var specs = new ArrayList<Aggregation>();
+        String count = "__etl_dedup_matches_";
+        specs.add(aggregate(count, null, Aggregation.TYPE_GROUP_COUNT_ANY));
+        for (int i = 0; i < fields.size(); i++) {
+            specs.add(aggregate(values.get(i), fields.get(i), Aggregation.TYPE_GROUP_FIRST_INCL_NULL));
+        }
+        var ranked = groupRows("Order ties " + dedup.name(), sort(dedup.name() + " ranks", unique, grouping), grouping, specs);
+        var best = bestRank(dedup.name(), ranked, keys, order, count, values);
+        var validation = new HopExpressions(List.of());
+        validation.checkTie(count, dedup.tieError());
+        return select("Deduplicated " + dedup.name(), calculate("Check ties " + dedup.name(), validation, best), values, fields);
     }
 
     private TransformMeta join(Plan.Join join) {
@@ -298,18 +364,29 @@ final class HopPipelineBuilder {
                 sort(lookup.name() + " reference", right.transform(), groupKeys), groupKeys, specs);
         if (orderField == null) return grouped;
 
-        // Group equal ranks before selecting the winner, so its original match count exposes ties.
-        var order = new HopExpressions(List.of(), "__etl_lookup_order_");
-        String nullRank = order.add(Type.BOOLEAN, orderField + " == null");
-        var prepared = calculate("Order null ranks " + lookup.name(), order, grouped);
-        var ordering = new ArrayList<>(keys.stream().map(key -> sortField(key, true)).toList());
-        ordering.add(sortField(nullRank, true));
-        ordering.add(sortField(orderField, !lookup.order().descending()));
-        var ranked = sortBy(lookup.name() + " ranks", prepared, ordering);
+        return bestRank(lookup.name(), grouped, keys, List.of(new Plan.OrderKey(orderField, lookup.order().descending())),
+                LOOKUP_MATCHES, values);
+    }
+
+    private TransformMeta bestRank(String label, TransformMeta grouped, List<String> keys,
+                                   List<Plan.OrderKey> order, String count, List<String> values) {
+        // The winning group's count records how many rows had the same order.
+        var ranked = orderedRows(label, grouped, keys, order);
         var winner = new ArrayList<Aggregation>();
-        winner.add(aggregate(LOOKUP_MATCHES, LOOKUP_MATCHES, Aggregation.TYPE_GROUP_FIRST_INCL_NULL));
+        winner.add(aggregate(count, count, Aggregation.TYPE_GROUP_FIRST_INCL_NULL));
         values.forEach(value -> winner.add(aggregate(value, value, Aggregation.TYPE_GROUP_FIRST_INCL_NULL)));
-        return groupRows("Best reference rank " + lookup.name(), ranked, keys, winner);
+        return groupRows("Best rank " + label, ranked, keys, winner);
+    }
+
+    private TransformMeta orderedRows(String label, TransformMeta input, List<String> keys, List<Plan.OrderKey> order) {
+        var flags = new HopExpressions(List.of(), "__etl_null_rank_");
+        var ordering = new ArrayList<>(keys.stream().map(key -> sortField(key, true)).toList());
+        for (var item : order) {
+            var nullRank = flags.add(Type.BOOLEAN, item.column() + " == null");
+            ordering.add(sortField(nullRank, true));
+            ordering.add(sortField(item.column(), !item.descending()));
+        }
+        return sortBy(label, calculate("Order nulls " + label, flags, input), ordering);
     }
 
     private String nonNull(List<String> fields) {
@@ -330,6 +407,10 @@ final class HopPipelineBuilder {
             if (aggregate.function() == Plan.Function.COUNT) {
                 aggregations.add(aggregate(name, column,
                         column == null ? Aggregation.TYPE_GROUP_COUNT_ANY : Aggregation.TYPE_GROUP_COUNT_ALL));
+                fields.add(name);
+            } else if (aggregate.function() == Plan.Function.MIN || aggregate.function() == Plan.Function.MAX) {
+                aggregations.add(aggregate(name, column, aggregate.function() == Plan.Function.MIN
+                        ? Aggregation.TYPE_GROUP_MIN : Aggregation.TYPE_GROUP_MAX));
                 fields.add(name);
             } else {
                 var inputType = inputSchema.field(aggregate.column()).type();
@@ -455,6 +536,10 @@ final class HopPipelineBuilder {
     }
 
     private TransformMeta select(String label, TransformMeta input, List<String> from, List<String> to) {
+        return select(label, List.of(input), from, to);
+    }
+
+    private TransformMeta select(String label, List<TransformMeta> inputs, List<String> from, List<String> to) {
         var options = new SelectOptions();
         options.setSelectingAndSortingUnspecifiedFields(false);
         options.setSelectFields(IntStream.range(0, from.size()).mapToObj(index -> {
@@ -467,7 +552,7 @@ final class HopPipelineBuilder {
         }).toList());
         var meta = new SelectValuesMeta();
         meta.setSelectOption(options);
-        return add(label, meta, input);
+        return add(label, meta, inputs.toArray(TransformMeta[]::new));
     }
 
     private TransformMeta add(String label, ITransformMeta meta, TransformMeta... inputs) {
