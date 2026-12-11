@@ -1382,6 +1382,248 @@ class PipelineIT {
     }
 
     @Test
+    void loadsRepeatedAppendOverwriteAndEmptyOutputsWithoutReplacingTables() throws Exception {
+        String schema = "etl_test_" + UUID.randomUUID().toString().replace("-", "");
+        try (var connection = postgresConnection(); var sql = connection.createStatement()) {
+            sql.execute("CREATE SCHEMA " + schema);
+            try {
+                var existing = List.of("history", "current_data", "empty_append", "empty_overwrite");
+                for (String name : existing) {
+                    sql.execute("CREATE TABLE " + schema + "." + name + " (load_id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,"
+                            + " record_id bigint NOT NULL, origin text DEFAULT 'etl' NOT NULL,"
+                            + " generated_id bigint GENERATED ALWAYS AS (record_id * 2) STORED)");
+                }
+                sql.execute("CREATE INDEX record_id_idx ON " + schema + ".current_data(record_id)");
+                sql.execute("GRANT SELECT ON " + schema + ".current_data TO PUBLIC");
+                Files.writeString(temp.resolve("loads.csv"), "id\n2\n3\n");
+                var file = Files.writeString(temp.resolve("loads.etl"), """
+                        PIPELINE LoadModes
+                        SOURCE items FROM CSV "loads.csv" SCHEMA (id INTEGER)
+                        TRANSFORM no_rows AS LIMIT items 0
+                        OUTPUT items TO POSTGRESQL "%s.history" MODE APPEND MAP (id TO record_id)
+                        OUTPUT items TO POSTGRESQL "%s.current_data" MAP (id TO record_id) MODE OVERWRITE
+                        OUTPUT no_rows TO POSTGRESQL "%s.empty_append" MODE APPEND MAP (id TO record_id)
+                        OUTPUT no_rows TO POSTGRESQL "%s.empty_overwrite" MODE OVERWRITE MAP (id TO record_id)
+                        OUTPUT no_rows TO CSV "empty.csv"
+                        """.formatted(schema, schema, schema, schema));
+                String objectQuery = "SELECT c.oid::text || ':' || i.indexrelid::text || ':' || c.relacl::text "
+                        + "FROM pg_class c JOIN pg_index i ON i.indrelid = c.oid "
+                        + "WHERE c.oid = '" + schema + ".current_data'::regclass "
+                        + "AND i.indexrelid = '" + schema + ".record_id_idx'::regclass";
+                var identity = sqlString(sql, objectQuery);
+                for (String backend : BACKENDS) {
+                    for (String name : existing) {
+                        sql.execute("TRUNCATE " + schema + "." + name + " RESTART IDENTITY");
+                        sql.execute("INSERT INTO " + schema + "." + name + " (record_id, origin) VALUES (9, 'prior')");
+                    }
+                    assertSuccess(cli("run", file, backend));
+                    assertSuccess(cli("run", file, backend));
+                    assertDatabaseInts(sql, "SELECT record_id FROM " + schema + ".history ORDER BY record_id", 2, 2, 3, 3, 9);
+                    assertDatabaseInts(sql, "SELECT record_id FROM " + schema + ".current_data ORDER BY record_id", 2, 3);
+                    assertDatabaseInts(sql, "SELECT load_id FROM " + schema + ".current_data ORDER BY load_id", 4, 5);
+                    assertDatabaseInts(sql, "SELECT generated_id FROM " + schema + ".current_data ORDER BY generated_id", 4, 6);
+                    assertEquals("etl", sqlString(sql, "SELECT DISTINCT origin FROM " + schema + ".current_data"));
+                    assertEquals(identity, sqlString(sql, objectQuery));
+                    assertDatabaseInts(sql, "SELECT record_id FROM " + schema + ".empty_append", 9);
+                    assertDatabaseInts(sql, "SELECT record_id FROM " + schema + ".empty_overwrite");
+                    assertCsv(temp.resolve("empty.csv"), List.of("id"), List.of(), List.of());
+                    assertNoLoadStages(sql);
+                }
+            } finally {
+                sql.execute("DROP SCHEMA " + schema + " CASCADE");
+            }
+        }
+    }
+
+    @Test
+    void rollsBackDatabaseConstraintsForAppendAndOverwriteIncludingCommitFailure() throws Exception {
+        String schema = "etl_test_" + UUID.randomUUID().toString().replace("-", "");
+        try (var connection = postgresConnection(); var sql = connection.createStatement()) {
+            sql.execute("CREATE SCHEMA " + schema);
+            try {
+                var target = schema + ".records";
+                sql.execute("CREATE TABLE " + schema + ".parents (id integer PRIMARY KEY)");
+                sql.execute("INSERT INTO " + schema + ".parents VALUES (1)");
+                sql.execute("CREATE TABLE " + target + " (id integer CONSTRAINT load_pk PRIMARY KEY, label text NOT NULL,"
+                        + " parent integer CONSTRAINT load_fk REFERENCES " + schema + ".parents(id),"
+                        + " amount integer CONSTRAINT load_amount CHECK (amount > 0),"
+                        + " CONSTRAINT load_label UNIQUE(label) DEFERRABLE INITIALLY DEFERRED)");
+                sql.execute("INSERT INTO " + target + " VALUES (9000, 'original', 1, 25)");
+                sql.execute("CREATE FUNCTION " + schema + ".suppress_insert() RETURNS trigger LANGUAGE plpgsql "
+                        + "AS $$ BEGIN IF NEW.label = 'ignored' THEN RETURN NULL; END IF; RETURN NEW; END $$");
+                sql.execute("CREATE TRIGGER suppress_insert BEFORE INSERT ON " + target
+                        + " FOR EACH ROW EXECUTE FUNCTION " + schema + ".suppress_insert()");
+                record Invalid(String mode, String lastRow, String diagnostic) {}
+                var scenarios = List.of(
+                        new Invalid("APPEND", "9000,duplicate_id,1,1", "load_pk"),
+                        new Invalid("OVERWRITE", "8000,item1,1,1", "load_label"),
+                        new Invalid("OVERWRITE", "8000,invalid_parent,2,1", "load_fk"),
+                        new Invalid("APPEND", "8000,invalid_amount,1,-1", "load_amount"),
+                        new Invalid("APPEND", "8000,ignored,1,1", "520 inserts for 521 staged rows"),
+                        new Invalid("OVERWRITE", "8000,,1,1", "NULL cannot be written to a NOT NULL column"));
+                var initial = new StringBuilder("id,label,parent,amount\n");
+                for (int id = 1; id <= 520; id++) initial.append(id).append(",item").append(id).append(",1,1\n");
+                for (var scenario : scenarios) {
+                    Files.writeString(temp.resolve("bad-load.csv"), initial + scenario.lastRow() + "\n");
+                    var file = Files.writeString(temp.resolve("bad-load.etl"), """
+                            PIPELINE FailedLoad
+                            SOURCE items FROM CSV "bad-load.csv" SCHEMA (id INTEGER, label STRING, parent INTEGER, amount INTEGER)
+                                ON ERROR %s
+                            OUTPUT items TO POSTGRESQL "%s" MODE %s
+                            """.formatted(scenario.mode().equals("APPEND") ? "SKIP" : "REJECT TO rejected", target, scenario.mode()));
+                    for (String backend : BACKENDS) {
+                        var result = cli("run", file, backend);
+                        assertEquals(1, result.code(), result.log());
+                        assertTrue(result.log().contains(target) && result.log().contains(scenario.mode())
+                                && result.log().contains(scenario.diagnostic()), result.log());
+                        assertEquals("9000,original,1,25", sqlString(sql, "SELECT concat_ws(',', id, label, parent, amount) FROM " + target));
+                        assertNoLoadStages(sql);
+                    }
+                }
+                sql.execute("CREATE FUNCTION " + schema + ".preserve_original() RETURNS trigger LANGUAGE plpgsql "
+                        + "AS $$ BEGIN RETURN NULL; END $$");
+                sql.execute("CREATE TRIGGER preserve_original BEFORE DELETE ON " + target
+                        + " FOR EACH ROW EXECUTE FUNCTION " + schema + ".preserve_original()");
+                Files.writeString(temp.resolve("bad-load.csv"), initial.toString());
+                for (String backend : BACKENDS) {
+                    var result = cli("run", temp.resolve("bad-load.etl"), backend);
+                    assertEquals(1, result.code(), result.log());
+                    assertTrue(result.log().contains("Destination rows remained after DELETE"), result.log());
+                    assertEquals("9000,original,1,25", sqlString(sql, "SELECT concat_ws(',', id, label, parent, amount) FROM " + target));
+                    assertNoLoadStages(sql);
+                }
+            } finally {
+                sql.execute("DROP SCHEMA " + schema + " CASCADE");
+            }
+        }
+    }
+
+    @Test
+    void preservesExistingCsvAndPostgresOnUpstreamConversionValidationOrThresholdFailure() throws Exception {
+        String schema = "etl_test_" + UUID.randomUUID().toString().replace("-", "");
+        try (var connection = postgresConnection(); var sql = connection.createStatement()) {
+            sql.execute("CREATE SCHEMA " + schema);
+            try {
+                var target = schema + ".records";
+                sql.execute("CREATE TABLE " + target + " (id integer PRIMARY KEY)");
+                sql.execute("INSERT INTO " + target + " VALUES (999)");
+                var csv = temp.resolve("existing.csv");
+                var original = "id\n\"999\"\n";
+                Files.writeString(csv, original);
+                Files.writeString(temp.resolve("input.csv"), "text\n4\n6\ninvalid\n");
+                var policies = Map.of(
+                        "Invalid text for INTEGER", "TRANSFORM checked AS SELECT raw COLUMNS CAST(text AS INTEGER) AS id",
+                        "CHECK evaluated to FALSE", "TRANSFORM checked AS VALIDATE raw RULE valid CHECK text <> \"invalid\"",
+                        "exceeded MAX ERRORS 0", "TRANSFORM checked AS VALIDATE raw RULE valid CHECK text <> \"invalid\""
+                                + " ON ERROR REJECT TO rejected MAX ERRORS 0");
+                for (var scenario : policies.entrySet()) {
+                    var projection = scenario.getValue().contains(" VALIDATE ")
+                            ? "TRANSFORM records AS SELECT checked COLUMNS CAST(text AS INTEGER) AS id"
+                            : "TRANSFORM records AS SELECT checked COLUMNS id";
+                    var file = Files.writeString(temp.resolve("upstream.etl"), """
+                            PIPELINE UpstreamFailure
+                            SOURCE raw FROM CSV "input.csv" SCHEMA (text STRING)
+                            %s
+                            %s
+                            OUTPUT records TO CSV "existing.csv"
+                            OUTPUT records TO POSTGRESQL "%s" MODE OVERWRITE
+                            """.formatted(scenario.getValue(), projection, target));
+                    for (String backend : BACKENDS) {
+                        var result = cli("run", file, backend);
+                        assertEquals(1, result.code(), result.log());
+                        assertTrue(result.log().contains(scenario.getKey()), result.log());
+                        assertDatabaseInts(sql, "SELECT id FROM " + target, 999);
+                        assertEquals(original, Files.readString(csv));
+                        assertNoLoadStages(sql);
+                        try (var paths = Files.list(temp)) {
+                            assertFalse(paths.anyMatch(path -> path.getFileName().toString().startsWith(".etl-")));
+                        }
+                    }
+                }
+            } finally {
+                sql.execute("DROP SCHEMA " + schema + " CASCADE");
+            }
+        }
+    }
+
+    @Test
+    void serializesConcurrentOverwritePublicationsAcrossBackends() throws Exception {
+        String schema = "etl_test_" + UUID.randomUUID().toString().replace("-", "");
+        try (var connection = postgresConnection(); var sql = connection.createStatement()) {
+            sql.execute("CREATE SCHEMA " + schema);
+            try {
+                var target = schema + ".records";
+                sql.execute("CREATE TABLE " + target + " (id integer PRIMARY KEY)");
+                sql.execute("INSERT INTO " + target + " VALUES (99)");
+                // Hold the first final insert in its transaction until a second loader is waiting for it.
+                sql.execute("CREATE FUNCTION " + schema + ".delay_insert() RETURNS trigger LANGUAGE plpgsql "
+                        + "AS $$ BEGIN PERFORM pg_advisory_xact_lock(71352, 1); RETURN NULL; END $$");
+                sql.execute("CREATE TRIGGER delay_insert BEFORE INSERT ON " + target
+                        + " FOR EACH STATEMENT EXECUTE FUNCTION " + schema + ".delay_insert()");
+                var program = """
+                        PIPELINE ConcurrentLoad
+                        SOURCE items FROM CSV "%s.csv" SCHEMA (id INTEGER)
+                        OUTPUT items TO POSTGRESQL "%s" MODE OVERWRITE
+                        """;
+                Files.writeString(temp.resolve("hop.csv"), "id\n1\n2\n");
+                Files.writeString(temp.resolve("spark.csv"), "id\n8\n9\n");
+                var hop = Files.writeString(temp.resolve("hop.etl"), program.formatted("hop", target));
+                var spark = Files.writeString(temp.resolve("spark.etl"), program.formatted("spark", target));
+                try (var executor = java.util.concurrent.Executors.newFixedThreadPool(2)) {
+                    sql.execute("SELECT pg_advisory_lock(71352, 1)");
+                    var first = executor.submit(() -> cli("run", hop, "hop"));
+                    var second = executor.submit(() -> cli("run", spark, "spark"));
+                    try {
+                        var deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(45);
+                        int waiting;
+                        do {
+                            waiting = Integer.parseInt(sqlString(sql, """
+                                    SELECT count(*) FROM pg_locks WHERE locktype = 'advisory'
+                                        AND NOT granted AND database = (SELECT oid FROM pg_database WHERE datname = current_database())
+                                    """));
+                            if (waiting >= 2 || first.isDone() || second.isDone()) break;
+                            Thread.sleep(100);
+                        } while (System.nanoTime() < deadline);
+                        assertTrue(waiting >= 2, "Both publications must contend while one holds the target lock.");
+                    } finally {
+                        sql.execute("SELECT pg_advisory_unlock(71352, 1)");
+                    }
+                    assertSuccess(first.get());
+                    assertSuccess(second.get());
+                }
+                assertTrue(List.of("1,2", "8,9").contains(
+                        sqlString(sql, "SELECT string_agg(id::text, ',' ORDER BY id) FROM " + target)));
+                assertNoLoadStages(sql);
+            } finally {
+                sql.execute("DROP SCHEMA " + schema + " CASCADE");
+            }
+        }
+    }
+
+    private String sqlString(java.sql.Statement sql, String query) throws Exception {
+        try (var result = sql.executeQuery(query)) {
+            assertTrue(result.next(), query);
+            String value = result.getString(1);
+            assertFalse(result.next(), query);
+            return value;
+        }
+    }
+
+    private void assertDatabaseInts(java.sql.Statement sql, String query, Integer... expected) throws Exception {
+        try (var result = sql.executeQuery(query)) {
+            var actual = new ArrayList<Integer>();
+            while (result.next()) actual.add(result.getInt(1));
+            assertEquals(List.of(expected), actual, query);
+        }
+    }
+
+    private void assertNoLoadStages(java.sql.Statement sql) throws Exception {
+        assertEquals("0", sqlString(sql, """
+                SELECT count(*) FROM pg_catalog.pg_class WHERE relname = 'etl_load_rows' AND relpersistence = 't'
+                """));
+    }
+
+    @Test
     void preservesEmptyAndNullPostgresValuesAndNotNullAcceptsEmptyText() throws Exception {
         String schema = "etl_test_" + UUID.randomUUID().toString().replace("-", "");
         try (var connection = postgresConnection(); var sql = connection.createStatement()) {

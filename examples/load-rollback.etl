@@ -1,0 +1,4 @@
+PIPELINE LoadRollback
+SOURCE orders FROM CSV "../datasets/orders.csv"
+SCHEMA (order_id INTEGER, customer_id INTEGER, amount DECIMAL(12,2))
+OUTPUT orders TO POSTGRESQL "public.load_demo" MODE OVERWRITE

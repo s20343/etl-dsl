@@ -132,8 +132,11 @@ public final class AstParser {
         }
 
         @Override public Ast.Output visitOutput(EtlDslParser.OutputContext ctx) {
+            var mapping = ctx.outputMapping() == null ? List.<Ast.Renaming>of()
+                    : ctx.outputMapping().rename().stream().map(this::renaming).toList();
+            var mode = ctx.loadingMode() == null ? null : ctx.loadingMode().APPEND() != null ? "APPEND" : "OVERWRITE";
             return new Ast.Output(ctx.identifier().getText(), visitEndpoint(ctx.endpoint()),
-                    ctx.rename().stream().map(this::renaming).toList(), position(ctx));
+                    mapping, mode, position(ctx));
         }
 
         @Override public Ast.Filter visitFilterOp(EtlDslParser.FilterOpContext ctx) {

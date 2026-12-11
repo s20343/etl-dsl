@@ -42,7 +42,9 @@ lookupPolicy
     | ON DUPLICATE (FAIL | FIRST BY identifier direction=(ASC | DESC)?) # duplicatePolicy
     ;
 aggregate: (SUM | COUNT | AVG | MIN | MAX) '(' (column | '*') ')' AS identifier;
-output: OUTPUT identifier TO endpoint (MAP '(' rename (',' rename)* ')')? ';'?;
+output: OUTPUT identifier TO endpoint (loadingMode outputMapping? | outputMapping loadingMode?)? ';'?;
+loadingMode: MODE (APPEND | OVERWRITE);
+outputMapping: MAP '(' rename (',' rename)* ')';
 
 expr: orExpr;
 orExpr: andExpr (OR andExpr)*;
@@ -76,7 +78,7 @@ identifier: ID | DATE | TIMESTAMP | FORMAT | TRUNCATE | INFER | OVERRIDE
     | LEFT | OUTER | LOOKUP | RETURN | UNMATCHED | DUPLICATE | KEEP | DROP | FAIL | FIRST | ASC | DESC
     | DEDUPLICATE | ORDER | UNION | ALL | SORT | LIMIT | MIN | MAX | ABS | ROUND | FLOOR | CEIL
     | VALIDATE | RULE | CHECK | MESSAGE | REQUIRED | UNIQUE | ERROR | SKIP_KW | REJECT
-    | QUALITY | CATEGORY | ERRORS | PERCENT | PROFILE
+    | QUALITY | CATEGORY | ERRORS | PERCENT | PROFILE | MODE | APPEND | OVERWRITE
     | YEAR | MONTH | DAY | HOUR | MINUTE | SECOND | DATE_ADD | DATE_SUB | DATE_DIFF
     | TIMESTAMP_ADD | TIMESTAMP_SUB | TIMESTAMP_DIFF;
 
@@ -164,6 +166,9 @@ SUM: 'SUM';
 COUNT: 'COUNT';
 AVG: 'AVG';
 OUTPUT: 'OUTPUT';
+MODE: 'MODE';
+APPEND: 'APPEND';
+OVERWRITE: 'OVERWRITE';
 OR: 'OR';
 AND: 'AND';
 NOT: 'NOT';

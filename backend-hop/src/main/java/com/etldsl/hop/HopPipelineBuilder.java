@@ -10,12 +10,9 @@ import com.etldsl.types.TypeValues;
 
 import java.util.ArrayList;
 import java.util.HashMap;
-import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
-import java.util.Set;
 import java.util.function.IntFunction;
-import java.util.function.Predicate;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 import org.apache.hop.core.row.IValueMeta;
@@ -35,9 +32,6 @@ import org.apache.hop.pipeline.transforms.sort.SortRowsField;
 import org.apache.hop.pipeline.transforms.sort.SortRowsMeta;
 import org.apache.hop.pipeline.transforms.tableinput.TableInputField;
 import org.apache.hop.pipeline.transforms.tableinput.TableInputMeta;
-import org.apache.hop.pipeline.transforms.tableoutput.TableOutputField;
-import org.apache.hop.pipeline.transforms.tableoutput.TableOutputMeta;
-import org.apache.hop.pipeline.transforms.textfileoutput.TextFileOutputMeta;
 import org.apache.hop.pipeline.transforms.uniquerows.UniqueField;
 import org.apache.hop.pipeline.transforms.uniquerows.UniqueRowsMeta;
 import org.apache.hop.pipeline.transforms.userdefinedjavaclass.UserDefinedJavaClassDef;
@@ -50,19 +44,14 @@ final class HopPipelineBuilder {
     private static final String QUALITY_INVALID = "__etl_quality_invalid_";
     private final Plan plan;
     private final ExecutionContext context;
-    private final Map<String, Map<String, PgSettings.Checks>> postgresChecks;
     private final Map<String, Plan.Dataset> datasets;
-    private final boolean standalone;
     private final Map<String, Classified> classifications = new HashMap<>();
     private final PipelineMeta pipeline = new PipelineMeta();
     private int stepNumber;
 
-    HopPipelineBuilder(Plan plan, ExecutionContext context, Map<String, Map<String, PgSettings.Checks>> postgresChecks,
-                       boolean standalone) {
+    HopPipelineBuilder(Plan plan, ExecutionContext context) {
         this.plan = plan;
         this.context = context;
-        this.postgresChecks = postgresChecks;
-        this.standalone = standalone;
         this.datasets = plan.datasets().stream().collect(Collectors.toMap(Plan.Dataset::name, dataset -> dataset));
     }
 
@@ -71,19 +60,8 @@ final class HopPipelineBuilder {
         for (var output : plan.outputs()) {
             // Independent branches avoid an upstream row buffer blocking both inputs of a merge.
             var input = dataset(output.dataset());
-            boolean threshold = hasAncestor(output.dataset(), new HashSet<>(),
-                    stage -> stage instanceof Plan.Recoverable recoverable && recoverable.errors().threshold() != null);
-            if (threshold && hasAncestor(output.dataset(), new HashSet<>(), stage -> stage.inputs().size() > 1)) {
-                // A UNION can deliver rows from an approved input while another input is
-                // still checking its threshold. Wait for the combined stream to finish.
-                var meta = new GroupByMeta();
-                meta.setDefault();
-                meta.setPassAllRows(true);
-                meta.setAggregations(List.of(aggregate("__etl_output_total_", null, Aggregation.TYPE_GROUP_COUNT_ANY)));
-                input = add("Wait for thresholds " + output.dataset(), meta, input);
-            }
             switch (output.endpoint().format()) {
-                case CSV -> csvOutput(input, output, threshold);
+                case CSV -> csvOutput(input, output);
                 case POSTGRESQL -> tableOutput(input, output);
             }
         }
@@ -877,7 +855,7 @@ final class HopPipelineBuilder {
         return add("Sort " + label, meta, input);
     }
 
-    private void csvOutput(TransformMeta input, Plan.Output output, boolean threshold) {
+    private void csvOutput(TransformMeta input, Plan.Output output) {
         var expressions = new HopExpressions(output.schema().names());
         var fields = IntStream.range(0, output.schema().fields().size()).mapToObj(index -> {
             var type = output.schema().fields().get(index).type();
@@ -885,62 +863,84 @@ final class HopPipelineBuilder {
         }).toList();
         var formatted = calculate("CSV formatting " + output.dataset(), expressions, input);
         var selected = select("CSV columns " + output.dataset(), formatted, fields, output.schema().names());
-        var meta = new TextFileOutputMeta();
-        meta.setDefault();
-        meta.getFileSettings().setFileName(context.csvPath(output.endpoint()).toString());
-        meta.getFileSettings().setExtension("");
-        // The CLI stages CSV files. An exported pipeline instead defers opening
-        // dependent files until it has received a row that passed the gate.
-        meta.getFileSettings().setDoNotOpenNewFileInit(standalone && threshold);
-        meta.setEncoding("UTF-8");
-        meta.setSeparator(",");
-        meta.setEnclosure("\"");
-        meta.setEnclosureFixDisabled(true);
-        meta.setHeaderEnabled(true);
-        add("Write CSV " + output.dataset(), meta, selected);
-    }
-
-    private boolean hasAncestor(String name, Set<String> visited, Predicate<Plan.Dataset> match) {
-        if (!visited.add(name)) return false;
-        var dataset = datasets.get(name);
-        return match.test(dataset) || dataset.inputs().stream().anyMatch(input -> hasAncestor(input, visited, match));
+        String path = context.csvPath(output.endpoint()).toString();
+        String header = String.join(",", output.schema().names());
+        var stage = "new com.etldsl.backend.StagedCsv(" + HopExpressions.string(path) + ", " + HopExpressions.string(header) + ")";
+        stageOutput("CSV destination '" + path + "'", stage, "", selected);
     }
 
     private void tableOutput(TransformMeta input, Plan.Output output) {
-        var meta = new TableOutputMeta();
-        meta.setDefault();
-        var table = output.endpoint().location().split("\\.", 2);
-        meta.setConnection(HopBackend.CONNECTION);
-        meta.setSchemaName(table[0]);
-        meta.setTableName(table[1]);
-        meta.setSpecifyFields(true);
-        meta.setTruncateTable(false);
-        meta.setAutoUpdateTableStructure(false);
-        meta.setCommitSize("0");
-        var checks = postgresChecks.getOrDefault(output.endpoint().location(), Map.of());
-        var formulas = new HopExpressions(output.schema().names());
-        meta.setFields(IntStream.range(0, output.schema().fields().size()).mapToObj(index -> {
-            var column = output.schema().fields().get(index);
-            String streamField = field(index);
-            var check = checks.get(column.name());
-            var bound = check == null ? null : check.bounds();
-            var label = output.endpoint().location() + "." + column.name();
-            if (check != null && check.notNull()) streamField = formulas.notNull(streamField, column.type(), label);
-            if (check != null && check.smallInt()) streamField = formulas.smallInt(streamField, label);
-            if (bound != null) {
-                streamField = switch (column.type().kind()) {
-                    case STRING -> formulas.boundedString(streamField, bound.size(), label);
-                    case DECIMAL -> formulas.decimal(streamField, bound.size(), bound.scale(), label, false);
-                    case TIMESTAMP -> formulas.timestampScale(streamField, bound.scale(), label);
-                    default -> throw new IllegalStateException("Unexpected PostgreSQL bound for " + label);
-                };
-            }
-            var mapping = new TableOutputField();
-            mapping.setFieldDatabase(column.name());
-            mapping.setFieldStream(streamField);
-            return mapping;
-        }).toList());
-        add("Write PostgreSQL " + output.dataset(), meta, calculate("Check PostgreSQL values " + output.dataset(), formulas, input));
+        var names = output.schema().names().stream().map(HopExpressions::string).collect(Collectors.joining(", "));
+        var types = output.schema().fields().stream().map(field -> javaType(field.type())).collect(Collectors.joining(", "));
+        var stage = "com.etldsl.backend.PgLoad.open(postgresVariables(), "
+                + HopExpressions.string(output.endpoint().location()) + ", " + HopExpressions.string(output.mode().name())
+                + ", new String[]{" + names + "}, new com.etldsl.types.Type[]{" + types + "})";
+        var variables = """
+                private java.util.Map postgresVariables() {
+                    java.util.Map variables = new java.util.HashMap(System.getenv());
+                    String[] keys = {"ETL_PG_HOST", "ETL_PG_PORT", "ETL_PG_DATABASE", "ETL_PG_USER", "ETL_PG_PASSWORD"};
+                    for (int i = 0; i < keys.length; i++) {
+                        String value = getVariable(keys[i]);
+                        if (value != null) variables.put(keys[i], value);
+                    }
+                    return variables;
+                }
+                """;
+        var fields = physical(output.schema());
+        // Keep the destination names visible in the native Select Values metadata.
+        // The stage receives the values in explicit destination column order.
+        stageOutput(PgSettings.destinationLabel(output), stage, variables,
+                select("Map PostgreSQL " + output.dataset(), input, fields, output.schema().names()));
+    }
+
+    private void stageOutput(String label, String constructor, String helpers, TransformMeta input) {
+        var code = """
+                private com.etldsl.backend.DestinationStage staged;
+                private boolean ready;
+                %s
+                public boolean processRow() throws HopException {
+                    try {
+                        Object[] row = getRow();
+                        if (staged == null) {
+                            if (getPipeline().isStopped()) {
+                                setOutputDone();
+                                return false;
+                            }
+                            staged = %s;
+                            getPipeline().addExecutionFinishedListener(new org.apache.hop.pipeline.IExecutionFinishedListener() {
+                                public void finished(Object subject) throws HopException {
+                                    publishIfSuccessful((org.apache.hop.pipeline.engine.IPipelineEngine) subject);
+                                }
+                            });
+                        }
+                        if (row == null) {
+                            ready = staged != null && !getPipeline().isStopped();
+                            setOutputDone();
+                            return false;
+                        }
+                        staged.add(java.util.Arrays.copyOf(row, getInputRowMeta().size()));
+                        return true;
+                    } catch (Exception failure) {
+                        throw outputFailure(failure);
+                    }
+                }
+
+                private void publishIfSuccessful(org.apache.hop.pipeline.engine.IPipelineEngine engine) throws HopException {
+                    try {
+                        staged.complete(ready && engine.getErrors() == 0 && !engine.isStopped());
+                    } catch (Exception failure) {
+                        HopException reported = outputFailure(failure);
+                        logError(reported.getMessage(), reported);
+                        setErrors(1);
+                        throw reported;
+                    }
+                }
+
+                private HopException outputFailure(Exception failure) {
+                    return new HopException(%s + ": " + failure.getMessage(), failure);
+                }
+                """.formatted(helpers, constructor, HopExpressions.string(label));
+        javaClass("Stage " + label, "StageDestination", code, List.of(), input);
     }
 
     private List<String> physical(Schema schema) {

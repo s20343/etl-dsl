@@ -22,7 +22,8 @@ public final class Ast {
     public record Source(String name, Endpoint endpoint, boolean infer, List<Field> fields, ErrorPolicy errors, Position position)
             implements Statement {}
     public record Transform(String name, Operation operation, Position position) implements Statement {}
-    public record Output(String dataset, Endpoint endpoint, List<Renaming> mapping, Position position) implements Statement {}
+    public record Output(String dataset, Endpoint endpoint, List<Renaming> mapping, String mode, Position position)
+            implements Statement {}
 
     public sealed interface Operation permits Filter, Validate, Select, MapColumns, Rename, Distinct, Deduplicate, Union,
             Sort, Limit, Join, Lookup, Group, Quality, Profile {}

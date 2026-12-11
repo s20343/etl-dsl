@@ -6,9 +6,11 @@ import com.etldsl.backend.Backend;
 import com.etldsl.backend.CsvRecords;
 import com.etldsl.backend.ExecutionContext;
 import com.etldsl.backend.PgSettings;
+import com.etldsl.backend.PgLoad;
 import com.etldsl.backend.QualityMetrics;
 import com.etldsl.backend.RowConversions;
 import com.etldsl.backend.ScalarValues;
+import com.etldsl.backend.StagedCsv;
 import com.etldsl.ir.Plan;
 import com.etldsl.types.TextFormat;
 import com.etldsl.types.Type;
@@ -22,7 +24,6 @@ import java.math.RoundingMode;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.nio.file.StandardCopyOption;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Comparator;
@@ -38,7 +39,6 @@ import org.apache.spark.sql.Column;
 import org.apache.spark.sql.Dataset;
 import org.apache.spark.sql.Row;
 import org.apache.spark.sql.RowFactory;
-import org.apache.spark.sql.SaveMode;
 import org.apache.spark.sql.SparkSession;
 import org.apache.spark.sql.api.java.UDF1;
 import org.apache.spark.sql.api.java.UDF2;
@@ -80,7 +80,7 @@ public final class SparkBackend implements Backend {
             var qualityInputs = new HashMap<String, Dataset<Row>>();
             var qualityCounts = new HashMap<String, Dataset<Row>>();
             var policies = new HashMap<String, Plan.ErrorPolicy>();
-            for (var dataset : ExecutionContext.requiredDatasets(prepared.plan())) {
+            for (var dataset : ExecutionContext.requiredDatasets(prepared)) {
                 if (dataset instanceof Plan.Rejected rejected) {
                     datasets.put(rejected.name(), rejectedRows.get(rejected.owner()));
                     continue;
@@ -143,14 +143,11 @@ public final class SparkBackend implements Backend {
                 }
                 datasets.put(dataset.name(), translated);
             }
-            for (var output : prepared.plan().outputs()) {
-                var data = datasets.get(output.dataset());
+            for (var output : prepared.outputs()) {
+                var data = outputColumns(datasets.get(output.dataset()), output);
                 switch (output.endpoint().format()) {
-                    case CSV -> writeCsv(outputColumns(data, output, Map.of()), context.csvPath(output.endpoint()));
-                    case POSTGRESQL -> outputColumns(data, output, prepared.checks().get(output.endpoint().location()))
-                            .coalesce(1).write().mode(SaveMode.Append)
-                            .jdbc(context.postgres().jdbcUrl(), PgSettings.quotedTable(output.endpoint().location()),
-                                    context.postgres().jdbcProperties());
+                    case CSV -> writeCsv(data, context.csvPath(output.endpoint()));
+                    case POSTGRESQL -> writePostgres(data, output, context.postgres());
                 }
             }
         }
@@ -823,41 +820,30 @@ public final class SparkBackend implements Backend {
                 .apply(value);
     }
 
-    private Dataset<Row> outputColumns(Dataset<Row> data, Plan.Output output, Map<String, PgSettings.Checks> checks) {
+    private Dataset<Row> outputColumns(Dataset<Row> data, Plan.Output output) {
         return data.select(output.schema().fields().stream().map(field -> {
             var value = col(field.name());
             var type = field.type();
-            if (type.temporal()) value = formatText(value, type);
-            var check = checks.get(field.name());
-            var bound = check == null ? null : check.bounds();
-            String label = output.endpoint().location() + "." + field.name();
-            if (check != null && check.notNull()) {
-                var target = type.temporal() ? DataTypes.StringType : type(type);
-                value = when(value.isNull(), raise_error(lit(label + ": NULL cannot be written to a NOT NULL column")).cast(target))
-                        .otherwise(value);
+            if (type.temporal() || type.isDecimal() && output.endpoint().format() == Plan.Format.CSV) {
+                value = formatText(value, type);
             }
-            if (check != null && check.smallInt()) {
-                value = when(value.lt(Short.MIN_VALUE).or(value.gt(Short.MAX_VALUE)),
-                        raise_error(lit(label + ": numeric overflow for PostgreSQL SMALLINT")).cast(DataTypes.IntegerType))
-                        .otherwise(value);
-            }
-            if (bound != null) {
-                int size = bound.size();
-                int scale = bound.scale();
-                value = switch (type.kind()) {
-                    case STRING -> boundedString(value, size, label);
-                    case TIMESTAMP -> udf((UDF1<String, String>) text -> TypeValues.timestampScale(text, scale, label),
-                            DataTypes.StringType).apply(value);
-                    case DECIMAL -> udf((UDF1<BigDecimal, BigDecimal>) original -> {
-                        TypeValues.exactDecimal(original, size, scale, label);
-                        return original;
-                    }, type(type)).apply(value);
-                    default -> throw new IllegalStateException("Unexpected PostgreSQL bound for " + label);
-                };
-            }
-            if (type.isDecimal() && output.endpoint().format() == Plan.Format.CSV) value = formatText(value, type);
             return value.alias(field.name());
         }).toArray(Column[]::new));
+    }
+
+    private void writePostgres(Dataset<Row> data, Plan.Output output, PgSettings settings) throws IOException {
+        try (var load = new PgLoad(settings, output)) {
+            var rows = data.toLocalIterator();
+            var values = new Object[output.schema().fields().size()];
+            while (rows.hasNext()) {
+                var row = rows.next();
+                for (int i = 0; i < values.length; i++) values[i] = row.get(i);
+                load.add(values);
+            }
+            load.publish();
+        } catch (Exception failure) {
+            throw new IOException(PgSettings.destinationLabel(output) + ": " + failure.getMessage(), failure);
+        }
     }
 
     private DataType type(Type type) {
@@ -873,6 +859,14 @@ public final class SparkBackend implements Backend {
     }
 
     private void writeCsv(Dataset<Row> data, Path destination) throws IOException {
+        try {
+            stageCsv(data, destination);
+        } catch (IOException | RuntimeException failure) {
+            throw new IOException("CSV destination '" + destination + "': " + failure.getMessage(), failure);
+        }
+    }
+
+    private void stageCsv(Dataset<Row> data, Path destination) throws IOException {
         Files.createDirectories(destination.getParent());
         var work = Files.createTempDirectory(destination.getParent(), ".etl-spark-");
         try {
@@ -894,7 +888,7 @@ public final class SparkBackend implements Backend {
                     Files.copy(part, output);
                 }
             }
-            Files.move(staged, destination, StandardCopyOption.REPLACE_EXISTING);
+            StagedCsv.replace(staged, destination);
         } finally {
             try (var files = Files.walk(work)) {
                 for (var path : files.sorted(Comparator.reverseOrder()).toList()) Files.deleteIfExists(path);

@@ -1,0 +1,5 @@
+PIPELINE LoadAppend
+SOURCE orders FROM CSV "../datasets/orders.csv"
+SCHEMA (order_id INTEGER, customer_id INTEGER, amount DECIMAL(12,2))
+TRANSFORM ready AS FILTER orders WHERE amount >= 0
+OUTPUT ready TO POSTGRESQL "public.load_demo" MODE APPEND

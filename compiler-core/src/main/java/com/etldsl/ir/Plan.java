@@ -17,7 +17,8 @@ public record Plan(String name, List<Dataset> datasets, List<Output> outputs) {
 
     public enum Format { CSV, POSTGRESQL }
     public record Endpoint(Format format, String location) {}
-    public record Output(String dataset, Schema schema, Endpoint endpoint, Position position) {}
+    public enum LoadMode { APPEND, OVERWRITE }
+    public record Output(String dataset, Schema schema, Endpoint endpoint, LoadMode mode, Position position) {}
 
     public enum ErrorAction { FAIL, SKIP, REJECT }
     public record ErrorPolicy(ErrorAction action, String rejected, ErrorThreshold threshold) {

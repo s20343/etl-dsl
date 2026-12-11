@@ -187,12 +187,28 @@ The focused PostgreSQL rerun verified the additional guard for outputs that comb
 
 Final `mvn clean verify` with `ETL_VERIFY_PG=1` passed on 11 December 2026 in 14 minutes 29 seconds. All 64 tests passed, including 22 compiler tests, two backend smoke tests, and 40 integration tests, with zero failures, errors, or skips. The temporary PostgreSQL 17.7 server stopped after verification. This completes all eight Milestone 4 data quality tasks.
 
+## Milestone 5 Batch 1 loading modes and transaction safety
+
+| Item | Implementation |
+| --- | --- |
+| LOAD-01 | PostgreSQL outputs accept MODE APPEND or OVERWRITE with either ordering of MODE and MAP. APPEND is the default. OVERWRITE deletes and inserts in a single transaction using the existing table. |
+| LOAD-03 | Both backends stage typed rows in a connection-local temporary table and acquire the destination lock before final publication. Existing compatibility checks run during loading. Final statement and commit failures roll back the destination transaction. |
+| LOAD-04 | CSV publication uses an atomic move and emits a header for successful empty results. Native Hop finalizes staged outputs after pipeline completion. Spark publishes each completed result in output order. |
+
+The focused PostgreSQL-enabled `mvn verify` passed on 11 December 2026 in 4 minutes 54 seconds. It ran 23 compiler tests, two backend smoke tests, and five integration tests with zero failures, errors, or skips. Coverage included destination objects and defaults, repeated and empty loads, rollback on deferred constraints at commit, preservation of existing outputs on upstream failures, and two concurrent overwrites observed waiting at the destination lock.
+
+Standalone Hop 2.20.0 verified APPEND, OVERWRITE, empty OVERWRITE, a header-only CSV, and preservation of old CSV and PostgreSQL data after upstream failure. A CHECK violation exited with code 1 and preserved existing rows. The focused standalone rerun confirmed that Hop logs the constraint and destination before returning.
+
+The first full run passed 43 of 44 integration tests. The remaining assertion checked that mapped column names appear in the Hop export. The native Select Values step now exposes the destination names. The focused PostgreSQL rerun verified both the export and the mapped rows on both backends.
+
+Final `mvn verify` with `ETL_VERIFY_PG=1` passed on 11 December 2026 in 22 minutes 7 seconds. All 69 tests passed, including 23 compiler tests, two backend smoke tests, and 44 integration tests, with zero failures, errors, or skips. This includes rollback after suppressed INSERT and DELETE operations and rechecking the native mapping export. The temporary PostgreSQL 17.7 server stopped after verification.
+
 ## Supported operations
 
 | Operation | Apache Hop | Apache Spark |
 | --- | --- | --- |
-| CSV input and output | Streaming CSV input in User Defined Java Class and Text File Output | Streaming CSV input into DataFrames and DataFrame text writer |
-| PostgreSQL input and append | Table Input and Table Output | DataFrame JDBC reader and writer |
+| CSV input and output | Streaming CSV input and a native staged sink | Streaming CSV input into DataFrames and staged text output |
+| PostgreSQL input and loading | Table Input and shared transactional JDBC sink | DataFrame JDBC reader and shared transactional JDBC sink |
 | Filter and logical/comparison expressions | Java Filter and User Defined Java Expression | DataFrame filter and column expressions |
 | Select, map, rename, arithmetic, and cast | Select Values and User Defined Java Expression | DataFrame projections and column expressions |
 | NULL, string functions, and CASE | Guarded User Defined Java Expression formulas | DataFrame expressions and Unicode case conversion |

@@ -99,11 +99,67 @@ CREATE TABLE IF NOT EXISTS public.invoice_archive (
 
 The validation command checks the mapping against the live database without inserting rows. Each successful run appends two rows. The invoice references retain their leading zeros, the dates become midnight timestamps, and PostgreSQL supplies `id` and `status`.
 
+## PostgreSQL loading modes
+
+```text
+OUTPUT customers TO POSTGRESQL "customers_history" MODE APPEND
+OUTPUT customers TO POSTGRESQL "current_customers" MODE OVERWRITE
+    MAP (customer_id TO id, customer_name TO name)
+```
+
+`MODE` applies to PostgreSQL outputs and can appear before or after `MAP`. APPEND is the default and inserts the incoming rows. OVERWRITE replaces the destination rows with the incoming rows. An empty APPEND inserts zero rows. An empty OVERWRITE clears the table. Both modes use the existing table and mapping, preserving the schema, indexes, constraints, permissions, defaults, and generated columns. OVERWRITE uses PostgreSQL DELETE and INSERT, with their ordinary triggers and foreign-key actions. It continues the existing identity sequences.
+
+Each destination uses one READ COMMITTED JDBC transaction. Rows first go to a session-local temporary table. After the input succeeds, the writer locks the target, rechecks its mapped columns, and moves the staged rows into the target. For OVERWRITE the deletion and insertion happen in that same transaction. Constraint errors during insertion or commit cause rollback. The writer also rolls back if triggers suppress inserts or leave rows behind after an overwrite. Row security that would filter the target causes OVERWRITE to fail. The temporary table is dropped at commit or discarded on rollback or connection close. The loading role needs permission to create temporary tables and insert into the destination. OVERWRITE also needs SELECT and DELETE on the destination.
+
+Spark processes the rows in DataFrames and streams output partitions through the driver to the same writer used by Hop. Each destination uses one write connection.
+
+Concurrent DSL loads for the same table serialize the final transaction through a transaction-scoped PostgreSQL advisory lock. The overwrite table lock also prevents concurrent writes while replacement is in progress. For two successful overwrites the last one to commit determines the contents. An already committed destination stays committed if a later destination fails. This applies when a pipeline mixes CSV and PostgreSQL destinations, and publication order can differ between backends.
+
+The CLI and standalone Hop stage CSV results in the destination directory and publish them with an atomic rename, including a header for a successful empty result. A failed stage leaves the previous CSV in place. The filesystem must support atomic replacement. Normal failures clean up the temporary files. Abrupt process termination can leave a temporary CSV file. PostgreSQL sequence values used by a failed insert can leave gaps, and a connection loss during COMMIT can leave the client unable to confirm which transaction outcome occurred.
+
+### Verify append, overwrite, and rollback
+
+Start the Compose database and load the connection variables from the build and run section. Create a dedicated demonstration table and seed it with one row.
+
+```powershell
+@'
+CREATE TABLE public.load_demo (
+    load_id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    order_id bigint NOT NULL, customer_id integer NOT NULL,
+    amount numeric(12,2) NOT NULL CHECK (amount >= 0),
+    origin text NOT NULL DEFAULT 'demo'
+);
+INSERT INTO public.load_demo (order_id, customer_id, amount) VALUES (900, 1, 25);
+'@ | docker compose exec -T postgres psql -v ON_ERROR_STOP=1 -U $env:ETL_PG_USER -d $env:ETL_PG_DATABASE
+
+foreach ($backend in 'hop', 'spark') {
+    foreach ($example in 'load-append', 'load-overwrite', 'load-rollback') {
+        .\etl.ps1 run "examples/$example.etl" --backend $backend
+        "$backend $example exit $LASTEXITCODE"
+        docker compose exec -T postgres psql -U $env:ETL_PG_USER -d $env:ETL_PG_DATABASE -c 'SELECT order_id, amount, origin FROM public.load_demo ORDER BY order_id'
+    }
+}
+```
+
+The first APPEND adds IDs `101`, `102`, `103`, and `105` alongside the seed `900`. Later APPEND runs add those four rows again. OVERWRITE exits with code `0` and leaves only `103` and `105`. The rollback example attempts to insert a negative amount, exits with code `1`, and leaves the same two rows in place. To test standalone Hop with the same destination, compile the three examples and run the exported pipelines in the same order with the runtime jars and connection variables described below.
+
+The final 11 December 2026 `mvn verify` run with PostgreSQL 17.7 enabled passed all 69 tests. Standalone Hop 2.20.0 also verified append, overwrite, rollback, and header-only CSV publication for a successful empty result.
+
 ## Native Hop artifacts
 
-`compile --backend hop` writes the `.hpl` and its JSON metadata under `output/hop`. Use `--artifacts <directory>` to choose another folder. In Hop 2.20.0, use that directory as the project home or point your project's metadata base folder to its `metadata` subdirectory. Open the `.hpl` and select the `etl-local` run configuration. For PostgreSQL pipelines, launch Hop with the five environment variables above. Connection metadata holds variable references. The artifact contains the resolved source schema, DSL value checks, and output column mappings. Use the CLI's `run` command to apply checks and widening from the live PostgreSQL destination schema. Standalone Hop execution relies on compatible destination column definitions. The artifact records absolute CSV paths from the machine that compiled it. On a Turkish-locale JVM, use `-Duser.language=en -Duser.country=US` in Hop's JVM options to work around a reflective field-name issue. The DSL launcher sets these options for the Hop backend. [Apache Hop project metadata](https://hop.apache.org/manual/latest/projects/metadata.html)
+`compile --backend hop` writes the `.hpl` and its JSON metadata under `output/hop`. Use `--artifacts <directory>` to choose another folder. The CLI's `run` command builds the native pipeline with private in-memory Hop metadata. In Hop 2.20.0, use the export directory as the project home or point your project's metadata base folder to its `metadata` subdirectory. Open the `.hpl` and select the `etl-local` run configuration. For PostgreSQL pipelines, launch Hop with the five environment variables above. Connection metadata holds variable references. The artifact records the resolved source schema, output mappings, and loading modes. Standalone execution checks the live destination and publishes staged outputs after the local pipeline finishes successfully. The artifact records absolute CSV paths from the machine that compiled it. On a Turkish-locale JVM, use `-Duser.language=en -Duser.country=US` in Hop's JVM options to work around a reflective field-name issue. The DSL launcher sets these options for the Hop backend. [Apache Hop project metadata](https://hop.apache.org/manual/latest/projects/metadata.html)
 
-For standalone Hop, add `-DHOP_EMPTY_STRING_DIFFERS_FROM_NULL=Y` to `HOP_OPTIONS` before starting Hop. For an export that reads CSV, uses advanced scalar functions, or classifies conversion errors, copy the runtime jars from the export's `csv-runtime` directory into Hop's Java Class and expression library folder at `plugins/transforms/janino/lib`. Hop 2.20.0 supplies the Commons CSV dependency. The DSL CLI supplies the property and runtime when running Hop from this project. [Apache Hop configuration](https://hop.apache.org/manual/latest/installation-configuration.html)
+For standalone Hop, add `-DHOP_EMPTY_STRING_DIFFERS_FROM_NULL=Y` to `HOP_OPTIONS` before starting Hop. Copy the runtime jars from the export's `csv-runtime` directory into Hop's Java Class and expression library folder at `plugins/transforms/janino/lib`. PostgreSQL exports include the JDBC driver for the staging sink. Hop 2.20.0 supplies the Commons CSV dependency. The DSL CLI supplies the property and runtime when running Hop from this project. [Apache Hop configuration](https://hop.apache.org/manual/latest/installation-configuration.html)
+
+On Windows, you can also run the export directly with the runtime jars on the classpath. Set `$hopClient` to the directory containing Hop's `lib` and `plugins` folders and use the same PostgreSQL connection variables as the CLI.
+
+```powershell
+.\etl.ps1 compile examples/load-overwrite.etl --backend hop
+$export = (Resolve-Path output/hop).Path
+$hopClient = 'C:/path/to/hop'
+$runtime = "$hopClient/lib/core/*;$hopClient/lib/swt/win64/*;$export/csv-runtime/*"
+java '-Duser.language=en' '-Duser.country=US' '-DHOP_EMPTY_STRING_DIFFERS_FROM_NULL=Y' "-DHOP_PLUGIN_BASE_FOLDERS=$hopClient/plugins" -cp $runtime org.apache.hop.run.HopRun --in-memory --project-locations "loading=$export" --project loading --file "$export/LoadOverwrite.hpl" --runconfig etl-local
+```
 
 ## Dates, timestamps, and exact values
 
@@ -521,7 +577,7 @@ Attach `MAX ERRORS n` or `MAX ERRORS n PERCENT` to an `ON ERROR SKIP` or `ON ERR
 
 A limit gates every output that depends on the stage, including its quality reports. Failed stages do not publish their reports, and fatal errors retain strict handling. Destinations independent of the failed stage follow their usual commit behavior.
 
-The CLI stages Hop CSV outputs and writes headers for successful empty results. An exported standalone Hop pipeline opens threshold-dependent CSV files when the first output row arrives. A successful empty result therefore creates no file for that standalone destination.
+CLI and standalone Hop executions stage CSV outputs until successful completion and publish a header for a successful empty result.
 
 `QUALITY` reads a stage using SKIP or REJECT, with or without a threshold.
 

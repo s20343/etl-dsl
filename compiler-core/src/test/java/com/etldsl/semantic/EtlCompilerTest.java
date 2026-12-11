@@ -18,6 +18,22 @@ class EtlCompilerTest {
             """;
 
     @Test
+    void validatesPostgresLoadingModesAndPreservesOutputMappings() {
+        var plan = compiler.compile(source + """
+                OUTPUT input TO POSTGRESQL "defaults"
+                OUTPUT input TO POSTGRESQL "history" MAP (id TO record_id) MODE APPEND
+                OUTPUT input TO POSTGRESQL "current" MODE OVERWRITE MAP (id TO record_id, amount TO total)
+                """);
+        assertEquals(List.of(Plan.LoadMode.APPEND, Plan.LoadMode.APPEND, Plan.LoadMode.OVERWRITE),
+                plan.outputs().stream().map(Plan.Output::mode).toList());
+        assertEquals(List.of("record_id", "total"), plan.outputs().getLast().schema().names());
+        assertInvalid("OUTPUT input TO CSV \"out.csv\" MODE APPEND\n", "MODE applies to PostgreSQL");
+        assertInvalid("OUTPUT input TO CSV \"out.csv\" MODE OVERWRITE\n", "MODE applies to PostgreSQL");
+        assertInvalid("OUTPUT input TO POSTGRESQL \"target\" MODE UPSERT\n", "Syntax error");
+        assertInvalid("OUTPUT input TO POSTGRESQL \"target\" MODE APPEND MODE OVERWRITE\n", "Syntax error");
+    }
+
+    @Test
     void typesValidationAndRejectsBadRules() {
         var plan = compiler.compile(source + """
                 TRANSFORM result AS VALIDATE input

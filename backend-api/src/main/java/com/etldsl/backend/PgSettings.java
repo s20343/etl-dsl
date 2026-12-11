@@ -12,7 +12,6 @@ import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Types;
 import java.util.ArrayList;
-import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -142,29 +141,43 @@ public final class PgSettings {
 
     public record Checks(Bounds bounds, boolean notNull, boolean smallInt) {}
 
-    public record Prepared(Plan plan, Map<String, Map<String, Checks>> checks) {}
+    record OutputMapping(List<Schema.Field> fields, Map<String, Checks> checks) {}
+
+    public static String destinationLabel(Plan.Output output) {
+        return "PostgreSQL destination '" + output.endpoint().location() + "' (" + output.mode() + ")";
+    }
 
     /** Resolves live destination constraints and lowers safe widening to typed projections. */
-    public Prepared prepare(Plan plan) throws SQLException {
+    public Plan prepare(Plan plan) throws SQLException {
         var inputs = ExecutionContext.requiredDatasets(plan).stream()
                 .filter(Plan.Source.class::isInstance).map(Plan.Source.class::cast)
                 .filter(s -> s.endpoint().format() == Plan.Format.POSTGRESQL).toList();
         if (inputs.isEmpty() && plan.outputs().stream().noneMatch(o -> o.endpoint().format() == Plan.Format.POSTGRESQL)) {
-            return new Prepared(plan, Map.of());
+            return plan;
         }
         var datasets = new ArrayList<>(plan.datasets());
         var outputs = new ArrayList<Plan.Output>();
-        var destinations = new HashMap<String, Map<String, Checks>>();
-        try (var connection = DriverManager.getConnection(jdbcUrl(), jdbcProperties())) {
+        try (var connection = connectForPlan(plan)) {
             for (var input : inputs) checkInput(connection, input);
             for (var output : plan.outputs()) {
                 if (output.endpoint().format() == Plan.Format.POSTGRESQL) {
-                    output = prepareOutput(connection, output, datasets, destinations, outputs.size() + 1);
+                    output = prepareOutput(connection, output, datasets, outputs.size() + 1);
                 }
                 outputs.add(output);
             }
         }
-        return new Prepared(new Plan(plan.name(), datasets, outputs), Map.copyOf(destinations));
+        return new Plan(plan.name(), datasets, outputs);
+    }
+
+    private Connection connectForPlan(Plan plan) throws SQLException {
+        try {
+            return DriverManager.getConnection(jdbcUrl(), jdbcProperties());
+        } catch (SQLException | IllegalArgumentException failure) {
+            var destinations = plan.outputs().stream().filter(output -> output.endpoint().format() == Plan.Format.POSTGRESQL)
+                    .map(PgSettings::destinationLabel).collect(Collectors.joining(", "));
+            var location = destinations.isEmpty() ? "PostgreSQL source" : destinations;
+            throw new SQLException(location + ": connection failed. " + failure.getMessage(), failure);
+        }
     }
 
     private record Column(int jdbc, String typeName, int size, Integer scale) {}
@@ -200,14 +213,39 @@ public final class PgSettings {
     }
 
     private Plan.Output prepareOutput(Connection connection, Plan.Output output, List<Plan.Dataset> datasets,
-                                      Map<String, Map<String, Checks>> destinations, int outputNumber) throws SQLException {
+                                      int outputNumber) throws SQLException {
+        var mapping = outputMapping(connection, output);
+        if (mapping.fields().equals(output.schema().fields())) return output;
+        var selections = new ArrayList<Plan.Selection>();
+        for (int i = 0; i < mapping.fields().size(); i++) {
+            var source = output.schema().fields().get(i);
+            var target = mapping.fields().get(i);
+            Plan.Expr value = new Plan.Column(source.name(), source.type());
+            if (!target.type().equals(source.type())) {
+                value = new Plan.Cast(value, target.type(), Plan.Conversion.IMPLICIT, null, output.position());
+            }
+            selections.add(new Plan.Selection(source.name(), value));
+        }
+        var projection = new Plan.Projection("$destination" + outputNumber, new Schema(mapping.fields()),
+                output.dataset(), selections, output.position());
+        datasets.add(projection);
+        return new Plan.Output(projection.name(), projection.schema(), output.endpoint(), output.mode(), output.position());
+    }
+
+    OutputMapping outputMapping(Connection connection, Plan.Output output) throws SQLException {
+        try {
+            return readOutputMapping(connection, output);
+        } catch (SQLException failure) {
+            throw new SQLException(destinationLabel(output) + ": " + failure.getMessage(), failure);
+        }
+    }
+
+    private OutputMapping readOutputMapping(Connection connection, Plan.Output output) throws SQLException {
         var table = output.endpoint().location();
         var columns = columns(connection, table);
         var definitions = destinationColumns(connection, table);
         var checks = new LinkedHashMap<String, Checks>();
         var fields = new ArrayList<Schema.Field>();
-        var selections = new ArrayList<Plan.Selection>();
-        boolean widened = false;
         for (var field : output.schema().fields()) {
             var column = columns.get(field.name());
             var definition = definitions.get(field.name());
@@ -225,13 +263,7 @@ public final class PgSettings {
                         + field.type() + " or accept it losslessly for PostgreSQL output, found "
                         + column.typeName() + ". Use an explicit CAST to a compatible type.");
             }
-            Plan.Expr value = new Plan.Column(field.name(), field.type());
-            if (!type.equals(field.type())) {
-                value = new Plan.Cast(value, type, Plan.Conversion.IMPLICIT, null, output.position());
-                widened = true;
-            }
             fields.add(new Schema.Field(field.name(), type));
-            selections.add(new Plan.Selection(field.name(), value));
             checks.put(field.name(), new Checks(definition.bounds(type), definition.notNull(),
                     column.jdbc() == Types.SMALLINT));
         }
@@ -240,12 +272,7 @@ public final class PgSettings {
                 throw new SQLException("Required PostgreSQL column '" + entry.getKey() + "' in " + table + " must be mapped.");
             }
         }
-        destinations.put(table, Map.copyOf(checks));
-        if (!widened) return output;
-        var projection = new Plan.Projection("$destination" + outputNumber, new Schema(fields), output.dataset(),
-                selections, output.position());
-        datasets.add(projection);
-        return new Plan.Output(projection.name(), projection.schema(), output.endpoint(), output.position());
+        return new OutputMapping(List.copyOf(fields), Map.copyOf(checks));
     }
 
     private Type destinationType(Type source, Column column, DestinationColumn definition) {

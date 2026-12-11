@@ -325,33 +325,15 @@ final class HopExpressions {
                 + length + " ? " + field + " : " + textFailure(label + ": string truncation would exceed STRING(" + length + ")"));
     }
 
-    String notNull(String field, Type type, String label) {
-        String returns = switch (type.kind()) {
-            case STRING, DATE, TIMESTAMP -> "String";
-            case INTEGER, LONG -> "Long";
-            case DECIMAL -> BIG;
-            case BOOLEAN -> "Boolean";
-        };
-        return add(type, field + " != null ? " + field + " : "
-                + reject(returns, label + ": NULL cannot be written to a NOT NULL column"));
-    }
-
-    String smallInt(String field, String label) {
-        return add(Type.INTEGER, field + " == null || (" + field + " >= -32768L && " + field + " <= 32767L) ? "
-                + field + " : " + reject("Long", label + ": numeric overflow for PostgreSQL SMALLINT"));
-    }
-
     String timestampScale(String field, int scale, String label) {
         return add(Type.TIMESTAMP, field + " == null || " + field + ".substring(" + (20 + scale)
                 + ").matches(\"0*\") ? " + field + " : " + textFailure(label + ": precision loss for TIMESTAMP(" + scale + ")"));
     }
 
     String decimal(String field, Type type, String label) {
-        return decimal(field, type.precision(), type.scale(), label, true);
-    }
-
-    String decimal(String field, int precision, int scale, String label, boolean normalize) {
-        String target = "DECIMAL(" + precision + "," + scale + ")";
+        int precision = type.precision();
+        int scale = type.scale();
+        String target = type.toString();
         // Check before setScale so oversized exponents cannot generate enormous intermediate values.
         String prefix = field + " == null || " + field + ".signum() == 0 ? " + field + " : ";
         String check = prefix + "((long) " + field + ".precision() - " + field + ".scale() > "
@@ -359,9 +341,9 @@ final class HopExpressions {
                 + " : (" + field + ".stripTrailingZeros().scale() > (" + scale + ") ? "
                 + decimalFailure(label + ": precision loss for " + target) + " : " + field + "))";
         var checked = add(Type.DECIMAL, check);
-        return normalize ? add(Type.DECIMAL, checked + " == null ? null : (" + checked
+        return add(Type.DECIMAL, checked + " == null ? null : (" + checked
                 + ".signum() == 0 ? java.math.BigDecimal.ZERO : " + checked
-                + ").setScale(" + scale + ", java.math.RoundingMode.UNNECESSARY)") : checked;
+                + ").setScale(" + scale + ", java.math.RoundingMode.UNNECESSARY)");
     }
 
     private String decimalFailure(String message) {

@@ -61,6 +61,9 @@ public final class EtlCompiler {
         private void output(Ast.Output output) {
             var input = dataset(output.dataset(), output.position());
             var endpoint = endpoint(output.endpoint());
+            if (output.mode() != null && endpoint.format() != Plan.Format.POSTGRESQL) {
+                throw error(output.position(), "OUTPUT MODE applies to PostgreSQL destinations.");
+            }
             if (!destinations.add(endpoint)) {
                 throw error(output.position(), "Duplicate output destination '" + endpoint.location() + "'.");
             }
@@ -80,7 +83,8 @@ public final class EtlCompiler {
                 datasets.put(projection.name(), projection);
                 input = projection;
             }
-            outputs.add(new Plan.Output(input.name(), input.schema(), endpoint, output.position()));
+            var mode = output.mode() == null ? Plan.LoadMode.APPEND : Plan.LoadMode.valueOf(output.mode());
+            outputs.add(new Plan.Output(input.name(), input.schema(), endpoint, mode, output.position()));
         }
 
         private void define(String name, Position position, Plan.Dataset dataset) {
