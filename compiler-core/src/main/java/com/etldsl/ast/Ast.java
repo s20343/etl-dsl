@@ -23,9 +23,18 @@ public final class Ast {
     public record Transform(String name, Operation operation, Position position) implements Statement {}
     public record Output(String dataset, Endpoint endpoint, List<Renaming> mapping, Position position) implements Statement {}
 
-    public sealed interface Operation permits Filter, Select, MapColumns, Rename, Distinct, Deduplicate, Union,
+    public sealed interface Operation permits Filter, Validate, Select, MapColumns, Rename, Distinct, Deduplicate, Union,
             Sort, Limit, Join, Lookup, Group {}
     public record Filter(String input, Expr predicate) implements Operation {}
+    public record Validate(String input, List<ValidationRule> rules) implements Operation {}
+    public sealed interface ValidationRule permits Check, Required, Unique {
+        String name();
+        String message();
+        Position position();
+    }
+    public record Check(String name, Expr predicate, String message, Position position) implements ValidationRule {}
+    public record Required(String name, Column column, String message, Position position) implements ValidationRule {}
+    public record Unique(String name, List<Column> keys, String message, Position position) implements ValidationRule {}
     public record Select(String input, List<Projection> columns) implements Operation {}
     public record MapColumns(String input, List<Projection> columns) implements Operation {}
     public record Rename(String input, List<Renaming> columns) implements Operation {}

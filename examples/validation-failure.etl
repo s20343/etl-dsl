@@ -1,0 +1,7 @@
+PIPELINE InvalidTransactions
+SOURCE transactions FROM CSV "../datasets/transactions.csv"
+SCHEMA (transaction_id LONG, customer STRING(8), business_date DATE, booked_at TIMESTAMP, amount DECIMAL(20,4))
+TRANSFORM verified AS VALIDATE transactions
+    RULE customer_required REQUIRED customer MESSAGE "Enter the customer name.",
+    RULE positive_amount CHECK amount > 0
+OUTPUT verified TO CSV "../output/invalid-transactions.csv"

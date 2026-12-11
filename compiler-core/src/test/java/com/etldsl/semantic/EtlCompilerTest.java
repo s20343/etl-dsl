@@ -18,6 +18,34 @@ class EtlCompilerTest {
             """;
 
     @Test
+    void typesValidationAndRejectsBadRules() {
+        var plan = compiler.compile(source + """
+                TRANSFORM result AS VALIDATE input
+                    RULE range CHECK amount >= 0 AND amount <= 100,
+                    RULE required_country REQUIRED country MESSAGE "Country is mandatory.",
+                    RULE key UNIQUE (id, country)
+                OUTPUT result TO CSV "out.csv"
+                """);
+        var validation = (Plan.Validate) plan.datasets().getLast();
+        assertEquals(plan.datasets().getFirst().schema(), validation.schema());
+        assertEquals(Type.BOOLEAN, ((Plan.Check) validation.rules().getFirst()).predicate().type());
+        assertEquals("Country is mandatory.", ((Plan.Required) validation.rules().get(1)).message());
+        assertEquals(List.of("id", "country"), ((Plan.Unique) validation.rules().getLast()).keys());
+
+        assertInvalidValidation("RULE typed CHECK id", "Validation rule 'typed' requires BOOLEAN");
+        assertInvalidValidation("RULE typed CHECK missing IS NOT NULL", "Unknown column 'missing'");
+        assertInvalidValidation("RULE req REQUIRED missing", "Unknown column 'missing'");
+        assertInvalidValidation("RULE key UNIQUE (missing)", "Unknown column 'missing'");
+        assertInvalidValidation("RULE key UNIQUE (id, id)", "Duplicate column 'id' in UNIQUE rule");
+        assertInvalidValidation("RULE a CHECK TRUE, RULE A REQUIRED country", "Duplicate validation rule name");
+        assertInvalidValidation("RULE key UNIQUE ()", "Syntax error");
+    }
+
+    private void assertInvalidValidation(String rules, String diagnostic) {
+        assertInvalid("TRANSFORM q AS VALIDATE input " + rules + "\nOUTPUT q TO CSV \"q.csv\"\n", diagnostic);
+    }
+
+    @Test
     void typesUnionByNameAndValidatesDeduplicationColumns() {
         var plan = compiler.compile("""
                 PIPELINE DatasetOperations

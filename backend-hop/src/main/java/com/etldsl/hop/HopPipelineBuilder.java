@@ -71,6 +71,7 @@ final class HopPipelineBuilder {
         return switch (datasets.get(name)) {
             case Plan.Source source -> source(source);
             case Plan.Filter filter -> filter(filter);
+            case Plan.Validate validation -> validate(validation);
             case Plan.Projection projection -> projection(projection);
             case Plan.Distinct distinct -> distinct(distinct);
             case Plan.Deduplicate dedup -> deduplicate(dedup);
@@ -173,6 +174,57 @@ final class HopPipelineBuilder {
             return field;
         }).toList());
         return add("PostgreSQL " + source.name(), meta);
+    }
+
+    private TransformMeta validate(Plan.Validate validation) {
+        var input = dataset(validation.input());
+        var fields = physical(validation.schema());
+        for (var rule : validation.rules()) {
+            input = switch (rule) {
+                case Plan.Check check -> {
+                    var formulas = new HopExpressions(validation.schema().names());
+                    formulas.checkRule(validation, check);
+                    var checked = calculate("Validate " + check.name(), formulas, input);
+                    yield select("Validated " + check.name(), checked, fields, fields);
+                }
+                case Plan.Required required -> {
+                    var formulas = new HopExpressions(validation.schema().names());
+                    formulas.checkRequired(validation, required);
+                    var checked = calculate("Validate " + required.name(), formulas, input);
+                    yield select("Validated " + required.name(), checked, fields, fields);
+                }
+                case Plan.Unique unique -> unique(validation, unique, input, fields);
+            };
+        }
+        return input;
+    }
+
+    private TransformMeta unique(Plan.Validate validation, Plan.Unique rule, TransformMeta input, List<String> fields) {
+        var indexes = rule.keys().stream().map(key -> validation.schema().names().indexOf(key)).toList();
+        var ordered = sort("Validation keys " + rule.name(), input, indexes.stream().map(fields::get).toList());
+        var code = """
+                private final int[] keys = %s;
+                private Object[] previous;
+                public boolean processRow() throws HopException {
+                    Object[] row = getRow();
+                    if (row == null) {
+                        setOutputDone();
+                        return false;
+                    }
+                    if (previous != null && getInputRowMeta().compare(previous, row, keys) == 0) {
+                        throw new HopException(%s);
+                    }
+                    previous = (Object[]) row.clone();
+                    putRow(data.outputRowMeta, row);
+                    return true;
+                }
+                """.formatted("new int[]{" + indexes.stream().map(String::valueOf).collect(Collectors.joining(",")) + "}",
+                HopExpressions.string(validation.failure(rule, rule.reason())));
+        var meta = new UserDefinedJavaClassMeta();
+        meta.setDefault();
+        meta.replaceDefinitions(List.of(new UserDefinedJavaClassDef(
+                UserDefinedJavaClassDef.ClassType.TRANSFORM_CLASS, "ValidateUnique", code)));
+        return add("Validate " + rule.name(), meta, ordered);
     }
 
     private TransformMeta filter(Plan.Filter filter) {

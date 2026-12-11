@@ -166,6 +166,7 @@ public final class EtlCompiler {
                     require(Type.BOOLEAN, predicate, filter.predicate().position(), "FILTER predicate");
                     yield new Plan.Filter(name, input.schema(), input.name(), predicate, pos);
                 }
+                case Ast.Validate validation -> validate(transform, dataset(validation.input(), pos), validation.rules());
                 case Ast.Select select -> project(transform, dataset(select.input(), pos), select.columns(), false);
                 case Ast.MapColumns map -> project(transform, dataset(map.input(), pos), map.columns(), true);
                 case Ast.Rename rename -> rename(transform, dataset(rename.input(), pos), rename.columns());
@@ -188,6 +189,37 @@ public final class EtlCompiler {
                 case Ast.Lookup lookup -> lookup(transform, dataset(lookup.input(), pos), dataset(lookup.reference(), pos), lookup);
                 case Ast.Group group -> group(transform, dataset(group.input(), pos), group);
             };
+        }
+
+        private Plan.Validate validate(Ast.Transform transform, Plan.Dataset input, List<Ast.ValidationRule> rules) {
+            var names = new HashSet<String>();
+            var compiled = new ArrayList<Plan.ValidationRule>();
+            for (var rule : rules) {
+                if (!names.add(rule.name().toLowerCase(java.util.Locale.ROOT))) {
+                    throw error(rule.position(), "Duplicate validation rule name '" + rule.name() + "'.");
+                }
+                compiled.add(switch (rule) {
+                    case Ast.Check check -> {
+                        var predicate = resolved(expression(check.predicate(), input), Type.BOOLEAN);
+                        require(Type.BOOLEAN, predicate, check.predicate().position(), "Validation rule '" + check.name() + "'");
+                        yield new Plan.Check(check.name(), predicate, check.message());
+                    }
+                    case Ast.Required required -> new Plan.Required(required.name(), column(required.column(), input),
+                            required.message());
+                    case Ast.Unique unique -> {
+                        var keys = new java.util.LinkedHashSet<String>();
+                        for (var key : unique.keys()) {
+                            var field = column(key, input);
+                            if (!keys.add(field.name())) {
+                                throw error(key.position(), "Duplicate column '" + field.name()
+                                        + "' in UNIQUE rule '" + unique.name() + "'.");
+                            }
+                        }
+                        yield new Plan.Unique(unique.name(), List.copyOf(keys), unique.message());
+                    }
+                });
+            }
+            return new Plan.Validate(transform.name(), input.schema(), input.name(), compiled, transform.position());
         }
 
         private int nonnegativeInteger(String text, int max, Position position, String role) {

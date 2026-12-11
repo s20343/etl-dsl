@@ -14,6 +14,7 @@ typeParameter: ('+' | '-')? NUMBER;
 transform: TRANSFORM identifier AS operation ';'?;
 operation
     : FILTER identifier WHERE expr                                  # filterOp
+    | VALIDATE identifier validationRule (',' validationRule)*      # validateOp
     | SELECT identifier COLUMNS projection (',' projection)*        # selectOp
     | MAP identifier ADD projection (',' projection)*               # mapOp
     | RENAME identifier COLUMNS rename (',' rename)*                 # renameOp
@@ -29,6 +30,7 @@ operation
       AGGREGATE aggregate (',' aggregate)*                  # groupOp
     ;
 projection: expr (AS identifier)?;
+validationRule: RULE identifier (CHECK expr | REQUIRED column | UNIQUE '(' column (',' column)* ')') (MESSAGE TEXT)?;
 ordering: column direction=(ASC | DESC)?;
 rename: identifier TO identifier;
 lookupColumn: identifier (AS identifier)?;
@@ -70,6 +72,7 @@ identifier: ID | DATE | TIMESTAMP | FORMAT | TRUNCATE | INFER | OVERRIDE
     | COALESCE | TRIM | UPPER | LOWER | REPLACE | CASE | WHEN | THEN | ELSE | END
     | LEFT | OUTER | LOOKUP | RETURN | UNMATCHED | DUPLICATE | KEEP | DROP | FAIL | FIRST | ASC | DESC
     | DEDUPLICATE | ORDER | UNION | ALL | SORT | LIMIT | MIN | MAX | ABS | ROUND | FLOOR | CEIL
+    | VALIDATE | RULE | CHECK | MESSAGE | REQUIRED | UNIQUE
     | YEAR | MONTH | DAY | HOUR | MINUTE | SECOND | DATE_ADD | DATE_SUB | DATE_DIFF
     | TIMESTAMP_ADD | TIMESTAMP_SUB | TIMESTAMP_DIFF;
 
@@ -89,6 +92,12 @@ TIMESTAMP: 'TIMESTAMP';
 TRANSFORM: 'TRANSFORM';
 AS: 'AS';
 FILTER: 'FILTER';
+VALIDATE: 'VALIDATE';
+RULE: 'RULE';
+CHECK: 'CHECK';
+MESSAGE: 'MESSAGE';
+REQUIRED: 'REQUIRED';
+UNIQUE: 'UNIQUE';
 WHERE: 'WHERE';
 SELECT: 'SELECT';
 COLUMNS: 'COLUMNS';

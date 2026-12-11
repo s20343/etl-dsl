@@ -170,6 +170,26 @@ final class HopExpressions {
         add(Type.BOOLEAN, count + " > 1L ? " + reject("Boolean", message) + " : Boolean.TRUE");
     }
 
+    void checkRule(Plan.Validate validation, Plan.Check check) {
+        String value = expression(check.predicate());
+        add(Type.BOOLEAN, "Boolean.TRUE.equals(" + value + ") ? Boolean.TRUE : (" + value + " == null ? "
+                + reject("Boolean", validation.failure(check, "CHECK evaluated to NULL.")) + " : "
+                + reject("Boolean", validation.failure(check, "CHECK evaluated to FALSE.")) + ")");
+    }
+
+    void checkRequired(Plan.Validate validation, Plan.Required rule) {
+        String value = expression(rule.column());
+        String failNull = reject("Boolean", validation.failure(rule, rule.reason("NULL")));
+        String valid = "Boolean.TRUE";
+        if (rule.column().type().isString()) {
+            String failEmpty = reject("Boolean", validation.failure(rule, rule.reason("empty")));
+            String failWhitespace = reject("Boolean", validation.failure(rule, rule.reason("whitespace-only")));
+            valid = value + ".isEmpty() ? " + failEmpty + " : (" + value + ".replaceAll("
+                    + string(TypeValues.EDGE_WHITESPACE) + ", \"\").isEmpty() ? " + failWhitespace + " : Boolean.TRUE)";
+        }
+        add(Type.BOOLEAN, value + " == null ? " + failNull + " : (" + valid + ")");
+    }
+
     String cast(String field, Type from, Type to) {
         return cast(field, from, to, false, null, "CAST from " + from + " to " + to);
     }

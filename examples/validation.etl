@@ -1,0 +1,10 @@
+PIPELINE ValidateTransactions
+SOURCE transactions FROM CSV "../datasets/transactions.csv"
+SCHEMA (transaction_id LONG, customer STRING(8), business_date DATE, booked_at TIMESTAMP, amount DECIMAL(20,4))
+TRANSFORM eligible AS FILTER transactions WHERE transaction_id < 105
+TRANSFORM verified AS VALIDATE eligible
+    RULE customer_required REQUIRED customer MESSAGE "Enter the customer name.",
+    RULE price_range CHECK amount > 0 AND amount <= 9999999999999999.9999,
+    RULE booking_year CHECK YEAR(booked_at) = YEAR(business_date),
+    RULE transaction_key UNIQUE (transaction_id)
+OUTPUT verified TO CSV "../output/validated-transactions.csv"

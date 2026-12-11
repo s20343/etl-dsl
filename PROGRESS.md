@@ -1,6 +1,6 @@
 # ETL DSL implementation progress
 
-Updated 10 December 2026.
+Updated 11 December 2026.
 
 ## Milestones
 
@@ -134,6 +134,25 @@ Focused Batch 4 verification passed for numeric and temporal functions, leap-day
 
 Final `mvn clean verify` with `ETL_VERIFY_PG=1` passed on 10 December 2026 in 17 minutes 25 seconds. All 48 tests passed, with 18 compiler tests, two backend smoke tests, and 28 integration tests. There were zero failures, errors, or skips. The disposable PostgreSQL 17.7 instance stopped after verification. This completes the 11 mandatory Milestone 3 tasks.
 
+## Milestone 4 Batch 1 declarative validation
+
+| Item | Implementation |
+| --- | --- |
+| DQ-01 | `VALIDATE` applies named `CHECK` rules using the typed expression plan. A result of FALSE or NULL fails execution with distinct diagnostics. All rule kinds accept an optional `MESSAGE`. |
+| DQ-05 | `REQUIRED` distinguishes NULL, empty text, and whitespace-only text. `UNIQUE` validates single or composite key tuples, including repeated NULL keys, without removing records. |
+
+The plan keeps the original schema and stores rules as distinct typed checks. Hop uses expression transforms and a streaming adjacent-key check after a native sort. Spark uses checked row predicates and a per-key partition count. The validation stage is materialized in Spark so downstream operations cannot bypass it. Both engines preserve successful rows.
+
+Focused verification passed on both backends. It covered valid rules, schema and row preservation, empty input, NULL and empty text keys, duplicate tuples, Unicode whitespace, and failures before a downstream filter and zero limit. The manual examples produced matching CSVs with four rows. Both backends returned exit code `1` with the expected diagnostics for required-field, range-check, and uniqueness failures. Standalone Hop 2.20.0 ran the exported `ValidateTransactions.hpl` and wrote the four expected rows.
+
+Final `mvn clean verify` with `ETL_VERIFY_PG=1` passed on 11 December 2026 in 12 minutes 30 seconds. All 51 tests passed, including 19 compiler tests, two backend smoke tests, and 30 integration tests, with zero failures, errors, or skips. The PostgreSQL cases ran on both backends, including validation of a dataset with an inferred PostgreSQL schema. The temporary PostgreSQL 17.7 server stopped after verification.
+
+| Batch 1 files | Changes |
+| --- | --- |
+| Compiler and CLI | Updated `EtlDsl.g4`, `Ast.java`, `AstParser.java`, `Plan.java`, `EtlCompiler.java`, and `Etl.java`. |
+| Execution and tests | Updated `HopExpressions.java`, `HopPipelineBuilder.java`, `SparkBackend.java`, `EtlCompilerTest.java`, and `PipelineIT.java`. |
+| Examples and docs | Added `validation.etl` and `validation-failure.etl` using the existing transaction fixture. Updated `README.md` and `PROGRESS.md`. |
+
 ## Supported operations
 
 | Operation | Apache Hop | Apache Spark |
@@ -150,6 +169,7 @@ Final `mvn clean verify` with `ETL_VERIFY_PG=1` passed on 10 December 2026 in 17
 | Group By, SUM, COUNT, AVG, MIN, MAX | Sort Rows for grouped input, Group By, and scalar decimal rounding | DataFrame aggregations with scalar decimal rounding |
 | Numeric and temporal scalar functions | Java expressions using the shared scalar runtime | DataFrame scalar expressions using the shared runtime |
 | Ordered sort and limit | Sort Rows and Java Class row limit | Ordered single-partition DataFrame and limit |
+| Declarative validation | Checked expressions and sorted key validation | Checked predicates and partition counts |
 
 ## Technical decisions
 

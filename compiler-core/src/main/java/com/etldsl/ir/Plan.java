@@ -18,7 +18,8 @@ public record Plan(String name, List<Dataset> datasets, List<Output> outputs) {
     public record Endpoint(Format format, String location) {}
     public record Output(String dataset, Schema schema, Endpoint endpoint, Position position) {}
 
-    public sealed interface Dataset permits Source, Filter, Projection, Distinct, Deduplicate, Union, Sort, Limit, Join, Lookup, Group {
+    public sealed interface Dataset permits Source, Filter, Validate, Projection, Distinct, Deduplicate, Union,
+            Sort, Limit, Join, Lookup, Group {
         String name();
         Schema schema();
         Position position();
@@ -32,6 +33,30 @@ public record Plan(String name, List<Dataset> datasets, List<Output> outputs) {
     public record Filter(String name, Schema schema, String input, Expr predicate, Position position)
             implements Dataset {
         @Override public List<String> inputs() { return List.of(input); }
+    }
+    public record Validate(String name, Schema schema, String input, List<ValidationRule> rules, Position position)
+            implements Dataset {
+        public Validate { rules = List.copyOf(rules); }
+        @Override public List<String> inputs() { return List.of(input); }
+
+        public String failure(ValidationRule rule, String reason) {
+            return "VALIDATE '" + name + "' on dataset '" + input + "', rule '" + rule.name() + "': " + reason
+                    + (rule.message() == null ? "" : " " + rule.message());
+        }
+    }
+    public sealed interface ValidationRule permits Check, Required, Unique {
+        String name();
+        String message();
+    }
+    public record Check(String name, Expr predicate, String message) implements ValidationRule {}
+    public record Required(String name, Column column, String message) implements ValidationRule {
+        public String reason(String status) {
+            return "Required field '" + column.name() + "' is " + status + ".";
+        }
+    }
+    public record Unique(String name, List<String> keys, String message) implements ValidationRule {
+        public Unique { keys = List.copyOf(keys); }
+        public String reason() { return "Duplicate key for columns " + keys + "."; }
     }
     public record Projection(String name, Schema schema, String input, List<Selection> selections, Position position)
             implements Dataset {

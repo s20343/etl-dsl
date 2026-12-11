@@ -378,6 +378,45 @@ Expect orders `103` then `105` in the recent output, a minimum of `0.0105`, and 
 
 The final Batches 3 and 4 clean Maven run passed all 48 tests with PostgreSQL 17.7 integration enabled. Standalone Hop also produced the expected ordered result from the exported advanced example.
 
+## Declarative validation
+
+Use `VALIDATE` when every row reaching a stage must satisfy named rules. Put a comma between rules and give each rule in the stage a distinct name. A successful stage passes through the same columns and values. Use `SORT` after validation when output order matters.
+
+```text
+TRANSFORM verified AS VALIDATE eligible
+    RULE customer_required REQUIRED customer MESSAGE "Enter the customer name.",
+    RULE price_range CHECK amount > 0 AND amount <= 10000,
+    RULE booking_year CHECK YEAR(booked_at) = YEAR(business_date),
+    RULE customer_date_key UNIQUE (customer, business_date)
+```
+
+| Rule | Pass condition |
+| --- | --- |
+| `RULE name CHECK expression` | The Boolean expression evaluates to TRUE. FALSE and NULL both fail, with separate diagnostics. A rule can explicitly accept a missing value with a condition such as `amount IS NULL OR amount > 0`. |
+| `RULE name REQUIRED column` | The value is present. For text, NULL, an empty string, and a string containing only Unicode whitespace each fail with a distinct reason. Spaces in an otherwise valid field are preserved. For other types, any non-NULL value passes. |
+| `RULE name UNIQUE (column, ...)` | Each key tuple occurs once in the entire input to this validation. NULL components compare equal for uniqueness. Empty strings, NULL, and whitespace are distinct key values. Repeated rows fail even when their other values are identical. |
+
+`MESSAGE "text"` adds a custom message to any rule. Diagnostics identify the validation stage, input dataset, rule name, and reason. A rule expression that itself raises an error, such as a cast of invalid text, reports the underlying expression error and its source location when available.
+
+Validation fails execution when a violation is detected. Rules apply to every row reaching this stage, including rows discarded by downstream filters, projections, or limits. Empty datasets pass. When more than one violation exists, the first reported violation can depend on execution order. Uniqueness checks may reorder rows. Output commit behavior remains per destination.
+
+```powershell
+foreach ($backend in 'hop', 'spark') {
+    .\etl.ps1 run examples/validation.etl --backend $backend
+    if ($LASTEXITCODE -ne 0) { throw "Validation unexpectedly failed on $backend." }
+    Copy-Item output/validated-transactions.csv "output/validated-transactions-$backend.csv"
+    .\etl.ps1 run examples/validation-failure.etl --backend $backend
+    "$backend failure example exit code $LASTEXITCODE"
+}
+python integration-tests/compare_csv.py output/validated-transactions-hop.csv output/validated-transactions-spark.csv
+```
+
+The successful pipeline writes four unchanged transactions, IDs `101` through `104`. The failure example exits with code `1` on both backends. It reports the `customer_required` rule for `transactions`, with the reason that `customer` is NULL.
+
+To check the other failure modes, copy `examples/validation.etl` within the `examples` directory and run the copy on both backends. In one run, change `price_range` to `CHECK amount > 0 AND amount <= 10000` and expect `CHECK evaluated to FALSE` for `price_range`. In a separate run, restore that rule and change `transaction_key` to `UNIQUE (customer)`. Expect `Duplicate key for columns [customer]` because `Acme` appears three times. Both changes should produce exit code `1`.
+
+The 11 December 2026 `mvn clean verify` run passed all 51 tests with PostgreSQL 17.7 integration enabled. The validation tests ran on both Hop and Spark.
+
 ## Language and execution semantics
 
 - Declare datasets before use. Keywords are case-insensitive, identifiers are matched as written, and columns within a schema must have distinct names even when case is ignored.

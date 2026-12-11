@@ -125,6 +125,20 @@ public final class AstParser {
             return new Ast.Filter(ctx.identifier().getText(), expression(ctx.expr()));
         }
 
+        @Override public Ast.Validate visitValidateOp(EtlDslParser.ValidateOpContext ctx) {
+            return new Ast.Validate(ctx.identifier().getText(), ctx.validationRule().stream().map(this::visitValidationRule).toList());
+        }
+
+        @Override public Ast.ValidationRule visitValidationRule(EtlDslParser.ValidationRuleContext ctx) {
+            String name = ctx.identifier().getText();
+            String message = ctx.TEXT() == null ? null : unquote(ctx.TEXT());
+            if (ctx.REQUIRED() != null) return new Ast.Required(name, visitColumn(ctx.column(0)), message, position(ctx));
+            if (ctx.UNIQUE() != null) {
+                return new Ast.Unique(name, ctx.column().stream().map(this::visitColumn).toList(), message, position(ctx));
+            }
+            return new Ast.Check(name, expression(ctx.expr()), message, position(ctx));
+        }
+
         @Override public Ast.Select visitSelectOp(EtlDslParser.SelectOpContext ctx) {
             return new Ast.Select(ctx.identifier().getText(), ctx.projection().stream().map(this::visitProjection).toList());
         }

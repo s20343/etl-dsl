@@ -137,6 +137,71 @@ class PipelineIT {
     }
 
     @Test
+    void validationPreservesRowsAndAcceptsEmptyDatasets() throws Exception {
+        var file = example("validation.etl");
+        Files.copy(ROOT.resolve("datasets/transactions.csv"), temp.resolve("datasets/transactions.csv"));
+        Files.writeString(temp.resolve("datasets/quality-keys.csv"), "id,code\n1,\n1,\"\"\n2,\n3,   \n");
+        Files.writeString(file, Files.readString(file) + """
+
+                SOURCE keys FROM CSV "../datasets/quality-keys.csv" SCHEMA (id INTEGER, code STRING)
+                TRANSFORM composite AS VALIDATE keys RULE combined UNIQUE (id, code)
+                TRANSFORM none AS FILTER composite WHERE FALSE
+                TRANSFORM empty_checked AS VALIDATE none
+                    RULE never CHECK FALSE, RULE code_required REQUIRED code, RULE code_key UNIQUE (code)
+                OUTPUT composite TO CSV "../output/quality-keys.csv"
+                OUTPUT empty_checked TO CSV "../output/quality-empty.csv"
+                """);
+        assertSuccess(cli("compile", file, "hop"));
+        assertTrue(Files.isRegularFile(temp.resolve("artifacts/ValidateTransactions.hpl")));
+        var out = temp.resolve("output");
+        for (String backend : BACKENDS) {
+            assertSuccess(cli("run", file, backend));
+            assertCsv(out.resolve("validated-transactions.csv"),
+                    List.of("transaction_id", "customer", "business_date", "booked_at", "amount"), List.of(),
+                    List.of(row("101", "Café😊", "2024-02-29", "2024-02-29T14:15:16.123456", "1234.5600"),
+                            row("102", "Acme", "2024-02-29", "2024-02-29T17:05:00.000000", "0.0105"),
+                            row("103", "Acme", "2024-03-31", "2024-03-31T02:30:00.000001", "9999999999999999.9999"),
+                            row("104", "Acme", "2024-01-01", "2024-01-01T12:00:00.000000", "3.2500")));
+            assertCsv(out.resolve("quality-keys.csv"), List.of("id", "code"), List.of(),
+                    List.of(row("1", null), row("1", ""), row("2", null), row("3", "   ")));
+            assertCsv(out.resolve("quality-empty.csv"), List.of("id", "code"), List.of(), List.of());
+        }
+    }
+
+    @Test
+    void validationReportsDistinctFailuresBeforeDownstreamDiscard() throws Exception {
+        record Invalid(String data, String rule, String reason) {}
+        var cases = List.of(
+                new Invalid("1,ok\n2,wrong\n", "CHECK code = \"ok\" OR code = \"valid\"", "CHECK evaluated to FALSE."),
+                new Invalid("1,ok\n2,\n", "CHECK code = \"ok\"", "CHECK evaluated to NULL."),
+                new Invalid("1,ok\n2,\n", "REQUIRED code", "Required field 'code' is NULL."),
+                new Invalid("1,ok\n2,\"\"\n", "REQUIRED code", "Required field 'code' is empty."),
+                new Invalid("1,ok\n2,\" \u00A0\u3000\"\n", "REQUIRED code", "Required field 'code' is whitespace-only."),
+                new Invalid("1,\"\"\n2,ok\n3,\"\"\n", "UNIQUE (code)", "Duplicate key for columns [code]."),
+                new Invalid("1,\n1,\"\"\n1,\n", "UNIQUE (id, code)", "Duplicate key for columns [id, code]."));
+        for (var invalid : cases) {
+            Files.writeString(temp.resolve("quality.csv"), "id,code\n" + invalid.data());
+            var file = Files.writeString(temp.resolve("quality.etl"), """
+                    PIPELINE FailQuality
+                    SOURCE records FROM CSV "quality.csv" SCHEMA (id INTEGER, code STRING)
+                    TRANSFORM checked AS VALIDATE records
+                        RULE ready CHECK id > 0,
+                        RULE problem %s MESSAGE "Review the input."
+                    TRANSFORM dropped AS FILTER checked WHERE FALSE
+                    TRANSFORM empty AS LIMIT dropped 0
+                    OUTPUT empty TO CSV "should-not-write.csv"
+                    """.formatted(invalid.rule()));
+            for (String backend : BACKENDS) {
+                var result = cli("run", file, backend);
+                assertEquals(1, result.code(), result.log());
+                assertTrue(result.log().contains("VALIDATE 'checked' on dataset 'records', rule 'problem': "
+                        + invalid.reason() + " Review the input."), result.log());
+                assertFalse(Files.exists(temp.resolve("should-not-write.csv")));
+            }
+        }
+    }
+
+    @Test
     void leftJoinPreservesUnmatchedNullKeysAndDuplicateMatches() throws Exception {
         var file = lookupExample("left-join.etl");
         Files.writeString(file, Files.readString(file) + """
@@ -780,7 +845,9 @@ class PipelineIT {
                 var program = """
                         PIPELINE PgInfer
                         SOURCE input FROM POSTGRESQL "%s" SCHEMA INFER%s
-                        OUTPUT input TO CSV "out.csv"
+                        TRANSFORM checked AS VALIDATE input
+                            RULE code_required REQUIRED code, RULE code_key UNIQUE (code), RULE amount_range CHECK amount > 0
+                        OUTPUT checked TO CSV "out.csv"
                         """;
                 var file = Files.writeString(temp.resolve("infer.etl"), program.formatted(table, ""));
                 var ambiguous = cli("validate", file, null);

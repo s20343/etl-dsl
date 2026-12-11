@@ -73,6 +73,7 @@ public final class SparkBackend implements Backend {
             var datasets = new HashMap<String, Dataset<Row>>();
             for (var dataset : ExecutionContext.requiredDatasets(prepared.plan())) {
                 boolean checkedExpression = switch (dataset) {
+                    case Plan.Validate ignored -> true;
                     case Plan.Filter filter -> hasCheckedExpression(filter.predicate());
                     case Plan.Projection projection -> projection.selections().stream()
                             .anyMatch(selection -> hasCheckedExpression(selection.expression()));
@@ -139,6 +140,7 @@ public final class SparkBackend implements Backend {
         return switch (dataset) {
             case Plan.Source source -> read(source, spark, context);
             case Plan.Filter filter -> datasets.get(filter.input()).filter(expression(filter.predicate()));
+            case Plan.Validate validation -> validate(validation, datasets.get(validation.input()));
             case Plan.Projection projection -> datasets.get(projection.input()).select(
                     projection.selections().stream().map(s -> expression(s.expression()).alias(s.name()))
                             .toArray(Column[]::new));
@@ -292,6 +294,43 @@ public final class SparkBackend implements Backend {
         }
         // Check only joined rows. Catalyst can otherwise push the duplicate check into the reference input.
         return joined.filter(observablePredicate(valid.otherwise(true))).select(selected.toArray(Column[]::new));
+    }
+
+    private Dataset<Row> validate(Plan.Validate validation, Dataset<Row> input) {
+        for (var rule : validation.rules()) {
+            input = switch (rule) {
+                case Plan.Check check -> {
+                    var predicate = expression(check.predicate());
+                    var valid = when(predicate, lit(true)).when(predicate.isNull(),
+                            validationFailure(validation, check, "CHECK evaluated to NULL."))
+                            .otherwise(validationFailure(validation, check, "CHECK evaluated to FALSE."));
+                    yield input.filter(observablePredicate(valid));
+                }
+                case Plan.Required required -> {
+                    var value = expression(required.column());
+                    var valid = when(value.isNull(), validationFailure(validation, required, required.reason("NULL")));
+                    if (required.column().type().isString()) {
+                        valid = valid.when(value.equalTo(""), validationFailure(validation, required, required.reason("empty")))
+                                .when(regexp_replace(value, TypeValues.EDGE_WHITESPACE, "").equalTo(""),
+                                        validationFailure(validation, required, required.reason("whitespace-only")));
+                    }
+                    yield input.filter(observablePredicate(valid.otherwise(true)));
+                }
+                case Plan.Unique unique -> {
+                    var keys = unique.keys().stream().map(org.apache.spark.sql.functions::col).toArray(Column[]::new);
+                    String countName = "$validation_count";
+                    var counted = input.withColumn(countName, count(lit(1)).over(Window.partitionBy(keys)));
+                    var valid = when(col(countName).gt(1), validationFailure(validation, unique, unique.reason()))
+                            .otherwise(true);
+                    yield counted.filter(observablePredicate(valid)).drop(countName);
+                }
+            };
+        }
+        return input;
+    }
+
+    private Column validationFailure(Plan.Validate validation, Plan.ValidationRule rule, String reason) {
+        return raise_error(lit(validation.failure(rule, reason))).cast(DataTypes.BooleanType);
     }
 
     private Dataset<Row> group(Plan.Group group, Dataset<Row> input) {

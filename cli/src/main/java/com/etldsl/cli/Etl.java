@@ -89,6 +89,7 @@ public final class Etl implements Runnable {
                     case Plan.Source source -> "SOURCE " + source.endpoint()
                             + (source.formats().isEmpty() ? "" : " FORMATS " + source.formats());
                     case Plan.Filter filter -> "FILTER " + filter.predicate();
+                    case Plan.Validate validation -> "VALIDATE " + validation.rules();
                     case Plan.Projection projection -> "PROJECT " + projection.selections();
                     case Plan.Distinct ignored -> "DISTINCT";
                     case Plan.Deduplicate dedup -> "DEDUPLICATE " + dedup.keys() + " ORDER BY " + dedup.order();
