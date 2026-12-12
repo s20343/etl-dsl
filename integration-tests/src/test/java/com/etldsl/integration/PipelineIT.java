@@ -5,6 +5,8 @@ import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 import java.io.File;
 import java.math.BigDecimal;
+import java.nio.ByteBuffer;
+import java.nio.charset.Charset;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -1024,6 +1026,195 @@ class PipelineIT {
     }
 
     @Test
+    void roundTripsConfigurableCsvWithStrictEncodingsAndWithoutHeaders() throws Exception {
+        var windows1250 = Charset.forName("windows-1250");
+        Files.writeString(temp.resolve("windows.csv"), "1;Żółć;\"line; \"\"one\"\"\r\nline two\";1.234,50\r\n"
+                + "2;NULL;\"\";N/A\r\n3;\"NULL\";;12,25\r\n4;   ;null;0,00\r\n", windows1250);
+        var load = Files.writeString(temp.resolve("csv-options.etl"), """
+                PIPELINE CsvOptions
+                SOURCE items FROM CSV "windows.csv" DELIMITER ";" HEADER FALSE ENCODING "windows-1250"
+                    NULL VALUES ("NULL", "N/A")
+                    SCHEMA (id INTEGER, name STRING(10), note STRING, amount DECIMAL(12,2) FORMAT "de-DE")
+                TRANSFORM ordered AS SORT items BY id
+                TRANSFORM no_rows AS LIMIT ordered 0
+                OUTPUT ordered TO CSV "pipe.csv" DELIMITER "|" ENCODING "windows-1250"
+                OUTPUT ordered TO CSV "tab.csv" DELIMITER "\\t" HEADER FALSE ENCODING "UTF-16"
+                OUTPUT no_rows TO CSV "empty.csv" DELIMITER "i"
+                OUTPUT no_rows TO CSV "empty-no-header.csv" HEADER FALSE
+                """);
+        var reread = Files.writeString(temp.resolve("csv-reread.etl"), """
+                PIPELINE CsvReread
+                SOURCE pipe FROM CSV "pipe.csv" DELIMITER "|" ENCODING "windows-1250"
+                    SCHEMA (id INTEGER, name STRING(10), note STRING, amount DECIMAL(12,2))
+                SOURCE tab FROM CSV "tab.csv" DELIMITER "\\t" HEADER FALSE ENCODING "UTF-16"
+                    SCHEMA (id INTEGER, name STRING(10), note STRING, amount DECIMAL(12,2))
+                TRANSFORM rows AS UNION ALL pipe WITH tab
+                OUTPUT rows TO CSV "checked.csv"
+                """);
+        var rows = List.of(row("1", "Żółć", "line; \"one\"\r\nline two", "1234.5"),
+                row("2", null, "", null), row("3", "NULL", null, "12.25"), row("4", "   ", "null", "0"));
+        var doubled = new ArrayList<>(rows);
+        doubled.addAll(rows);
+        for (String backend : BACKENDS) {
+            assertSuccess(cli("run", load, backend));
+            var pipeText = windows1250.newDecoder().decode(ByteBuffer.wrap(Files.readAllBytes(temp.resolve("pipe.csv")))).toString();
+            assertTrue(pipeText.startsWith("id|name|note|amount\n"), pipeText);
+            assertTrue(pipeText.contains("\"1\"|\"Żółć\"|"), pipeText);
+            var tabText = StandardCharsets.UTF_16.newDecoder().decode(ByteBuffer.wrap(Files.readAllBytes(temp.resolve("tab.csv")))).toString();
+            assertFalse(tabText.contains("id\tname"), tabText);
+            assertTrue(tabText.contains("\"1\"\t\"Żółć\"\t"), tabText);
+            assertEquals("\"id\"inameinoteiamount\n", Files.readString(temp.resolve("empty.csv")));
+            assertEquals(0, Files.size(temp.resolve("empty-no-header.csv")));
+            assertSuccess(cli("run", reread, backend));
+            assertCsv(temp.resolve("checked.csv"), List.of("id", "name", "note", "amount"), List.of(3), doubled);
+        }
+    }
+
+    @Test
+    void infersConfiguredCsvWithoutTreatingQuotedMarkersAsNull() throws Exception {
+        Files.writeString(temp.resolve("bom.csv"), "\uFEFFid|qty|enabled|day|stamp|label\n"
+                + "1|5|TRUE|2026-04-30|2026-04-30T12:15:00|café\n"
+                + "2|N/A|NULL|N/A|NULL|NULL\n"
+                + "3|||||\"NULL\"\n4|N/A|NULL|N/A|NULL|\"\"\n5|N/A|NULL|N/A|NULL|   \n");
+        Files.writeString(temp.resolve("latin.csv"), "id;name\n6;André\n", StandardCharsets.ISO_8859_1);
+        Files.writeString(temp.resolve("windows.csv"), "id;name\n7;€\n", Charset.forName("windows-1252"));
+        var longText = "a".repeat(9000) + "😀";
+        Files.writeString(temp.resolve("unicode.csv"), "id🧪code🧪val\r\n1🧪\"" + longText + "\"🧪NULL\r\n2🧪\"NULL\"🧪7\r\n");
+        var file = Files.writeString(temp.resolve("infer-csv-options.etl"), """
+                PIPELINE InferCsvOptions
+                SOURCE input FROM CSV "bom.csv" DELIMITER "|" NULL VALUES ("N/A", "NULL") SCHEMA INFER
+                SOURCE latin FROM CSV "latin.csv" DELIMITER ";" ENCODING "ISO-8859-1" SCHEMA INFER
+                SOURCE windows FROM CSV "windows.csv" DELIMITER ";" ENCODING "windows-1252" SCHEMA INFER
+                SOURCE unicode FROM CSV "unicode.csv" DELIMITER "🧪" NULL VALUES ("NULL", "N/A")
+                    SCHEMA (id INTEGER, code STRING, val INTEGER)
+                TRANSFORM names AS UNION ALL latin WITH windows
+                TRANSFORM unicode_sorted AS SORT unicode BY id
+                TRANSFORM picked AS SELECT input COLUMNS id, qty, enabled, day, stamp, label,
+                    COALESCE(label, "missing") AS filled, label IS NULL AS missing
+                TRANSFORM counted AS GROUP input AGGREGATE COUNT(label) AS labels, COUNT(qty) AS quantities
+                OUTPUT picked TO CSV "picked.csv"
+                OUTPUT counted TO CSV "counted.csv"
+                OUTPUT names TO CSV "names.csv"
+                OUTPUT unicode_sorted TO CSV "unicode-out.csv" DELIMITER "🧪"
+                """);
+        var explanation = cli("explain", file, null);
+        assertSuccess(explanation);
+        for (String inferred : List.of("qty, type=INTEGER", "enabled, type=BOOLEAN", "day, type=DATE", "stamp, type=TIMESTAMP")) {
+            assertTrue(explanation.log().contains(inferred), explanation.log());
+        }
+        for (String backend : BACKENDS) {
+            assertSuccess(cli("run", file, backend));
+            assertCsv(temp.resolve("picked.csv"), List.of("id", "qty", "enabled", "day", "stamp", "label", "filled", "missing"),
+                    List.of(), List.of(row("1", "5", "true", "2026-04-30", "2026-04-30T12:15:00.000000", "café", "café", "false"),
+                            row("2", null, null, null, null, null, "missing", "true"),
+                            row("3", null, null, null, null, "NULL", "NULL", "false"),
+                            row("4", null, null, null, null, "", "", "false"),
+                            row("5", null, null, null, null, "   ", "   ", "false")));
+            assertCsv(temp.resolve("counted.csv"), List.of("labels", "quantities"), List.of(), List.of(row("4", "1")));
+            assertCsv(temp.resolve("names.csv"), List.of("id", "name"), List.of(), List.of(row("6", "André"), row("7", "€")));
+            assertEquals("id🧪code🧪val\n\"1\"🧪\"" + longText + "\"🧪\n\"2\"🧪\"NULL\"🧪\"7\"\n",
+                    Files.readString(temp.resolve("unicode-out.csv")));
+        }
+    }
+
+    @Test
+    void keepsRawCsvMarkersInRejectionsAndNormalizesBeforeDataQualityRules() throws Exception {
+        Files.writeString(temp.resolve("quality-options.csv"), "id;code;amount;stamp\n"
+                + "1;NULL;N/A;N/A\n2;\"NULL\";1,25;30/04/2026\n3;NULL;bad;N/A\n4;OK;\"N/A\";N/A\n");
+        var template = """
+                PIPELINE CsvQualityOptions
+                SOURCE input FROM CSV "quality-options.csv" DELIMITER ";" NULL VALUES ("NULL", "N/A")
+                    SCHEMA (id INTEGER, code STRING, amount DECIMAL(8,2) FORMAT "de-DE",
+                        stamp DATE FORMAT "dd/MM/yyyy") ON ERROR %s
+                """;
+        var reject = Files.writeString(temp.resolve("reject-csv-options.etl"), template.formatted("REJECT TO bad MAX ERRORS 2") + """
+                TRANSFORM checked AS VALIDATE input RULE mandatory REQUIRED code, RULE positive CHECK amount > 0
+                    ON ERROR REJECT TO invalid
+                TRANSFORM checks AS VALIDATE input RULE positive CHECK amount > 0 ON ERROR REJECT TO null_checks
+                TRANSFORM quality AS QUALITY input
+                TRANSFORM profile AS PROFILE input COLUMNS code
+                OUTPUT checked TO CSV "accepted.csv"
+                OUTPUT invalid TO CSV "invalid.csv"
+                OUTPUT null_checks TO CSV "null-checks.csv"
+                OUTPUT bad TO CSV "rejected.csv"
+                OUTPUT quality TO CSV "quality.csv"
+                OUTPUT profile TO CSV "profile.csv"
+                """);
+        var skip = Files.writeString(temp.resolve("skip-csv-options.etl"), template.formatted("SKIP MAX ERRORS 2") + """
+                TRANSFORM chosen AS SELECT input COLUMNS id
+                OUTPUT chosen TO CSV "skipped.csv"
+                """);
+        var fail = Files.writeString(temp.resolve("fail-csv-options.etl"), template.formatted("FAIL")
+                + "OUTPUT input TO CSV \"failed.csv\"\n");
+        var rejectHeader = new ArrayList<>(List.of("id", "code", "amount", "stamp"));
+        rejectHeader.addAll(List.of("_etl_source", "_etl_stage", "_etl_item", "_etl_category", "_etl_reason"));
+        for (String backend : BACKENDS) {
+            assertSuccess(cli("run", reject, backend));
+            assertCsv(temp.resolve("accepted.csv"), List.of("id", "code", "amount", "stamp"), List.of(2),
+                    List.of(row("2", "NULL", "1.25", "2026-04-30")));
+            try (var parser = CSVFormat.DEFAULT.builder().setHeader().setSkipHeaderRecord(true).get()
+                    .parse(Files.newBufferedReader(temp.resolve("rejected.csv")))) {
+                assertEquals(rejectHeader, parser.getHeaderNames());
+                var failedFields = new HashMap<String, List<String>>();
+                for (var record : parser) failedFields.put(record.get("id"), row(record.get("code"), record.get("amount"),
+                        record.get("stamp"), record.get("_etl_item"), record.get("_etl_category")));
+                assertEquals(Map.of("3", row("NULL", "bad", "N/A", "amount", "INVALID_CONVERSION"),
+                        "4", row("OK", "N/A", "N/A", "amount", "INVALID_CONVERSION")), failedFields);
+            }
+            assertTrue(Files.readString(temp.resolve("invalid.csv")).contains("REQUIRED"));
+            assertTrue(Files.readString(temp.resolve("null-checks.csv")).contains("CHECK_NULL"));
+            var quality = Files.readString(temp.resolve("quality.csv"));
+            assertTrue(quality.contains("\"4\",\"2\",\"2\",\"0\",\"2\""), quality);
+            var profile = Files.readString(temp.resolve("profile.csv"));
+            assertTrue(profile.contains("\"code\",\"STRING\",\"2\",\"1\",\"1\""), profile);
+            assertSuccess(cli("run", skip, backend));
+            assertCsv(temp.resolve("skipped.csv"), List.of("id"), List.of(), List.of(row("1"), row("2")));
+            var failed = cli("run", fail, backend);
+            assertEquals(1, failed.code(), failed.log());
+            assertTrue(failed.log().contains("input.amount") && failed.log().contains("Invalid text for DECIMAL"), failed.log());
+            assertFalse(Files.exists(temp.resolve("failed.csv")));
+        }
+    }
+
+    @Test
+    void preservesExistingCsvWhenConfiguredParsingOrEncodingFails() throws Exception {
+        Files.writeString(temp.resolve("bad-header.csv"), "identifier;code\n1;ok\n");
+        Files.writeString(temp.resolve("bad-width.csv"), "1|ok\n2|too|many\n");
+        Files.writeString(temp.resolve("bad-quote.csv"), "1|ok\n2|\"unterminated\n");
+        var prefix = "1|ok\n".repeat(2000).getBytes(StandardCharsets.UTF_8);
+        var invalid = new byte[]{'1', '|', (byte) 0xC3, 'x', '\n'};
+        var malformed = Arrays.copyOf(prefix, prefix.length + invalid.length);
+        System.arraycopy(invalid, 0, malformed, prefix.length, invalid.length);
+        Files.write(temp.resolve("bad-utf8.csv"), malformed);
+        Files.writeString(temp.resolve("good.csv"), "id;code\n1;é\n");
+        var output = temp.resolve("destination.csv");
+        byte[] original = "id,code\n99,original\n".getBytes(StandardCharsets.UTF_8);
+        var scenarios = List.of(
+                row("bad-header.csv", "DELIMITER \";\"", "", "CSV header"),
+                row("bad-width.csv", "DELIMITER \"|\" HEADER FALSE", "", "3 columns; expected 2"),
+                row("bad-quote.csv", "DELIMITER \"|\" HEADER FALSE", "", "EOF reached before encapsulated token finished"),
+                row("bad-utf8.csv", "DELIMITER \"|\" HEADER FALSE", "", "cannot be decoded as UTF-8"),
+                row("good.csv", "DELIMITER \";\"", "ENCODING \"US-ASCII\"", "cannot be encoded as US-ASCII"));
+        for (String backend : BACKENDS) {
+            for (var scenario : scenarios) {
+                Files.write(output, original);
+                var file = Files.writeString(temp.resolve("csv-failure.etl"), """
+                        PIPELINE CsvOptionsFailure
+                        SOURCE input FROM CSV "%s" %s SCHEMA (id INTEGER, code STRING) ON ERROR SKIP
+                        OUTPUT input TO CSV "destination.csv" %s
+                        """.formatted(scenario.get(0), scenario.get(1), scenario.get(2)));
+                var failed = cli("run", file, backend);
+                assertEquals(1, failed.code(), failed.log());
+                assertTrue(failed.log().contains(scenario.get(3)), failed.log());
+                assertArrayEquals(original, Files.readAllBytes(output));
+                try (var files = Files.list(temp)) {
+                    assertFalse(files.anyMatch(path -> path.getFileName().toString().startsWith(".etl-")));
+                }
+            }
+        }
+    }
+
+    @Test
     void manipulatesBusinessRowsAndFiltersCaseOnBothRuntimes() throws Exception {
         var file = example("data-manipulation.etl");
         var guarded = Files.copy(ROOT.resolve("examples/guarded-conversions.etl"),
@@ -1312,7 +1503,7 @@ class PipelineIT {
                 assertDestinationError(check, source + "OUTPUT input TO POSTGRESQL \"" + archive
                         + "\" MAP (code TO reference)\n", "Required PostgreSQL column 'total'");
                 assertDestinationError(check, source + "OUTPUT input TO POSTGRESQL \"" + archive
-                        + "\" MAP (value TO id)\n", "is generated and must be omitted");
+                        + "\" MAP (value TO id)\n", "GENERATED ALWAYS identity column");
                 assertDestinationError(check, source + "OUTPUT input TO POSTGRESQL \"" + archive
                         + "\" MAP (code TO missing)\n", "Missing PostgreSQL column 'missing'");
                 assertDestinationError(check, source + "OUTPUT input TO POSTGRESQL \"" + archive
@@ -1476,6 +1667,15 @@ class PipelineIT {
                         assertEquals(1, result.code(), result.log());
                         assertTrue(result.log().contains(target) && result.log().contains(scenario.mode())
                                 && result.log().contains(scenario.diagnostic()), result.log());
+                        var constraintState = switch (scenario.diagnostic()) {
+                            case "load_pk", "load_label" -> "23505";
+                            case "load_fk" -> "23503";
+                            case "load_amount" -> "23514";
+                            default -> null;
+                        };
+                        if (constraintState != null) {
+                            assertTrue(result.log().contains("SQLSTATE " + constraintState), result.log());
+                        }
                         assertEquals("9000,original,1,25", sqlString(sql, "SELECT concat_ws(',', id, label, parent, amount) FROM " + target));
                         assertNoLoadStages(sql);
                     }
@@ -1600,12 +1800,395 @@ class PipelineIT {
         }
     }
 
+    @Test
+    void upsertsMappedCompositeKeysAndHandlesEmptyAndKeyOnlyOutputs() throws Exception {
+        String schema = "etl_test_" + UUID.randomUUID().toString().replace("-", "");
+        try (var connection = postgresConnection(); var sql = connection.createStatement()) {
+            sql.execute("CREATE SCHEMA " + schema);
+            try {
+                var target = schema + ".sales";
+                var ids = schema + ".ids";
+                sql.execute("CREATE TABLE " + target + " (customer_id bigint, product_id integer, total numeric(8,2),"
+                        + " load_id bigint GENERATED ALWAYS AS IDENTITY, note text DEFAULT 'new',"
+                        + " doubled numeric GENERATED ALWAYS AS (total * 2) STORED, PRIMARY KEY (customer_id, product_id))");
+                sql.execute("CREATE TABLE " + ids + " (id integer NOT NULL, note text DEFAULT 'new')");
+                sql.execute("CREATE UNIQUE INDEX ids_with_payload ON " + ids + " (id) INCLUDE (note)");
+                Files.writeString(temp.resolve("sales.csv"), "customer,product,amount\n1,8,7.25\n2,9,13.50\n");
+                var file = Files.writeString(temp.resolve("upsert.etl"), """
+                        PIPELINE MappedUpsert
+                        SOURCE sales FROM CSV "sales.csv" SCHEMA (customer INTEGER, product INTEGER, amount DECIMAL(8,2))
+                        TRANSFORM keys AS SELECT sales COLUMNS customer AS id
+                        OUTPUT sales TO POSTGRESQL "%s" MODE UPSERT KEY (product_id, customer_id)
+                            MAP (customer TO customer_id, product TO product_id, amount TO total)
+                        OUTPUT keys TO POSTGRESQL "%s" MODE UPSERT KEY (id)
+                        """.formatted(target, ids));
+                var empty = Files.writeString(temp.resolve("empty.etl"), """
+                        PIPELINE EmptyUpsert
+                        SOURCE sales FROM CSV "sales.csv" SCHEMA (customer INTEGER, product INTEGER, amount DECIMAL(8,2))
+                        TRANSFORM no_rows AS LIMIT sales 0
+                        OUTPUT no_rows TO POSTGRESQL "%s" MODE UPSERT KEY (customer_id, product_id)
+                            MAP (customer TO customer_id, product TO product_id, amount TO total)
+                        """.formatted(target));
+                assertSuccess(cli("compile", file, "hop"));
+                assertTrue(Files.readString(temp.resolve("artifacts/MappedUpsert.hpl")).contains("customer_id"));
+                for (String backend : BACKENDS) {
+                    sql.execute("TRUNCATE " + target + ", " + ids + " RESTART IDENTITY");
+                    sql.execute("INSERT INTO " + target + " (customer_id, product_id, total, note) "
+                            + "VALUES (1, 8, 1, 'keep'), (99, 9, 3, 'untouched')");
+                    sql.execute("INSERT INTO " + ids + " VALUES (1, 'keep')");
+                    assertSuccess(cli("run", file, backend));
+                    assertSuccess(cli("run", file, backend));
+                    assertSuccess(cli("run", empty, backend));
+                    assertEquals("1:8:7.25:keep:1:14.50,2:9:13.50:new:true:27.00,99:9:3.00:untouched:2:6.00",
+                            sqlString(sql, "SELECT string_agg(concat_ws(':', customer_id, product_id, total, note, "
+                                    + "CASE WHEN customer_id = 2 THEN (load_id > 2)::text ELSE load_id::text END, doubled),"
+                                    + " ',' ORDER BY customer_id) FROM " + target));
+                    assertEquals("1:keep,2:new", sqlString(sql, "SELECT string_agg(id || ':' || note, ',' ORDER BY id) FROM " + ids));
+                    assertNoLoadStages(sql);
+                }
+            } finally {
+                sql.execute("DROP SCHEMA " + schema + " CASCADE");
+            }
+        }
+    }
+
+    @Test
+    void rejectsUnsupportedUpsertArbitersDuringDestinationValidation() throws Exception {
+        String schema = "etl_test_" + UUID.randomUUID().toString().replace("-", "");
+        try (var connection = postgresConnection(); var sql = connection.createStatement()) {
+            sql.execute("CREATE SCHEMA " + schema);
+            try {
+                var definitions = List.of(
+                        "CREATE UNIQUE INDEX wrong_key ON %s(value)",
+                        "CREATE UNIQUE INDEX partial_key ON %s(id) WHERE id <> ''",
+                        "CREATE UNIQUE INDEX expression_key ON %s(lower(id))",
+                        "ALTER TABLE %s ADD UNIQUE (id) DEFERRABLE",
+                        "CREATE UNIQUE INDEX custom_key ON %s(id text_pattern_ops)");
+                for (int i = 0; i < definitions.size(); i++) {
+                    String target = schema + ".invalid" + i;
+                    sql.execute("CREATE TABLE " + target + " (id text, value integer)");
+                    sql.execute(definitions.get(i).formatted(target));
+                    var file = Files.writeString(temp.resolve("invalid-arbiter.etl"), """
+                            PIPELINE InvalidArbiter
+                            SOURCE values_in FROM CSV "unused.csv" SCHEMA (id STRING, value INTEGER)
+                            OUTPUT values_in TO POSTGRESQL "%s" MODE UPSERT KEY (id)
+                            """.formatted(target));
+                    var result = cli("validate", file, null, "--check-destinations");
+                    assertEquals(1, result.code(), result.log());
+                    assertTrue(result.log().contains(target) && result.log().contains("UPSERT KEY [id]")
+                            && result.log().contains(i < 3 ? "full unique index" : "immediate B-tree uniqueness"), result.log());
+                }
+            } finally {
+                sql.execute("DROP SCHEMA " + schema + " CASCADE");
+            }
+        }
+    }
+
+    @Test
+    void rollsBackUpsertForNullDuplicateConstraintAndThresholdFailures() throws Exception {
+        String schema = "etl_test_" + UUID.randomUUID().toString().replace("-", "");
+        try (var connection = postgresConnection(); var sql = connection.createStatement()) {
+            sql.execute("CREATE SCHEMA " + schema);
+            try {
+                var target = schema + ".items";
+                sql.execute("CREATE TABLE " + target + " (id char(4) UNIQUE, amount integer CONSTRAINT positive_amount CHECK (amount > 0))");
+                sql.execute("INSERT INTO " + target + " VALUES ('a', 100), ('old', 90)");
+                var scenarios = Map.of(
+                        "NULL incoming UPSERT key", "a,1\nb,2\n,5\n",
+                        "Duplicate incoming UPSERT keys", "a,1\nb,2\n\"b \",5\n",
+                        "positive_amount", "a,1\nb,2\nc,-5\n",
+                        "exceeded MAX ERRORS", "a,1\nb,2\nc,invalid\n");
+                for (var scenario : scenarios.entrySet()) {
+                    Files.writeString(temp.resolve("bad-upsert.csv"), "id,amount\n" + scenario.getValue());
+                    var file = Files.writeString(temp.resolve("bad-upsert.etl"), """
+                            PIPELINE BadUpsert
+                            SOURCE records FROM CSV "bad-upsert.csv" SCHEMA (id STRING, amount INTEGER)
+                                ON ERROR REJECT TO rejected MAX ERRORS 0
+                            OUTPUT records TO POSTGRESQL "%s" MODE UPSERT KEY (id)
+                            """.formatted(target));
+                    for (String backend : BACKENDS) {
+                        var result = cli("run", file, backend);
+                        assertEquals(1, result.code(), result.log());
+                        assertTrue(result.log().contains(scenario.getKey()), result.log());
+                        assertEquals("a:100,old:90", sqlString(sql,
+                                "SELECT string_agg(rtrim(id) || ':' || amount, ',' ORDER BY id) FROM " + target));
+                        assertNoLoadStages(sql);
+                    }
+                }
+            } finally {
+                sql.execute("DROP SCHEMA " + schema + " CASCADE");
+            }
+        }
+    }
+
+    @Test
+    void createsDestinationsAndPreservesTypesMappingsAndKeys() throws Exception {
+        String schema = "etl_test_" + UUID.randomUUID().toString().replace("-", "");
+        try (var connection = postgresConnection(); var sql = connection.createStatement()) {
+            sql.execute("CREATE SCHEMA " + schema);
+            try {
+                Files.writeString(temp.resolve("typed.csv"), """
+                        id,code,note,total,flag,day,stamp,wide
+                        1,A,test,12.340,true,2024-02-29,2024-02-29T12:30:45.123456,9000000000
+                        """);
+                var file = Files.writeString(temp.resolve("create.etl"), """
+                        PIPELINE CreateDestinations
+                        SOURCE items FROM CSV "typed.csv" SCHEMA (id INTEGER, code STRING(8), note STRING,
+                            total DECIMAL(12,3), flag BOOLEAN, day DATE, stamp TIMESTAMP, wide LONG)
+                        TRANSFORM no_rows AS LIMIT items 0
+                        OUTPUT items TO POSTGRESQL "%s.history" MAP (id TO record_id, code TO Tag, note TO note, total TO total,
+                            flag TO flag, day TO day, stamp TO stamp, wide TO wide) CREATE IF NOT EXISTS
+                        OUTPUT no_rows TO POSTGRESQL "%s.empty_overwrite" MODE OVERWRITE CREATE IF NOT EXISTS
+                        OUTPUT items TO POSTGRESQL "%s.current_data" MODE UPSERT KEY (id, code) CREATE IF NOT EXISTS
+                        OUTPUT no_rows TO POSTGRESQL "%s.empty_upsert" MODE UPSERT KEY (id) CREATE IF NOT EXISTS
+                        """.formatted(schema, schema, schema, schema));
+                for (String backend : BACKENDS) {
+                    assertSuccess(cli("validate", file, null, "--check-destinations"));
+                    assertEquals("0", sqlString(sql, "SELECT count(*) FROM pg_tables WHERE schemaname = '" + schema + "'"));
+                    assertSuccess(cli("run", file, backend));
+                    var history = schema + ".history";
+                    var current = schema + ".current_data";
+                    assertEquals("record_id:integer,Tag:character varying(8),note:text,total:numeric(12,3),flag:boolean,"
+                                    + "day:date,stamp:timestamp(6) without time zone,wide:bigint",
+                            sqlString(sql, "SELECT string_agg(attname || ':' || format_type(atttypid, atttypmod), ',' ORDER BY attnum)"
+                                    + " FROM pg_attribute WHERE attrelid = '" + history + "'::regclass AND attnum > 0"));
+                    assertEquals("1|A|test|12.340|true|2024-02-29|2024-02-29 12:30:45.123456|9000000000",
+                            sqlString(sql, "SELECT concat_ws('|', record_id, \"Tag\", note, total, flag::text, day, stamp, wide) FROM " + history));
+                    assertEquals("PRIMARY KEY (id, code)", sqlString(sql, "SELECT pg_get_constraintdef(oid) FROM pg_constraint"
+                            + " WHERE conrelid = '" + current + "'::regclass AND contype = 'p'"));
+                    assertEquals("PRIMARY KEY (id)", sqlString(sql, "SELECT pg_get_constraintdef(oid) FROM pg_constraint"
+                            + " WHERE conrelid = '" + schema + ".empty_upsert'::regclass AND contype = 'p'"));
+                    assertEquals("0", sqlString(sql, "SELECT count(*) FROM " + schema + ".empty_overwrite"));
+                    assertEquals("0", sqlString(sql, "SELECT count(*) FROM " + schema + ".empty_upsert"));
+                    sql.execute("CREATE INDEX retained_tag ON " + history + " (\"Tag\")");
+                    var indexOid = sqlString(sql, "SELECT '" + schema + ".retained_tag'::regclass::oid::text");
+                    assertSuccess(cli("run", file, backend));
+                    assertEquals("2", sqlString(sql, "SELECT count(*) FROM " + history));
+                    assertEquals("1", sqlString(sql, "SELECT count(*) FROM " + current));
+                    assertEquals(indexOid, sqlString(sql, "SELECT '" + schema + ".retained_tag'::regclass::oid::text"));
+                    assertNoLoadStages(sql);
+                    sql.execute("DROP TABLE " + history + ", " + current + ", " + schema + ".empty_overwrite, " + schema + ".empty_upsert");
+                }
+            } finally {
+                sql.execute("DROP SCHEMA " + schema + " CASCADE");
+            }
+        }
+    }
+
+    @Test
+    void validatesExistingAndProposedDestinationsWithoutCreatingTables() throws Exception {
+        String schema = "etl_test_" + UUID.randomUUID().toString().replace("-", "");
+        try (var connection = postgresConnection(); var sql = connection.createStatement()) {
+            sql.execute("CREATE SCHEMA " + schema);
+            try {
+                var target = schema + ".existing";
+                sql.execute("CREATE TABLE " + target + " (id integer PRIMARY KEY, needs_value text NOT NULL,"
+                        + " always_id bigint GENERATED ALWAYS AS IDENTITY, manual_id integer GENERATED BY DEFAULT AS IDENTITY,"
+                        + " doubled int GENERATED ALWAYS AS (id * 2) STORED, note text NOT NULL DEFAULT 'ok')");
+                var source = "PIPELINE CheckCreate\nSOURCE input FROM CSV \"unused.csv\" SCHEMA (id INTEGER, val STRING)\n";
+                var check = temp.resolve("validate-create.etl");
+                assertDestinationError(check, source + "OUTPUT input TO POSTGRESQL \"" + schema + ".absent\"\n", "does not exist");
+                assertDestinationError(check, source + "OUTPUT input TO POSTGRESQL \"" + schema
+                        + "_missing.absent\" CREATE IF NOT EXISTS\n", "Destination schema");
+                assertDestinationError(check, source + "OUTPUT input TO POSTGRESQL \"" + target
+                        + "\" MAP (id TO id) CREATE IF NOT EXISTS\n", "NOT NULL and has no default");
+                assertDestinationError(check, source + "OUTPUT input TO POSTGRESQL \"" + target
+                        + "\" MAP (id TO always_id) CREATE IF NOT EXISTS\n", "GENERATED ALWAYS identity column");
+                assertDestinationError(check, source + "OUTPUT input TO POSTGRESQL \"" + target
+                        + "\" MAP (id TO doubled) CREATE IF NOT EXISTS\n", "generated expression column");
+                assertDestinationError(check, source + "OUTPUT input TO POSTGRESQL \"" + target
+                        + "\" MAP (val TO id) CREATE IF NOT EXISTS\n", "Use an explicit CAST");
+                var nameLimit = Integer.parseInt(sqlString(sql, "SHOW max_identifier_length"));
+                assertDestinationError(check, source + "OUTPUT input TO POSTGRESQL \"" + schema
+                        + ".absent\" MAP (id TO " + "x".repeat(nameLimit + 1) + ") CREATE IF NOT EXISTS\n",
+                        "exceeds " + nameLimit + " bytes");
+                assertDestinationError(check, source + "OUTPUT input TO POSTGRESQL \"" + schema
+                        + ".absent\" MAP (id TO ctid) CREATE IF NOT EXISTS\n", "reserved for PostgreSQL system use");
+                assertSuccess(cli("validate", Files.writeString(check, source + "OUTPUT input TO POSTGRESQL \""
+                        + target + "\" MAP (id TO id, id TO manual_id, val TO needs_value) CREATE IF NOT EXISTS\n"), null,
+                        "--check-destinations"));
+                assertEquals("existing", sqlString(sql, "SELECT tablename FROM pg_tables WHERE schemaname = '" + schema + "'"));
+                assertEquals("0", sqlString(sql, "SELECT count(*) FROM " + target));
+            } finally {
+                sql.execute("DROP SCHEMA " + schema + " CASCADE");
+            }
+        }
+    }
+
+    @Test
+    void rollsBackCreationOnTargetWriteAndUpstreamFailures() throws Exception {
+        String schema = "etl_test_" + UUID.randomUUID().toString().replace("-", "");
+        try (var connection = postgresConnection(); var sql = connection.createStatement()) {
+            sql.execute("CREATE SCHEMA " + schema);
+            try {
+                var random = new byte[6000];
+                new java.util.Random(162).nextBytes(random);
+                var oversizedKey = java.util.Base64.getEncoder().encodeToString(random);
+                Files.writeString(temp.resolve("bad.csv"), "id\n1\nbad\n");
+                Files.writeString(temp.resolve("load.csv"), "id\nok\n" + oversizedKey + "\n");
+                String target = schema + ".new_table";
+                var programs = Map.of(
+                        "SQLSTATE 54000", """
+                            SOURCE items FROM CSV "load.csv" SCHEMA (id STRING)
+                            OUTPUT items TO POSTGRESQL "%s" MODE UPSERT KEY (id) CREATE IF NOT EXISTS
+                            """,
+                        "Invalid text for INTEGER", """
+                            SOURCE raw FROM CSV "bad.csv" SCHEMA (id STRING)
+                            TRANSFORM items AS SELECT raw COLUMNS CAST(id AS INTEGER) AS id
+                            OUTPUT items TO POSTGRESQL "%s" CREATE IF NOT EXISTS
+                            """,
+                        "CHECK evaluated to FALSE", """
+                            SOURCE raw FROM CSV "bad.csv" SCHEMA (id STRING)
+                            TRANSFORM items AS VALIDATE raw RULE valid CHECK id <> "bad"
+                            OUTPUT items TO POSTGRESQL "%s" CREATE IF NOT EXISTS
+                            """,
+                        "exceeded MAX ERRORS", """
+                            SOURCE items FROM CSV "bad.csv" SCHEMA (id INTEGER) ON ERROR SKIP MAX ERRORS 0
+                            OUTPUT items TO POSTGRESQL "%s" CREATE IF NOT EXISTS
+                            """);
+                for (var program : programs.entrySet()) {
+                    var file = Files.writeString(temp.resolve("create-fail.etl"), "PIPELINE CreateFailure\n"
+                            + program.getValue().formatted(target));
+                    for (String backend : BACKENDS) {
+                        var result = cli("run", file, backend);
+                        assertEquals(1, result.code(), result.log());
+                        assertTrue(result.log().contains(program.getKey()), result.log());
+                        assertNull(sqlString(sql, "SELECT to_regclass('" + target + "')::text"));
+                        assertNoLoadStages(sql);
+                    }
+                }
+            } finally {
+                sql.execute("DROP SCHEMA " + schema + " CASCADE");
+            }
+        }
+    }
+
+    @Test
+    void serializesConcurrentCreationAndLoadsForTheSameMissingTable() throws Exception {
+        String schema = "etl_test_" + UUID.randomUUID().toString().replace("-", "");
+        try (var connection = postgresConnection(); var sql = connection.createStatement()) {
+            sql.execute("CREATE SCHEMA " + schema);
+            try {
+                var target = schema + ".created_once";
+                var program = """
+                        PIPELINE ConcurrentCreate
+                        SOURCE items FROM CSV "%s.csv" SCHEMA (id INTEGER, code STRING(8))
+                        OUTPUT items TO POSTGRESQL "%s" MODE UPSERT KEY (code) CREATE IF NOT EXISTS
+                        """;
+                Files.writeString(temp.resolve("hop.csv"), "id,code\n1,a\n");
+                Files.writeString(temp.resolve("spark.csv"), "id,code\n2,b\n");
+                var hop = Files.writeString(temp.resolve("hop-create.etl"), program.formatted("hop", target));
+                var spark = Files.writeString(temp.resolve("spark-create.etl"), program.formatted("spark", target));
+                try (var executor = java.util.concurrent.Executors.newFixedThreadPool(2)) {
+                    sql.execute("SELECT pg_advisory_lock(hashtextextended('etldsl:" + target + "', 0))");
+                    var first = executor.submit(() -> cli("run", hop, "hop"));
+                    var second = executor.submit(() -> cli("run", spark, "spark"));
+                    try {
+                        assertTrue(waitForAdvisoryContention(sql, first, second));
+                        assertNull(sqlString(sql, "SELECT to_regclass('" + target + "')::text"));
+                    } finally {
+                        sql.execute("SELECT pg_advisory_unlock(hashtextextended('etldsl:" + target + "', 0))");
+                    }
+                    assertSuccess(first.get());
+                    assertSuccess(second.get());
+                }
+                assertDatabaseInts(sql, "SELECT id FROM " + target + " ORDER BY id", 1, 2);
+                assertNoLoadStages(sql);
+            } finally {
+                sql.execute("DROP SCHEMA " + schema + " CASCADE");
+            }
+        }
+    }
+
+    private boolean waitForAdvisoryContention(java.sql.Statement sql, java.util.concurrent.Future<?> first,
+                                              java.util.concurrent.Future<?> second) throws Exception {
+        var deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(45);
+        do {
+            var waiting = Integer.parseInt(sqlString(sql, """
+                    SELECT count(*) FROM pg_locks WHERE locktype = 'advisory'
+                      AND NOT granted AND database = (SELECT oid FROM pg_database WHERE datname = current_database())
+                    """));
+            if (waiting >= 2) return true;
+            if (first.isDone() || second.isDone()) return false;
+            Thread.sleep(100);
+        } while (System.nanoTime() < deadline);
+        return false;
+    }
+
     private String sqlString(java.sql.Statement sql, String query) throws Exception {
         try (var result = sql.executeQuery(query)) {
             assertTrue(result.next(), query);
             String value = result.getString(1);
             assertFalse(result.next(), query);
             return value;
+        }
+    }
+
+    @Test
+    void loadsConfiguredPostgresBatchesInAllModes() throws Exception {
+        String schema = "etl_test_" + UUID.randomUUID().toString().replace("-", "");
+        try (var connection = postgresConnection(); var sql = connection.createStatement()) {
+            sql.execute("CREATE SCHEMA " + schema);
+            try {
+                Files.writeString(temp.resolve("batch.csv"), "id\n1\n2\n3\n4\n5\n");
+                var file = Files.writeString(temp.resolve("batch.etl"), """
+                        PIPELINE LoadBatches
+                        SOURCE items FROM CSV "batch.csv" SCHEMA (id INTEGER)
+                        TRANSFORM no_rows AS LIMIT items 0
+                        OUTPUT items TO POSTGRESQL "%1$s.default_size" CREATE IF NOT EXISTS
+                        OUTPUT items TO POSTGRESQL "%1$s.appended" MODE APPEND CREATE IF NOT EXISTS BATCH SIZE 1
+                        OUTPUT items TO POSTGRESQL "%1$s.replaced" MODE OVERWRITE
+                            MAP (id TO mapped_id) BATCH SIZE 2
+                        OUTPUT items TO POSTGRESQL "%1$s.upserted" MODE UPSERT KEY (id)
+                            CREATE IF NOT EXISTS BATCH SIZE 10000
+                        OUTPUT no_rows TO POSTGRESQL "%1$s.empty" CREATE IF NOT EXISTS BATCH SIZE 2
+                        """.formatted(schema));
+                sql.execute("CREATE TABLE " + schema + ".replaced (mapped_id bigint NOT NULL)");
+                for (String backend : BACKENDS) {
+                    sql.execute("INSERT INTO " + schema + ".replaced VALUES (99)");
+                    assertSuccess(cli("run", file, backend));
+                    for (String table : List.of("default_size", "appended", "upserted")) {
+                        assertDatabaseInts(sql, "SELECT id FROM " + schema + "." + table + " ORDER BY id", 1, 2, 3, 4, 5);
+                    }
+                    assertDatabaseInts(sql, "SELECT mapped_id FROM " + schema + ".replaced ORDER BY mapped_id", 1, 2, 3, 4, 5);
+                    assertDatabaseInts(sql, "SELECT id FROM " + schema + ".empty");
+                    assertNoLoadStages(sql);
+                    sql.execute("DROP TABLE " + schema + ".default_size, " + schema + ".appended, "
+                            + schema + ".upserted, " + schema + ".empty");
+                }
+            } finally {
+                sql.execute("DROP SCHEMA " + schema + " CASCADE");
+            }
+        }
+    }
+
+    @Test
+    void rollsBackConfiguredBatchesOnDestinationConstraintFailure() throws Exception {
+        String schema = "etl_test_" + UUID.randomUUID().toString().replace("-", "");
+        try (var connection = postgresConnection(); var sql = connection.createStatement()) {
+            sql.execute("CREATE SCHEMA " + schema);
+            try {
+                String target = schema + ".destination";
+                sql.execute("CREATE TABLE " + target + " (id integer CONSTRAINT excludes_five CHECK (id <> 5))");
+                sql.execute("INSERT INTO " + target + " VALUES (99)");
+                Files.writeString(temp.resolve("batch-failure.csv"), "id\n1\n2\n3\n4\n5\n");
+                var file = Files.writeString(temp.resolve("batch-failure.etl"), """
+                        PIPELINE LoadBatchFailure
+                        SOURCE items FROM CSV "batch-failure.csv" SCHEMA (id INTEGER) ON ERROR SKIP
+                        OUTPUT items TO POSTGRESQL "%s" MODE OVERWRITE BATCH SIZE 2
+                        """.formatted(target));
+                // Both full batches and the partial batch reach staging before the target CHECK runs.
+                for (String backend : BACKENDS) {
+                    var result = cli("run", file, backend);
+                    assertEquals(1, result.code(), result.log());
+                    assertTrue(result.log().contains("excludes_five"), result.log());
+                    assertTrue(result.log().contains("SQLSTATE 23514"), result.log());
+                    assertDatabaseInts(sql, "SELECT id FROM " + target, 99);
+                    assertNoLoadStages(sql);
+                }
+            } finally {
+                sql.execute("DROP SCHEMA " + schema + " CASCADE");
+            }
         }
     }
 

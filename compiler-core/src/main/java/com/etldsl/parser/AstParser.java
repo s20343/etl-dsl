@@ -124,7 +124,14 @@ public final class AstParser {
 
         @Override public Ast.Endpoint visitEndpoint(EtlDslParser.EndpointContext ctx) {
             var format = ctx.CSV() != null ? Ast.Format.CSV : Ast.Format.POSTGRESQL;
-            return new Ast.Endpoint(format, unquote(ctx.TEXT()), position(ctx));
+            var options = ctx.csvOption().stream().map(option -> {
+                var name = keyword(option.getStart().getText());
+                var arguments = name.equals("HEADER")
+                        ? List.of(option.TRUE() == null ? "false" : "true")
+                        : option.TEXT().stream().map(AstParser::unquote).toList();
+                return new Ast.CsvOption(name, arguments, position(option));
+            }).toList();
+            return new Ast.Endpoint(format, unquote(ctx.TEXT()), options, position(ctx));
         }
 
         @Override public Ast.Transform visitTransform(EtlDslParser.TransformContext ctx) {
@@ -134,9 +141,13 @@ public final class AstParser {
         @Override public Ast.Output visitOutput(EtlDslParser.OutputContext ctx) {
             var mapping = ctx.outputMapping() == null ? List.<Ast.Renaming>of()
                     : ctx.outputMapping().rename().stream().map(this::renaming).toList();
-            var mode = ctx.loadingMode() == null ? null : ctx.loadingMode().APPEND() != null ? "APPEND" : "OVERWRITE";
+            var mode = ctx.loadingMode() == null ? null
+                    : ctx.loadingMode().getChild(1).getText().toUpperCase(java.util.Locale.ROOT);
+            var keys = ctx.outputKey() == null ? List.<String>of()
+                    : ctx.outputKey().identifier().stream().map(node -> node.getText()).toList();
+            var batchSize = ctx.outputBatchSize() == null ? null : ctx.outputBatchSize().typeParameter().getText();
             return new Ast.Output(ctx.identifier().getText(), visitEndpoint(ctx.endpoint()),
-                    mapping, mode, position(ctx));
+                    mapping, mode, keys, ctx.createDestination() != null, batchSize, position(ctx));
         }
 
         @Override public Ast.Filter visitFilterOp(EtlDslParser.FilterOpContext ctx) {

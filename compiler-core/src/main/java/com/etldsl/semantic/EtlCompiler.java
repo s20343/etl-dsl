@@ -3,6 +3,7 @@ package com.etldsl.semantic;
 import com.etldsl.ast.Ast;
 import com.etldsl.diagnostics.CompilationException;
 import com.etldsl.diagnostics.Position;
+import com.etldsl.ir.CsvOptions;
 import com.etldsl.ir.Plan;
 import com.etldsl.parser.AstParser;
 import com.etldsl.types.Schema;
@@ -60,11 +61,28 @@ public final class EtlCompiler {
 
         private void output(Ast.Output output) {
             var input = dataset(output.dataset(), output.position());
-            var endpoint = endpoint(output.endpoint());
+            var endpoint = endpoint(output.endpoint(), false);
             if (output.mode() != null && endpoint.format() != Plan.Format.POSTGRESQL) {
                 throw error(output.position(), "OUTPUT MODE applies to PostgreSQL destinations.");
             }
-            if (!destinations.add(endpoint)) {
+            if (output.createIfMissing() && endpoint.format() != Plan.Format.POSTGRESQL) {
+                throw error(output.position(), "CREATE IF NOT EXISTS applies to PostgreSQL destinations.");
+            }
+            int batchSize = Plan.Output.DEFAULT_BATCH_SIZE;
+            if (output.batchSize() != null) {
+                if (endpoint.format() != Plan.Format.POSTGRESQL) {
+                    throw error(output.position(), "BATCH SIZE applies to PostgreSQL destinations.");
+                }
+                try {
+                    batchSize = Integer.parseInt(output.batchSize());
+                } catch (NumberFormatException failure) {
+                    throw error(output.position(), Plan.Output.batchSizeRequirement());
+                }
+                if (batchSize < 1 || batchSize > Plan.Output.MAX_BATCH_SIZE) {
+                    throw error(output.position(), Plan.Output.batchSizeRequirement());
+                }
+            }
+            if (!destinations.add(new Plan.Endpoint(endpoint.format(), endpoint.location()))) {
                 throw error(output.position(), "Duplicate output destination '" + endpoint.location() + "'.");
             }
             if (!output.mapping().isEmpty()) {
@@ -84,7 +102,21 @@ public final class EtlCompiler {
                 input = projection;
             }
             var mode = output.mode() == null ? Plan.LoadMode.APPEND : Plan.LoadMode.valueOf(output.mode());
-            outputs.add(new Plan.Output(input.name(), input.schema(), endpoint, mode, output.position()));
+            if (mode == Plan.LoadMode.UPSERT && output.keys().isEmpty()) {
+                throw error(output.position(), "MODE UPSERT requires KEY (destination_column, ...).");
+            }
+            if (mode != Plan.LoadMode.UPSERT && !output.keys().isEmpty()) {
+                throw error(output.position(), "OUTPUT KEY requires MODE UPSERT.");
+            }
+            var keys = new HashSet<String>();
+            for (var key : output.keys()) {
+                if (!input.schema().names().contains(key)) {
+                    throw error(output.position(), "UPSERT key '" + key + "' must name a mapped destination column.");
+                }
+                if (!keys.add(key)) throw error(output.position(), "Duplicate UPSERT key column '" + key + "'.");
+            }
+            outputs.add(new Plan.Output(input.name(), input.schema(), endpoint, mode, output.keys(),
+                    output.createIfMissing(), batchSize, output.position()));
         }
 
         private void define(String name, Position position, Plan.Dataset dataset) {
@@ -138,7 +170,7 @@ public final class EtlCompiler {
             return result;
         }
 
-        private Plan.Endpoint endpoint(Ast.Endpoint ast) {
+        private Plan.Endpoint endpoint(Ast.Endpoint ast, boolean source) {
             var location = ast.location();
             if (ast.format() == Ast.Format.POSTGRESQL) {
                 if (!location.matches("[A-Za-z_][A-Za-z_0-9]*(\\.[A-Za-z_][A-Za-z_0-9]*)?")) {
@@ -150,7 +182,37 @@ public final class EtlCompiler {
                     || location.contains("?") || location.contains("[") || location.contains("]")) {
                 throw error(ast.position(), "CSV location must be a nonempty local path without glob characters.");
             }
-            return new Plan.Endpoint(Plan.Format.valueOf(ast.format().name()), location);
+            return new Plan.Endpoint(Plan.Format.valueOf(ast.format().name()), location, csvOptions(ast, source));
+        }
+
+        private CsvOptions csvOptions(Ast.Endpoint endpoint, boolean source) {
+            if (endpoint.csvOptions().isEmpty()) return CsvOptions.DEFAULT;
+            var specified = new HashSet<String>();
+            String delimiter = CsvOptions.DEFAULT.delimiter();
+            boolean header = CsvOptions.DEFAULT.header();
+            String encoding = CsvOptions.DEFAULT.encoding();
+            List<String> nullValues = List.of();
+            for (var option : endpoint.csvOptions()) {
+                if (endpoint.format() != Ast.Format.CSV) {
+                    throw error(option.position(), "CSV options apply only to CSV endpoints.");
+                }
+                if (!specified.add(option.name())) throw error(option.position(), "Duplicate CSV " + option.name() + " option.");
+                switch (option.name()) {
+                    case "DELIMITER" -> delimiter = option.arguments().getFirst();
+                    case "HEADER" -> header = Boolean.parseBoolean(option.arguments().getFirst());
+                    case "ENCODING" -> encoding = option.arguments().getFirst();
+                    case "NULL" -> {
+                        if (!source) throw error(option.position(), "NULL VALUES applies only to CSV sources.");
+                        nullValues = option.arguments();
+                    }
+                    default -> throw new IllegalStateException("Unknown CSV option " + option.name());
+                }
+            }
+            try {
+                return new CsvOptions(delimiter, header, encoding, nullValues);
+            } catch (IllegalArgumentException invalid) {
+                throw error(endpoint.position(), invalid.getMessage());
+            }
         }
 
         private Plan.Source source(Ast.Source source) {
@@ -165,12 +227,15 @@ public final class EtlCompiler {
                     formats.put(field.name(), parseFormat(field.type(), field.format()));
                 }
             }
-            var endpoint = endpoint(source.endpoint());
+            var endpoint = endpoint(source.endpoint(), true);
             var errors = errorPolicy(source.errors());
             if (errors.recovers() && endpoint.format() != Plan.Format.CSV) {
                 throw error(source.errors().position(), "SOURCE ON ERROR SKIP or REJECT requires a CSV source.");
             }
             if (!source.infer()) return new Plan.Source(source.name(), schema(fields), endpoint, formats, errors, source.position());
+            if (endpoint.format() == Plan.Format.CSV && !endpoint.csv().header()) {
+                throw error(source.position(), "CSV HEADER FALSE requires an explicit SCHEMA.");
+            }
 
             var overrides = new LinkedHashMap<String, Type>();
             fields.forEach((name, field) -> overrides.put(name, field.type()));

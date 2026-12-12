@@ -14,7 +14,7 @@ import java.util.Map;
 public record ExecutionContext(Path sourceDirectory, Path artifactDirectory, PgSettings postgres) {
     public Schema inferSchema(Plan.Endpoint source, Map<String, Type> overrides) throws IOException {
         return switch (source.format()) {
-            case CSV -> CsvSchema.infer(csvPath(source), overrides);
+            case CSV -> CsvSchema.infer(csvPath(source), overrides, source.csv());
             case POSTGRESQL -> postgres.inferSchema(source.location(), overrides);
         };
     }
@@ -42,7 +42,11 @@ public record ExecutionContext(Path sourceDirectory, Path artifactDirectory, PgS
         for (var dataset : requiredDatasets(plan)) {
             if (dataset instanceof Plan.Source source && source.endpoint().format() == Plan.Format.CSV) {
                 var path = csvPath(source.endpoint());
-                if (execution) checkHeader(path, source.schema().names());
+                if (execution) {
+                    try (var records = new CsvRecords(path, source.schema().names(), source.endpoint().csv())) {
+                        // Validate the header before running either backend.
+                    }
+                }
                 inputs.add(path);
             }
         }
@@ -60,12 +64,6 @@ public record ExecutionContext(Path sourceDirectory, Path artifactDirectory, PgS
                 throw new IOException("CSV output must be a regular file path: " + path);
             }
             outputs.add(path);
-        }
-    }
-
-    private void checkHeader(Path path, List<String> expected) throws IOException {
-        try (var records = new CsvRecords(path, expected)) {
-            // Validate the header before running either backend.
         }
     }
 

@@ -15,14 +15,16 @@ public final class Ast {
     public sealed interface Statement permits Source, Transform, Output {
         Position position();
     }
-    public record Endpoint(Format format, String location, Position position) {}
+    public record Endpoint(Format format, String location, List<CsvOption> csvOptions, Position position) {}
+    public record CsvOption(String name, List<String> arguments, Position position) {}
     public record FormatClause(String text, Position position) {}
     public record Field(String name, Type type, FormatClause format, Position position) {}
     public record ErrorPolicy(String action, String rejected, String limit, boolean percent, Position position) {}
     public record Source(String name, Endpoint endpoint, boolean infer, List<Field> fields, ErrorPolicy errors, Position position)
             implements Statement {}
     public record Transform(String name, Operation operation, Position position) implements Statement {}
-    public record Output(String dataset, Endpoint endpoint, List<Renaming> mapping, String mode, Position position)
+    public record Output(String dataset, Endpoint endpoint, List<Renaming> mapping, String mode, List<String> keys,
+                         boolean createIfMissing, String batchSize, Position position)
             implements Statement {}
 
     public sealed interface Operation permits Filter, Validate, Select, MapColumns, Rename, Distinct, Deduplicate, Union,

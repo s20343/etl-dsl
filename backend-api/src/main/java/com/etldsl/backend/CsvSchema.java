@@ -1,5 +1,6 @@
 package com.etldsl.backend;
 
+import com.etldsl.ir.CsvOptions;
 import com.etldsl.types.Schema;
 import com.etldsl.types.Type;
 import com.etldsl.types.TypeValues;
@@ -27,8 +28,8 @@ final class CsvSchema {
 
     private CsvSchema() {}
 
-    static Schema infer(Path path, Map<String, Type> overrides) throws IOException {
-        try (var rows = new CsvRecords(path)) {
+    static Schema infer(Path path, Map<String, Type> overrides, CsvOptions options) throws IOException {
+        try (var rows = new CsvRecords(path, null, options)) {
             var names = rows.header();
             if (names.isEmpty()) throw new IOException("CSV has no header: " + path);
             var seen = new HashSet<String>();

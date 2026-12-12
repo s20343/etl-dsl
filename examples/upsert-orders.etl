@@ -1,0 +1,5 @@
+PIPELINE UpsertOrders
+SOURCE orders FROM CSV "../datasets/orders.csv"
+SCHEMA (order_id INTEGER, customer_id INTEGER, amount DECIMAL(12,2))
+OUTPUT orders TO POSTGRESQL "public.upsert_demo" MODE UPSERT KEY (order_id)
+    MAP (order_id TO order_id, customer_id TO buyer_id, amount TO amount)

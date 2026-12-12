@@ -16,9 +16,11 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Properties;
+import java.util.Set;
 import java.util.stream.Collectors;
 
 public final class PgSettings {
+    private static final Set<String> SYSTEM_COLUMNS = Set.of("ctid", "tableoid", "xmin", "cmin", "xmax", "cmax");
     private final Map<String, String> variables;
 
     private PgSettings(Map<String, String> variables) {
@@ -141,7 +143,17 @@ public final class PgSettings {
 
     public record Checks(Bounds bounds, boolean notNull, boolean smallInt) {}
 
-    record OutputMapping(List<Schema.Field> fields, Map<String, Checks> checks) {}
+    private record KeyStorage(String sqlType, long collation) {}
+
+    record OutputMapping(long relation, List<Schema.Field> fields, Map<String, Checks> checks,
+                         Map<String, KeyStorage> keyStorage) {
+        boolean missing() { return relation == 0; }
+
+        boolean accepts(OutputMapping actual) {
+            return !actual.missing() && (missing() || relation == actual.relation)
+                    && fields.equals(actual.fields) && checks.equals(actual.checks) && keyStorage.equals(actual.keyStorage);
+        }
+    }
 
     public static String destinationLabel(Plan.Output output) {
         return "PostgreSQL destination '" + output.endpoint().location() + "' (" + output.mode() + ")";
@@ -229,7 +241,8 @@ public final class PgSettings {
         var projection = new Plan.Projection("$destination" + outputNumber, new Schema(mapping.fields()),
                 output.dataset(), selections, output.position());
         datasets.add(projection);
-        return new Plan.Output(projection.name(), projection.schema(), output.endpoint(), output.mode(), output.position());
+        return new Plan.Output(projection.name(), projection.schema(), output.endpoint(), output.mode(), output.keys(),
+                output.createIfMissing(), output.batchSize(), output.position());
     }
 
     OutputMapping outputMapping(Connection connection, Plan.Output output) throws SQLException {
@@ -242,6 +255,12 @@ public final class PgSettings {
 
     private OutputMapping readOutputMapping(Connection connection, Plan.Output output) throws SQLException {
         var table = output.endpoint().location();
+        long relation = relationOid(connection, table);
+        if (relation == 0) {
+            if (output.createIfMissing()) return proposedMapping(connection, output);
+            throw new SQLException("PostgreSQL destination table does not exist: " + table
+                    + ". Specify CREATE IF NOT EXISTS to opt in to creation.");
+        }
         var columns = columns(connection, table);
         var definitions = destinationColumns(connection, table);
         var checks = new LinkedHashMap<String, Checks>();
@@ -254,8 +273,9 @@ public final class PgSettings {
                         + ". Check the output names or supply OUTPUT MAP.");
             }
             if (definition.generated() || definition.alwaysIdentity()) {
-                throw new SQLException("PostgreSQL column '" + field.name() + "' in " + table
-                        + " is generated and must be omitted from the output mapping.");
+                var kind = definition.alwaysIdentity() ? "a GENERATED ALWAYS identity column" : "a generated expression column";
+                throw new SQLException("PostgreSQL column '" + field.name() + "' in " + table + " is " + kind
+                        + " and must be omitted from the output mapping.");
             }
             var type = destinationType(field.type(), column, definition);
             if (type == null) {
@@ -269,10 +289,163 @@ public final class PgSettings {
         }
         for (var entry : definitions.entrySet()) {
             if (entry.getValue().required() && !checks.containsKey(entry.getKey())) {
-                throw new SQLException("Required PostgreSQL column '" + entry.getKey() + "' in " + table + " must be mapped.");
+                throw new SQLException("Required PostgreSQL column '" + entry.getKey() + "' in " + table
+                        + " must be mapped because it is NOT NULL and has no default, identity, or generation expression.");
             }
         }
-        return new OutputMapping(List.copyOf(fields), Map.copyOf(checks));
+        if (output.mode() == Plan.LoadMode.UPSERT) checkConflictKeys(connection, output);
+        return new OutputMapping(relation, List.copyOf(fields), Map.copyOf(checks), readKeyStorage(connection, relation, output));
+    }
+
+    long relationOid(Connection connection, String table) throws SQLException {
+        var names = table.split("\\.", 2);
+        try (var query = connection.prepareStatement("""
+                SELECT c.oid::bigint FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+                WHERE n.nspname = ? AND c.relname = ?
+                """)) {
+            query.setString(1, names[0]);
+            query.setString(2, names[1]);
+            try (var rows = query.executeQuery()) {
+                return rows.next() ? rows.getLong(1) : 0;
+            }
+        }
+    }
+
+    private OutputMapping proposedMapping(Connection connection, Plan.Output output) throws SQLException {
+        var names = output.endpoint().location().split("\\.", 2);
+        int maxIdentifierLength;
+        int maxIndexKeys;
+        long defaultCollation;
+        try (var query = connection.prepareStatement("""
+                SELECT has_schema_privilege(oid, 'USAGE') AND has_schema_privilege(oid, 'CREATE'),
+                    current_setting('max_identifier_length')::int, current_setting('max_index_keys')::int,
+                    'pg_catalog."default"'::regcollation::oid::bigint
+                FROM pg_namespace WHERE nspname = ?
+                """)) {
+            query.setString(1, names[0]);
+            try (var rows = query.executeQuery()) {
+                if (!rows.next()) throw new SQLException("Destination schema '" + names[0] + "' does not exist.");
+                if (!rows.getBoolean(1)) {
+                    throw new SQLException("Creating the destination requires USAGE and CREATE on schema '" + names[0] + "'.");
+                }
+                maxIdentifierLength = rows.getInt(2);
+                maxIndexKeys = rows.getInt(3);
+                defaultCollation = rows.getLong(4);
+            }
+        }
+        checkIdentifierLength(names[1], maxIdentifierLength);
+        if (output.schema().fields().size() > 1600) throw new SQLException("PostgreSQL supports at most 1600 table columns.");
+        if (output.keys().size() > maxIndexKeys) {
+            throw new SQLException("PostgreSQL supports at most " + maxIndexKeys + " columns in a primary key.");
+        }
+        var checks = new LinkedHashMap<String, Checks>();
+        var keyStorage = new LinkedHashMap<String, KeyStorage>();
+        for (var field : output.schema().fields()) {
+            checkIdentifierLength(field.name(), maxIdentifierLength);
+            if (SYSTEM_COLUMNS.contains(field.name())) {
+                throw new SQLException("Column '" + field.name() + "' is reserved for PostgreSQL system use.");
+            }
+            var type = field.type();
+            if (type.isString() && type.length() > 10_485_760) {
+                throw new SQLException("Column '" + field.name() + "' exceeds PostgreSQL's maximum VARCHAR length of 10485760.");
+            }
+            boolean key = output.keys().contains(field.name());
+            var bounds = switch (type.kind()) {
+                case STRING -> type.length() == 0 ? null : new Bounds(type.length(), 0);
+                case DECIMAL -> new Bounds(type.precision(), type.scale());
+                default -> null;
+            };
+            checks.put(field.name(), new Checks(bounds, key, false));
+            if (key) keyStorage.put(field.name(), new KeyStorage(columnSqlType(type), type.isString() ? defaultCollation : 0));
+        }
+        return new OutputMapping(0, output.schema().fields(), Map.copyOf(checks), Map.copyOf(keyStorage));
+    }
+
+    private void checkIdentifierLength(String identifier, int limit) throws SQLException {
+        // DSL endpoints and field names are ASCII identifiers.
+        if (identifier.length() > limit) {
+            throw new SQLException("PostgreSQL identifier '" + identifier + "' exceeds " + limit + " bytes.");
+        }
+    }
+
+    private Map<String, KeyStorage> readKeyStorage(Connection connection, long relation, Plan.Output output) throws SQLException {
+        if (!output.createIfMissing() || output.keys().isEmpty()) return Map.of();
+        var keyStorage = new LinkedHashMap<String, KeyStorage>();
+        try (var query = connection.prepareStatement("""
+                SELECT attname, format_type(atttypid, atttypmod), attcollation::bigint
+                FROM pg_attribute WHERE attrelid = ?::oid AND attnum > 0 AND NOT attisdropped
+                """)) {
+            query.setLong(1, relation);
+            try (var rows = query.executeQuery()) {
+                while (rows.next()) {
+                    var name = rows.getString(1);
+                    if (output.keys().contains(name)) keyStorage.put(name, new KeyStorage(rows.getString(2), rows.getLong(3)));
+                }
+            }
+        }
+        return Map.copyOf(keyStorage);
+    }
+
+    static String columnSqlType(Type type) {
+        return switch (type.kind()) {
+            case STRING -> type.length() == 0 ? "text" : "character varying(" + type.length() + ")";
+            case INTEGER -> "integer";
+            case LONG -> "bigint";
+            case DECIMAL -> "numeric(" + type.precision() + "," + type.scale() + ")";
+            case BOOLEAN -> "boolean";
+            case DATE -> "date";
+            case TIMESTAMP -> "timestamp(6) without time zone";
+        };
+    }
+
+    static String columnDefinitions(Schema schema) {
+        return schema.fields().stream().map(field -> quote(field.name()) + " " + columnSqlType(field.type()))
+                .collect(Collectors.joining(", "));
+    }
+
+    static String createDestinationSql(Plan.Output output) {
+        var key = output.keys().isEmpty() ? "" : ", PRIMARY KEY ("
+                + output.keys().stream().map(PgSettings::quote).collect(Collectors.joining(", ")) + ")";
+        return "CREATE TABLE " + quotedTable(output.endpoint().location()) + " (" + columnDefinitions(output.schema()) + key + ")";
+    }
+
+    private void checkConflictKeys(Connection connection, Plan.Output output) throws SQLException {
+        // PostgreSQL infers all full unique indexes on the same unordered key set.
+        // INCLUDE columns are payload and do not participate in conflict matching.
+        try (var query = connection.prepareStatement("""
+                SELECT i.indimmediate, am.amname = 'btree'
+                    AND bool_and(opc.opcdefault AND a.attcollation = i.indcollation[(k.ord - 1)::int])
+                FROM pg_index i
+                JOIN pg_class x ON x.oid = i.indexrelid
+                JOIN pg_am am ON am.oid = x.relam
+                CROSS JOIN LATERAL unnest(i.indkey) WITH ORDINALITY AS k(attnum, ord)
+                JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = k.attnum
+                JOIN pg_opclass opc ON opc.oid = i.indclass[(k.ord - 1)::int]
+                WHERE i.indrelid = to_regclass(?) AND i.indisunique AND i.indisvalid
+                    AND i.indpred IS NULL AND i.indexprs IS NULL AND k.ord <= i.indnkeyatts
+                GROUP BY i.indexrelid, i.indimmediate, am.amname
+                HAVING array_agg(a.attname::text ORDER BY a.attname::text COLLATE "C") = ?
+                """)) {
+            query.setString(1, quotedTable(output.endpoint().location()));
+            var keys = connection.createArrayOf("text", output.keys().stream().sorted().toArray(String[]::new));
+            try {
+                query.setArray(2, keys);
+                try (var indexes = query.executeQuery()) {
+                    if (!indexes.next()) {
+                        throw new SQLException("UPSERT KEY " + output.keys()
+                                + " requires a primary key or a full unique index on exactly those columns.");
+                    }
+                    do {
+                        if (!indexes.getBoolean(1) || !indexes.getBoolean(2)) {
+                            throw new SQLException("UPSERT KEY " + output.keys()
+                                    + " requires immediate B-tree uniqueness with default operator classes and column collations.");
+                        }
+                    } while (indexes.next());
+                }
+            } finally {
+                keys.free();
+            }
+        }
     }
 
     private Type destinationType(Type source, Column column, DestinationColumn definition) {

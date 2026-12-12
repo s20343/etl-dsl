@@ -1,6 +1,6 @@
 # ETL DSL implementation progress
 
-Updated 11 December 2026.
+Updated 12 December 2026.
 
 ## Milestones
 
@@ -202,6 +202,46 @@ Standalone Hop 2.20.0 verified APPEND, OVERWRITE, empty OVERWRITE, a header-only
 The first full run passed 43 of 44 integration tests. The remaining assertion checked that mapped column names appear in the Hop export. The native Select Values step now exposes the destination names. The focused PostgreSQL rerun verified both the export and the mapped rows on both backends.
 
 Final `mvn verify` with `ETL_VERIFY_PG=1` passed on 11 December 2026 in 22 minutes 7 seconds. All 69 tests passed, including 23 compiler tests, two backend smoke tests, and 44 integration tests, with zero failures, errors, or skips. This includes rollback after suppressed INSERT and DELETE operations and rechecking the native mapping export. The temporary PostgreSQL 17.7 server stopped after verification.
+
+## Milestone 5 Batch 2 PostgreSQL UPSERT
+
+The typed output plan carries mapped destination keys. The shared PostgreSQL loader checks the live unique indexes, stages rows with the destination types and collations, and rejects NULL or duplicate keys before publication. INSERT ON CONFLICT updates mapped non-key columns or leaves an existing key-only row alone.
+
+The focused PostgreSQL-enabled verification passed on 11 December 2026 in 3 minutes 3 seconds. It ran 24 compiler tests, two backend smoke tests, and six integration tests with zero failures, errors, or skips. The selected integration tests covered UPSERT and the existing APPEND, OVERWRITE, mapping, and transactional rollback paths.
+
+Standalone Hop 2.20.0 ran the exported `UpsertOrders.hpl` twice, keeping the six expected rows and preserving omitted notes. An exported pipeline with a CHECK violation exited with code 1, preserved all six rows, and left no staging table.
+
+Final `mvn clean verify` with `ETL_VERIFY_PG=1` passed on 11 December 2026 in 16 minutes 47 seconds. All 73 tests passed, including 24 compiler tests, two backend smoke tests, and 47 integration tests, with zero failures, errors, or skips. The temporary PostgreSQL 17.7 server stopped after verification.
+
+## Milestone 5 Batch 3A destination management and constraints
+
+The output plan carries an opt-in creation flag. The shared PostgreSQL loader plans a missing table without issuing DDL, stages rows with the proposed types, and creates the table when publishing the completed input under the destination lock. Creation and loading share one transaction. Validation distinguishes generated expressions, identity columns, NOT NULL requirements, and existing UPSERT uniqueness checks. PostgreSQL remains the authority for data-dependent constraints and supplies SQLSTATE diagnostics.
+
+The first focused PostgreSQL-enabled run passed on 12 December 2026 in 3 minutes 47 seconds. It included 25 compiler tests, two backend smoke tests, and nine integration tests with zero failures, errors, or skips. The selected tests covered all loading modes, schema and object preservation, rollback of table creation, read-only validation, and two concurrent loaders reaching the same missing table.
+
+The focused schema rerun passed the mixed-case mapping and proposed-schema checks. Standalone Hop 2.20.0 validated the proposed output without creating it, then created the table with the expected numeric type and primary key and loaded the five order IDs twice. A second export hit a PostgreSQL index-size violation during INSERT, reported SQLSTATE 54000, and left both the destination and staging table absent.
+
+Final `mvn clean verify` with `ETL_VERIFY_PG=1` passed on 12 December 2026 in 17 minutes 52 seconds. All 78 tests passed, including 25 compiler tests, two backend smoke tests, and 51 integration tests, with zero failures, errors, or skips. The temporary PostgreSQL 17.7 server stopped after verification.
+
+## Milestone 5 Batch 3B configurable PostgreSQL batch loading
+
+LOAD-07 carries the effective `BATCH SIZE` through the typed output plan, PostgreSQL mapping, and native Hop export. The shared JDBC loader submits groups to the existing temporary staging table and flushes the final partial group. The default is 512 rows and the supported range is 1 to 10,000. Publication still commits once per destination, including table creation and the final write. `examples/batch-orders.etl` demonstrates a five-row UPSERT with a batch size of two.
+
+The focused PostgreSQL 17.7 run passed on 12 December 2026 in 2 minutes 53 seconds. It included 26 compiler tests, two backend smoke tests, and seven integration tests, with zero failures, errors, or skips. Both backends passed the default, one-row, multi-batch, oversized, and empty-input cases and preserved the original row after an overwrite failed its PostgreSQL CHECK constraint. The focused run also covered existing mapping, loading modes, table creation, and transaction rollback.
+
+Standalone Hop 2.20.0 ran the exported `BatchOrders.hpl` twice, keeping the five expected orders. JDBC traces showed groups of two, two, and one with one commit per run. A separate export failed its destination CHECK after submitting the same groups, rolled back, and preserved the existing row.
+
+Final `mvn clean verify` with `ETL_VERIFY_PG=1` passed on 12 December 2026 in 18 minutes 10 seconds. All 81 tests passed, including 26 compiler tests, two backend smoke tests, and 53 integration tests, with zero failures, errors, or skips. The disposable PostgreSQL 17.7 server stopped after verification. This completes the seven planned Milestone 5 tasks.
+
+## Milestone 6 Batch 1 flexible CSV configuration
+
+SRC-01 carries validated delimiter, header, and Java charset options on the CSV endpoint. Inference and execution share Commons CSV. Both sinks use the staged CSV writer for encoding and atomic publication. SRC-02 recognizes exact, unquoted NULL markers before inference and conversion while keeping the original decoded fields for source conversion rejections. Native Hop exports contain the same options.
+
+The focused runs passed 27 compiler tests, two backend smoke tests, and all eight selected integration cases across the runs. Coverage included both new options, localized conversions, existing inference and NULL behavior, data quality and rejection records, and preservation of destination files after late input and output failures. The legacy-encoding assertions use Java charset decoders to check the actual file bytes.
+
+Standalone Hop 2.20.0 ran the exported `FlexibleCsv.hpl`. The headerless Windows-1250 TSV matched Spark byte-for-byte, and Hop and Spark produced identical UTF-8 round trips. The fixture preserved the quoted NULL marker and the empty name. A separate export rejected an unencodable US-ASCII value and retained the previous output bytes.
+
+Final `mvn clean verify` with `ETL_VERIFY_PG=1` passed on 12 December 2026 in 19 minutes 58 seconds. All 86 tests passed, including 27 compiler tests, two backend smoke tests, and 57 integration tests, with zero failures, errors, or skips. The disposable PostgreSQL 17.7 server stopped after verification.
 
 ## Supported operations
 

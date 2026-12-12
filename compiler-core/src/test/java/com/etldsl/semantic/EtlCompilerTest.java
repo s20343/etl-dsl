@@ -3,6 +3,7 @@ package com.etldsl.semantic;
 import static org.junit.jupiter.api.Assertions.*;
 
 import com.etldsl.diagnostics.CompilationException;
+import com.etldsl.ir.CsvOptions;
 import com.etldsl.ir.Plan;
 import com.etldsl.types.Schema;
 import com.etldsl.types.TextFormat;
@@ -29,8 +30,119 @@ class EtlCompilerTest {
         assertEquals(List.of("record_id", "total"), plan.outputs().getLast().schema().names());
         assertInvalid("OUTPUT input TO CSV \"out.csv\" MODE APPEND\n", "MODE applies to PostgreSQL");
         assertInvalid("OUTPUT input TO CSV \"out.csv\" MODE OVERWRITE\n", "MODE applies to PostgreSQL");
-        assertInvalid("OUTPUT input TO POSTGRESQL \"target\" MODE UPSERT\n", "Syntax error");
+        assertInvalid("OUTPUT input TO POSTGRESQL \"target\" MODE UPSERT\n", "requires KEY");
         assertInvalid("OUTPUT input TO POSTGRESQL \"target\" MODE APPEND MODE OVERWRITE\n", "Syntax error");
+    }
+
+    @Test
+    void upsertRequiresDistinctMappedDestinationKeys() {
+        var output = compiler.compile(source + """
+                OUTPUT input TO POSTGRESQL "result" MODE upsert KEY (record_id, region)
+                    MAP (id TO record_id, country TO region, amount TO total)
+                """).outputs().getFirst();
+        assertEquals(Plan.LoadMode.UPSERT, output.mode());
+        assertEquals(List.of("record_id", "region"), output.keys());
+        assertEquals(List.of("record_id", "region", "total"), output.schema().names());
+        assertInvalid("OUTPUT input TO POSTGRESQL \"result\" MODE UPSERT KEY (id) MAP (id TO alias)\n", "mapped destination column");
+        assertInvalid("OUTPUT input TO POSTGRESQL \"result\" MODE UPSERT KEY (id, id)\n", "Duplicate UPSERT key");
+        assertInvalid("OUTPUT input TO POSTGRESQL \"result\" MODE UPSERT KEY ()\n", "Syntax error");
+        assertInvalid("OUTPUT input TO POSTGRESQL \"result\" MODE APPEND KEY (id)\n", "requires MODE UPSERT");
+        assertInvalid("OUTPUT input TO POSTGRESQL \"result\" MODE OVERWRITE KEY (id)\n", "requires MODE UPSERT");
+        assertInvalid("OUTPUT input TO POSTGRESQL \"result\" KEY (id)\n", "requires MODE UPSERT");
+        assertInvalid("OUTPUT input TO CSV \"result.csv\" MODE UPSERT KEY (id)\n", "MODE applies to PostgreSQL");
+    }
+
+    @Test
+    void createsPostgresOnlyByExplicitRequest() {
+        var outputs = compiler.compile(source + """
+                OUTPUT input TO POSTGRESQL "plain"
+                OUTPUT input TO POSTGRESQL "history" CREATE IF NOT EXISTS
+                OUTPUT input TO POSTGRESQL "current" MODE UPSERT KEY (record_id)
+                    MAP (id TO record_id, amount TO total) CREATE IF NOT EXISTS
+                """).outputs();
+        assertFalse(outputs.getFirst().createIfMissing());
+        assertTrue(outputs.get(1).createIfMissing());
+        assertEquals(Plan.LoadMode.APPEND, outputs.get(1).mode());
+        assertTrue(outputs.getLast().createIfMissing());
+        assertEquals(List.of("record_id"), outputs.getLast().keys());
+        assertInvalid("OUTPUT input TO CSV \"out.csv\" CREATE IF NOT EXISTS\n", "applies to PostgreSQL");
+        assertInvalid("OUTPUT input TO POSTGRESQL \"out\" CREATE\n", "Syntax error");
+    }
+
+    @Test
+    void validatesPostgresBatchSizesAndRetainsTheDefault() {
+        var outputs = compiler.compile(source + """
+                OUTPUT input TO POSTGRESQL "plain"
+                OUTPUT input TO POSTGRESQL "one_at_a_time" BATCH SIZE 1
+                OUTPUT input TO POSTGRESQL "current" MODE UPSERT KEY (record_id)
+                    MAP (id TO record_id) CREATE IF NOT EXISTS batch size 10000
+                """).outputs();
+        assertEquals(List.of(512, 1, 10000), outputs.stream().map(Plan.Output::batchSize).toList());
+        assertTrue(outputs.getLast().createIfMissing());
+        assertEquals(List.of("record_id"), outputs.getLast().keys());
+
+        assertEquals(2, compiler.compile("""
+                PIPELINE batch
+                SOURCE size FROM CSV "input.csv" SCHEMA (batch INTEGER, size STRING)
+                OUTPUT size TO POSTGRESQL "result" MAP (batch TO size) BATCH SIZE 2
+                """).outputs().getFirst().batchSize());
+
+        for (String invalid : List.of("0", "-1", "1.5", "1.0", "10001", "99999999999999")) {
+            assertInvalid("OUTPUT input TO POSTGRESQL \"out\" BATCH SIZE " + invalid + "\n",
+                    "BATCH SIZE must be an integer from 1 to 10000");
+        }
+        assertInvalid("OUTPUT input TO POSTGRESQL \"out\" BATCH SIZE large\n", "Syntax error");
+        assertInvalid("OUTPUT input TO POSTGRESQL \"out\" BATCH SIZE 1 BATCH SIZE 2\n", "Syntax error");
+        assertInvalid("OUTPUT input TO CSV \"out.csv\" BATCH SIZE 2\n", "BATCH SIZE applies to PostgreSQL");
+    }
+
+    @Test
+    void compilesCsvOptionsAndRejectsAmbiguousConfigurations() {
+        var plan = compiler.compile("""
+                PIPELINE header
+                SOURCE delimiter FROM CSV "data.csv"
+                    ENCODING "CP1250" HEADER FALSE DELIMITER "\\t" NULL VALUES ("N/A", "NULL")
+                    SCHEMA (encoding STRING, values INTEGER)
+                OUTPUT delimiter TO CSV "custom.csv" DELIMITER "🧪" HEADER FALSE
+                OUTPUT delimiter TO CSV "default.csv"
+                """);
+        var input = (Plan.Source) plan.datasets().getFirst();
+        assertEquals(new CsvOptions("\t", false, "windows-1250", List.of("N/A", "NULL")), input.endpoint().csv());
+        assertEquals(new CsvOptions("🧪", false, "UTF-8", List.of()), plan.outputs().getFirst().endpoint().csv());
+        assertEquals(CsvOptions.DEFAULT, plan.outputs().getLast().endpoint().csv());
+
+        assertInvalid("OUTPUT input TO CSV \"out.csv\" DELIMITER \"\"\n", "CSV DELIMITER must be one character");
+        assertInvalid("OUTPUT input TO CSV \"out.csv\" DELIMITER \";;\"\n", "CSV DELIMITER must be one character");
+        assertInvalid("OUTPUT input TO CSV \"out.csv\" DELIMITER \"\\n\"\n", "CSV DELIMITER must be one character");
+        assertInvalid("OUTPUT input TO CSV \"out.csv\" DELIMITER \"\\\"\"\n", "CSV DELIMITER must be one character");
+        assertInvalid("OUTPUT input TO CSV \"out.csv\" ENCODING \"invalid-charset\"\n", "Unsupported CSV ENCODING");
+        assertInvalid("OUTPUT input TO CSV \"out.csv\" ENCODING \"US-ASCII\" DELIMITER \"é\"\n", "must support CSV punctuation");
+        assertInvalid("OUTPUT input TO CSV \"out.csv\" HEADER TRUE HEADER FALSE\n", "Duplicate CSV HEADER");
+        assertInvalid("OUTPUT input TO POSTGRESQL \"target\" HEADER FALSE\n", "only to CSV endpoints");
+        assertInvalid("OUTPUT input TO CSV \"out.csv\" NULL VALUES (\"n/a\")\n", "only to CSV sources");
+        assertInvalid("OUTPUT input TO CSV \"out.csv\" HEADER FALSE\nOUTPUT input TO CSV \"out.csv\"\n",
+                "Duplicate output destination");
+
+        var noHeader = assertThrows(CompilationException.class, () -> compiler.compile("""
+                PIPELINE NoHeader
+                SOURCE input FROM CSV "data.csv" HEADER FALSE SCHEMA INFER OVERRIDE (id INTEGER)
+                OUTPUT input TO CSV "out.csv"
+                """));
+        assertTrue(noHeader.getMessage().contains("HEADER FALSE requires an explicit SCHEMA"), noHeader.getMessage());
+        for (String invalid : List.of("\"\"", "\"   \"", "\"a;b\"", "\"a\\nb\"", "\"a\\\"b\"")) {
+            var failure = assertThrows(CompilationException.class, () -> compiler.compile("""
+                    PIPELINE InvalidMarker
+                    SOURCE input FROM CSV "data.csv" DELIMITER ";" NULL VALUES (%s) SCHEMA (id INTEGER)
+                    OUTPUT input TO CSV "out.csv"
+                    """.formatted(invalid)));
+            assertTrue(failure.getMessage().contains("one unquoted field"), failure.getMessage());
+        }
+        var duplicate = assertThrows(CompilationException.class, () -> compiler.compile("""
+                PIPELINE DuplicateMarker
+                SOURCE input FROM CSV "data.csv" NULL VALUES ("N/A", "N/A") SCHEMA (id INTEGER)
+                OUTPUT input TO CSV "out.csv"
+                """));
+        assertTrue(duplicate.getMessage().contains("Duplicate CSV NULL VALUES marker"), duplicate.getMessage());
     }
 
     @Test

@@ -5,7 +5,8 @@ options { caseInsensitive = true; }
 program: PIPELINE identifier ';'? (source | transform | output)+ EOF;
 source: SOURCE identifier FROM endpoint SCHEMA
     ('(' field (',' field)* ')' | INFER (OVERRIDE '(' field (',' field)* ')')?) errorPolicy? ';'?;
-endpoint: (CSV | POSTGRESQL) TEXT;
+endpoint: (CSV | POSTGRESQL) TEXT csvOption*;
+csvOption: DELIMITER TEXT | HEADER (TRUE | FALSE) | ENCODING TEXT | NULL VALUES '(' TEXT (',' TEXT)* ')';
 field: identifier type textFormat?;
 textFormat: FORMAT TEXT;
 type: STRING ('(' typeParameter ')')? | INTEGER | LONG | DECIMAL ('(' typeParameter ',' typeParameter ')')?
@@ -42,9 +43,14 @@ lookupPolicy
     | ON DUPLICATE (FAIL | FIRST BY identifier direction=(ASC | DESC)?) # duplicatePolicy
     ;
 aggregate: (SUM | COUNT | AVG | MIN | MAX) '(' (column | '*') ')' AS identifier;
-output: OUTPUT identifier TO endpoint (loadingMode outputMapping? | outputMapping loadingMode?)? ';'?;
-loadingMode: MODE (APPEND | OVERWRITE);
+output: OUTPUT identifier TO endpoint
+    (loadingMode (outputKey outputMapping? | outputMapping outputKey?)? | outputMapping loadingMode? outputKey? | outputKey)?
+    createDestination? outputBatchSize? ';'?;
+createDestination: CREATE IF NOT EXISTS;
+outputBatchSize: BATCH SIZE typeParameter;
+loadingMode: MODE (APPEND | OVERWRITE | UPSERT);
 outputMapping: MAP '(' rename (',' rename)* ')';
+outputKey: KEY '(' identifier (',' identifier)* ')';
 
 expr: orExpr;
 orExpr: andExpr (OR andExpr)*;
@@ -78,7 +84,8 @@ identifier: ID | DATE | TIMESTAMP | FORMAT | TRUNCATE | INFER | OVERRIDE
     | LEFT | OUTER | LOOKUP | RETURN | UNMATCHED | DUPLICATE | KEEP | DROP | FAIL | FIRST | ASC | DESC
     | DEDUPLICATE | ORDER | UNION | ALL | SORT | LIMIT | MIN | MAX | ABS | ROUND | FLOOR | CEIL
     | VALIDATE | RULE | CHECK | MESSAGE | REQUIRED | UNIQUE | ERROR | SKIP_KW | REJECT
-    | QUALITY | CATEGORY | ERRORS | PERCENT | PROFILE | MODE | APPEND | OVERWRITE
+    | QUALITY | CATEGORY | ERRORS | PERCENT | PROFILE | MODE | APPEND | OVERWRITE | UPSERT | KEY | CREATE | IF | EXISTS
+    | BATCH | SIZE | DELIMITER | HEADER | ENCODING | VALUES
     | YEAR | MONTH | DAY | HOUR | MINUTE | SECOND | DATE_ADD | DATE_SUB | DATE_DIFF
     | TIMESTAMP_ADD | TIMESTAMP_SUB | TIMESTAMP_DIFF;
 
@@ -88,6 +95,10 @@ FROM: 'FROM';
 SCHEMA: 'SCHEMA';
 CSV: 'CSV';
 POSTGRESQL: 'POSTGRESQL';
+DELIMITER: 'DELIMITER';
+HEADER: 'HEADER';
+ENCODING: 'ENCODING';
+VALUES: 'VALUES';
 STRING: 'STRING';
 INTEGER: 'INTEGER';
 LONG: 'LONG';
@@ -169,6 +180,13 @@ OUTPUT: 'OUTPUT';
 MODE: 'MODE';
 APPEND: 'APPEND';
 OVERWRITE: 'OVERWRITE';
+UPSERT: 'UPSERT';
+KEY: 'KEY';
+CREATE: 'CREATE';
+IF: 'IF';
+EXISTS: 'EXISTS';
+BATCH: 'BATCH';
+SIZE: 'SIZE';
 OR: 'OR';
 AND: 'AND';
 NOT: 'NOT';

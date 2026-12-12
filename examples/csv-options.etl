@@ -1,0 +1,7 @@
+PIPELINE FlexibleCsv
+SOURCE orders FROM CSV "../datasets/csv-options.csv"
+    DELIMITER ";" HEADER TRUE ENCODING "UTF-8" NULL VALUES ("NULL", "N/A")
+    SCHEMA (id INTEGER, name STRING, amount DECIMAL(12,2) FORMAT "de-DE", posted DATE FORMAT "dd/MM/yyyy")
+TRANSFORM ordered AS SORT orders BY id
+OUTPUT ordered TO CSV "../output/csv-options.tsv"
+    DELIMITER "\t" HEADER FALSE ENCODING "windows-1250"

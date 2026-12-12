@@ -46,6 +46,44 @@ The example writes to `public.sales_report` and reads it back into `public.sales
 
 Connection properties come from `ETL_PG_HOST`, `ETL_PG_PORT`, `ETL_PG_DATABASE`, `ETL_PG_USER`, and `ETL_PG_PASSWORD`. The defaults are `127.0.0.1`, `5433`, `etl`, and `etl` for the first four values. PostgreSQL execution requires a password value. PostgreSQL sources with explicit schemas must have columns compatible with the declared types. Supported SQL types include `text`, `varchar(n)`, `smallint`, `integer`, `bigint`, `numeric(p,s)`, `boolean`, `date`, and `timestamp without time zone`.
 
+## Configuring CSV files
+
+```text
+SOURCE orders FROM CSV "orders.csv"
+    DELIMITER ";" HEADER TRUE ENCODING "windows-1250"
+    NULL VALUES ("N/A", "NULL")
+    SCHEMA (id INTEGER, name STRING, amount DECIMAL(12,2))
+OUTPUT orders TO CSV "orders.tsv" DELIMITER "\t" HEADER FALSE ENCODING "UTF-8"
+```
+
+Place CSV options after the file path. Each option can appear once and the options can appear in any order.
+
+| Option | Default | Behavior |
+| --- | --- | --- |
+| `DELIMITER` | Comma | Accepts one Unicode character. Tab is written as `"\t"`. Quotes, BOM characters, and other control characters are reserved. Fields may contain quoted delimiters, doubled quotes, and embedded line breaks. |
+| `HEADER` | `TRUE` | Header names must match the declared schema in order and case. With `FALSE`, input columns are assigned by position, including the first record, and an explicit schema is required. Each data record must match the schema width. Empty output contains just the header with `TRUE` and is a zero-byte file with `FALSE`. |
+| `ENCODING` | `"UTF-8"` | Uses a Java charset name or alias, including `windows-1250`, `windows-1252`, and `ISO-8859-1`. Malformed input and unencodable output fail the pipeline. The selected charset handles any BOM it recognizes, and the reader discards an initial decoded U+FEFF. The writer emits a BOM only if the selected Java encoder emits one, as UTF-16 does for a nonempty file. |
+| `NULL VALUES` | No textual markers | Available on CSV sources. An unquoted field that exactly matches a marker becomes NULL before inference or conversion. Matching is case-sensitive and includes any spaces. Quoting preserves the marker as text. |
+
+Use distinct, nonblank markers that can be encoded as single unquoted fields with the selected delimiter and charset. Bare empty fields still become NULL, `""` stays an empty string, and whitespace-only text stays text. Rejected rows from source conversion retain the decoded marker spelling. Malformed files and encoding failures are fatal under all row error policies. A failed CSV output preserves the previous destination file through atomic publication.
+
+The examples read semicolon-delimited UTF-8 data with localized amounts, then write headerless Windows-1250 TSV. Run the following from the repository root.
+
+```powershell
+.\etl.ps1 validate examples/csv-options.etl
+.\etl.ps1 run examples/csv-options.etl --backend hop
+.\etl.ps1 run examples/csv-options-roundtrip.etl --backend spark
+Get-Content output/csv-options-roundtrip.csv -Encoding UTF8
+
+.\etl.ps1 run examples/csv-options.etl --backend spark
+.\etl.ps1 run examples/csv-options-roundtrip.etl --backend hop
+Get-Content output/csv-options-roundtrip.csv -Encoding UTF8
+```
+
+Both runs produce four data rows. Row 1 contains `Żółć; "A"`, amount `1234.50`, and date `2026-04-30`. Row 2 has NULL for all three fields after the ID. Row 3 keeps the text `NULL`, and row 4 keeps an empty name. Use the native Hop export instructions to compile the first example and run `FlexibleCsv.hpl` with `etl-local`.
+
+The final 12 December 2026 `mvn clean verify` with PostgreSQL 17.7 enabled passed all 86 tests. Standalone Hop produced the same Windows-1250 bytes as Spark and preserved the original output after a failed encoding.
+
 ## Inferring a source schema
 
 `SCHEMA INFER` derives a schema from a CSV or PostgreSQL source. Add `OVERRIDE` to declare the types of particular columns. Use the existing `SCHEMA (...)` form to control every column.
@@ -55,7 +93,7 @@ SOURCE sales FROM CSV "../datasets/inferred-sales.csv"
 SCHEMA INFER OVERRIDE (posted DATE FORMAT "dd/MM/yyyy")
 ```
 
-CSV inference scans the entire UTF-8 file and keeps a running summary for each column. It recognizes booleans, ISO dates and timestamps, whole numbers, and exact decimals. Unquoted empty fields are NULL and do not affect inference. A quoted empty string is text and makes its column `STRING`, even when the other values look numeric. A column that is all NULL, has mixed kinds or significant leading zeros, or exceeds decimal capacity becomes `STRING`. The sample keeps `00101` as text, infers `LONG` for `units` and `DECIMAL(9,4)` for `amount`, and uses the override to parse `posted`. Use column names that follow the DSL's identifier rules. Overrides are checked against actual values when the pipeline runs, using the same conversion rules as an explicit schema. Keep the CSV unchanged between inference and execution.
+CSV inference scans the entire file using the configured delimiter and encoding and keeps a running summary for each column. It requires a header. It recognizes booleans, ISO dates and timestamps, whole numbers, and exact decimals. Unquoted empty fields and configured unquoted NULL markers do not affect inference. A quoted empty string is text and makes its column `STRING`, even when the other values look numeric. A column that is all NULL, has mixed kinds or significant leading zeros, or exceeds decimal capacity becomes `STRING`. The sample keeps `00101` as text, infers `LONG` for `units` and `DECIMAL(9,4)` for `amount`, and uses the override to parse `posted`. Use column names that follow the DSL's identifier rules. Overrides are checked against actual values when the pipeline runs, using the same conversion rules as an explicit schema. Keep the CSV unchanged between inference and execution.
 
 PostgreSQL inference reads column metadata and keeps the database column order. It needs a live connection for `validate`, `explain`, `compile`, and `run`. For an unbounded `numeric` column, supply an override such as `SCHEMA INFER OVERRIDE (total DECIMAL(20,4))` to set the required precision and scale. The override must be compatible with the SQL column type. For unsupported types, declare the supported columns explicitly or expose converted values through a view. For custom date or number formats stored as PostgreSQL text, apply `FORMAT` in a projection cast. [PostgreSQL column metadata](https://www.postgresql.org/docs/17/infoschema-columns.html)
 
@@ -105,9 +143,10 @@ The validation command checks the mapping against the live database without inse
 OUTPUT customers TO POSTGRESQL "customers_history" MODE APPEND
 OUTPUT customers TO POSTGRESQL "current_customers" MODE OVERWRITE
     MAP (customer_id TO id, customer_name TO name)
+OUTPUT sales TO POSTGRESQL "sales" MODE UPSERT KEY (customer_id, product_id)
 ```
 
-`MODE` applies to PostgreSQL outputs and can appear before or after `MAP`. APPEND is the default and inserts the incoming rows. OVERWRITE replaces the destination rows with the incoming rows. An empty APPEND inserts zero rows. An empty OVERWRITE clears the table. Both modes use the existing table and mapping, preserving the schema, indexes, constraints, permissions, defaults, and generated columns. OVERWRITE uses PostgreSQL DELETE and INSERT, with their ordinary triggers and foreign-key actions. It continues the existing identity sequences.
+`MODE` applies to PostgreSQL outputs and can appear before or after `MAP`. APPEND is the default and inserts the incoming rows. OVERWRITE replaces the destination rows with the incoming rows. An empty APPEND inserts zero rows. An empty OVERWRITE clears the table. All modes use the existing table and mapping, preserving the schema, indexes, constraints, permissions, defaults, and generated columns. OVERWRITE uses PostgreSQL DELETE and INSERT, with their ordinary triggers and foreign-key actions. It continues the existing identity sequences.
 
 Each destination uses one READ COMMITTED JDBC transaction. Rows first go to a session-local temporary table. After the input succeeds, the writer locks the target, rechecks its mapped columns, and moves the staged rows into the target. For OVERWRITE the deletion and insertion happen in that same transaction. Constraint errors during insertion or commit cause rollback. The writer also rolls back if triggers suppress inserts or leave rows behind after an overwrite. Row security that would filter the target causes OVERWRITE to fail. The temporary table is dropped at commit or discarded on rollback or connection close. The loading role needs permission to create temporary tables and insert into the destination. OVERWRITE also needs SELECT and DELETE on the destination.
 
@@ -115,7 +154,7 @@ Spark processes the rows in DataFrames and streams output partitions through the
 
 Concurrent DSL loads for the same table serialize the final transaction through a transaction-scoped PostgreSQL advisory lock. The overwrite table lock also prevents concurrent writes while replacement is in progress. For two successful overwrites the last one to commit determines the contents. An already committed destination stays committed if a later destination fails. This applies when a pipeline mixes CSV and PostgreSQL destinations, and publication order can differ between backends.
 
-The CLI and standalone Hop stage CSV results in the destination directory and publish them with an atomic rename, including a header for a successful empty result. A failed stage leaves the previous CSV in place. The filesystem must support atomic replacement. Normal failures clean up the temporary files. Abrupt process termination can leave a temporary CSV file. PostgreSQL sequence values used by a failed insert can leave gaps, and a connection loss during COMMIT can leave the client unable to confirm which transaction outcome occurred.
+The CLI and standalone Hop stage CSV results in the destination directory and publish them with an atomic rename. A successful empty result writes a header when enabled. A failed stage leaves the previous CSV in place. The filesystem must support atomic replacement. Normal failures clean up the temporary files. Abrupt process termination can leave a temporary CSV file. PostgreSQL sequence values used by a failed insert can leave gaps, and a connection loss during COMMIT can leave the client unable to confirm which transaction outcome occurred.
 
 ### Verify append, overwrite, and rollback
 
@@ -143,11 +182,109 @@ foreach ($backend in 'hop', 'spark') {
 
 The first APPEND adds IDs `101`, `102`, `103`, and `105` alongside the seed `900`. Later APPEND runs add those four rows again. OVERWRITE exits with code `0` and leaves only `103` and `105`. The rollback example attempts to insert a negative amount, exits with code `1`, and leaves the same two rows in place. To test standalone Hop with the same destination, compile the three examples and run the exported pipelines in the same order with the runtime jars and connection variables described below.
 
-The final 11 December 2026 `mvn verify` run with PostgreSQL 17.7 enabled passed all 69 tests. Standalone Hop 2.20.0 also verified append, overwrite, rollback, and header-only CSV publication for a successful empty result.
+The Batch 1 `mvn verify` run with PostgreSQL 17.7 enabled passed all 69 tests. Standalone Hop 2.20.0 also verified append, overwrite, rollback, and header-only CSV publication for a successful empty result.
+
+### UPSERT with business keys
+
+`MODE UPSERT KEY (column, ...)` inserts new rows and updates mapped non-key columns on a match. Keys use the destination names after `MAP`. Omitted destination fields keep their values on a match and receive database defaults on insert. Destination rows without a match stay in place. Empty input makes no changes. With only key columns mapped, an existing key is left alone and a new key is inserted. Any other required columns need a database default.
+
+The keys must match the complete key column set of an immediate primary key or a non-partial, non-expression unique B-tree index with default operator classes and column collations. Key order and INCLUDE columns do not affect matching. The live destination check rejects unsupported configurations, including deferrable indexes inferred for the same key set.
+
+UPSERT uses the same per-destination transaction, advisory lock, rollback, and temporary table cleanup as the other modes. The temporary columns use the destination types and collations so duplicate checks agree with PostgreSQL, including padded CHAR keys. NULL keys and duplicate incoming key tuples fail the entire load before publication. PostgreSQL enforces all constraints on the final `INSERT ... ON CONFLICT` statement and at commit. A successful rerun with identical input keeps one row per key. PostgreSQL can still fire update triggers or advance identity sequences during such a rerun. The loading role needs SELECT for mapped columns and UPDATE for mapped non-key columns, in addition to the temporary table and INSERT privileges.
+
+Start PostgreSQL and load the connection variables from the build and run section. Set up a dedicated demonstration table with a matching row and a row absent from the source.
+
+```powershell
+@'
+CREATE TABLE public.upsert_demo (
+    order_id bigint PRIMARY KEY,
+    buyer_id integer NOT NULL,
+    amount numeric(12,2) NOT NULL,
+    note text NOT NULL DEFAULT 'new'
+);
+INSERT INTO public.upsert_demo VALUES (101, 9, 1, 'keep'), (900, 1, 25, 'untouched');
+'@ | docker compose exec -T postgres psql -v ON_ERROR_STOP=1 -U $env:ETL_PG_USER -d $env:ETL_PG_DATABASE
+
+.\etl.ps1 validate examples/upsert-orders.etl --check-destinations
+foreach ($backend in 'hop', 'spark') {
+    .\etl.ps1 run examples/upsert-orders.etl --backend $backend
+}
+docker compose exec -T postgres psql -U $env:ETL_PG_USER -d $env:ETL_PG_DATABASE -c 'SELECT * FROM public.upsert_demo ORDER BY order_id'
+```
+
+The result contains IDs `101` through `105` and `900`, once each. Row `101` has buyer `1`, amount `200.00`, and note `keep`. IDs `102` through `105` have note `new`. Row `900` still has amount `25.00` and note `untouched`. To verify standalone Hop, compile `examples/upsert-orders.etl` and run `UpsertOrders.hpl` with the exported runtime jars and `etl-local` configuration.
+
+The final 11 December 2026 `mvn clean verify` with PostgreSQL 17.7 enabled passed all 73 tests. Standalone Hop verified that repeated UPSERTs kept one row per key and a CHECK violation rolled back the load.
+
+### Destination creation and validation
+
+```text
+OUTPUT customers TO POSTGRESQL "customers" MODE APPEND CREATE IF NOT EXISTS
+OUTPUT sales TO POSTGRESQL "sales" MODE UPSERT KEY (customer_id, product_id)
+    MAP (customer TO customer_id, product TO product_id, amount TO total)
+    CREATE IF NOT EXISTS
+```
+
+End a PostgreSQL output with `CREATE IF NOT EXISTS` to opt in. It works with APPEND, OVERWRITE, and UPSERT. The existing PostgreSQL schema must exist. The table definition uses the output names after `MAP`, or the dataset names for automatic mapping. Columns are nullable by default. A new UPSERT table gets a primary key on its declared keys, which PostgreSQL makes non-NULL.
+
+| DSL type | PostgreSQL type |
+| --- | --- |
+| INTEGER, LONG | integer, bigint |
+| STRING, STRING(n) | text, character varying(n) |
+| DECIMAL(p,s), DECIMAL | numeric(p,s), numeric(28,8) |
+| BOOLEAN, DATE | boolean, date |
+| TIMESTAMP | timestamp(6) without time zone |
+
+`validate --check-destinations` inspects existing schemas and checks proposed definitions for missing tables without issuing DDL or writing rows. On an existing table it checks mapped types, required NOT NULL columns, defaults, and generated and identity columns. Generated expression columns and GENERATED ALWAYS identity columns must be omitted. GENERATED BY DEFAULT identity columns accept explicit values. UPSERT still requires a supported full unique index. PostgreSQL enforces constraints that depend on data or expressions, including primary keys, unique, CHECK, and foreign keys. A destination violation remains fatal under SKIP and REJECT, and diagnostics include the SQLSTATE and the constraint or column when PostgreSQL supplies it.
+
+The loader stages the result before acquiring the destination lock. Creation and loading then commit together, including creation for a successful empty input. A failed insert rolls back a table created by the same transaction. An upstream conversion, validation, or threshold failure prevents creation. Existing relations are checked as they stand. If another DSL load creates the table while rows are being staged, the second loader rechecks the mapping under the same lock. An incompatible concurrent definition fails safely. PostgreSQL can reject a concurrent DDL change made outside the DSL.
+
+The loading role needs USAGE on the destination schema and CREATE there for a missing table, plus TEMP on the database. Existing tables require the privileges for the selected loading mode. The DSL derives column types and an optional UPSERT primary key. Database defaults, generated columns, foreign keys, and other constraints can be configured on existing tables using PostgreSQL.
+
+Start PostgreSQL and load the connection variables from the build and run section. The following example uses a previously absent `public.created_orders` in the development database.
+
+```powershell
+.\etl.ps1 validate examples/create-orders.etl --check-destinations
+docker compose exec -T postgres psql -U $env:ETL_PG_USER -d $env:ETL_PG_DATABASE -c "SELECT to_regclass('public.created_orders')"
+.\etl.ps1 run examples/create-orders.etl --backend hop
+.\etl.ps1 run examples/create-orders.etl --backend spark
+docker compose exec -T postgres psql -U $env:ETL_PG_USER -d $env:ETL_PG_DATABASE -c '\d public.created_orders'
+docker compose exec -T postgres psql -U $env:ETL_PG_USER -d $env:ETL_PG_DATABASE -c 'SELECT * FROM public.created_orders ORDER BY order_id'
+```
+
+The read-only check leaves `to_regclass` NULL. After both runs, the table has integer `order_id` and `buyer_id`, numeric(12,2) `amount`, and a primary key on `order_id`. IDs `101` through `105` appear once each. For standalone Hop, compile `examples/create-orders.etl` and run `CreateOrders.hpl` with the exported runtime jars and `etl-local` configuration.
+
+The final 12 December 2026 `mvn clean verify` with PostgreSQL 17.7 enabled passed all 78 tests. Standalone Hop verified that validation leaves the table absent, a successful load creates the expected table, and a failed INSERT rolls back creation.
+
+### PostgreSQL batch size
+
+```text
+OUTPUT customers TO POSTGRESQL "customers" MODE APPEND BATCH SIZE 1000
+OUTPUT sales TO POSTGRESQL "sales_report" MODE UPSERT KEY (order_id)
+    CREATE IF NOT EXISTS BATCH SIZE 500
+```
+
+Put `BATCH SIZE` at the end of the PostgreSQL output, after any `CREATE IF NOT EXISTS`. It accepts an integer from **1 to 10,000** and defaults to **512 rows**. It works with APPEND, OVERWRITE, and UPSERT and is rejected for CSV outputs. Use `explain` to see the effective size.
+
+The shared loader submits that many rows per JDBC batch to a connection-local temporary table, then flushes any remaining rows. A successful empty load submits no JDBC batches and follows the selected mode's empty-input behavior. The final destination write, including any table creation, commits once per destination after the full input is staged. A failure rolls back the destination transaction, including earlier staging batches. Hop, Spark, and standalone Hop use the same setting. Batch size limits the pending JDBC rows. Wider rows can use more memory at the same size, and the temporary table still holds the complete input before publication.
+
+With PostgreSQL running and the connection variables loaded, use the example in a development database where `public.batched_orders` is absent or already matches the example.
+
+```powershell
+.\etl.ps1 explain examples/batch-orders.etl
+.\etl.ps1 validate examples/batch-orders.etl --check-destinations
+.\etl.ps1 run examples/batch-orders.etl --backend hop
+.\etl.ps1 run examples/batch-orders.etl --backend spark
+docker compose exec -T postgres psql -U $env:ETL_PG_USER -d $env:ETL_PG_DATABASE -c 'SELECT order_id, buyer_id, amount FROM public.batched_orders ORDER BY order_id'
+```
+
+The plan shows `BATCH SIZE 2`. Each execution stages the five orders in groups of two, two, and one. The query returns five rows, with order IDs `101` through `105` appearing once each after both runs. To verify standalone Hop, compile `examples/batch-orders.etl` with `--backend hop` and run `BatchOrders.hpl` using the export instructions below.
+
+The final 12 December 2026 `mvn clean verify` with PostgreSQL 17.7 enabled passed all 81 tests. Standalone Hop verified the JDBC batch sizes and the rollback of a failed overwrite.
 
 ## Native Hop artifacts
 
-`compile --backend hop` writes the `.hpl` and its JSON metadata under `output/hop`. Use `--artifacts <directory>` to choose another folder. The CLI's `run` command builds the native pipeline with private in-memory Hop metadata. In Hop 2.20.0, use the export directory as the project home or point your project's metadata base folder to its `metadata` subdirectory. Open the `.hpl` and select the `etl-local` run configuration. For PostgreSQL pipelines, launch Hop with the five environment variables above. Connection metadata holds variable references. The artifact records the resolved source schema, output mappings, and loading modes. Standalone execution checks the live destination and publishes staged outputs after the local pipeline finishes successfully. The artifact records absolute CSV paths from the machine that compiled it. On a Turkish-locale JVM, use `-Duser.language=en -Duser.country=US` in Hop's JVM options to work around a reflective field-name issue. The DSL launcher sets these options for the Hop backend. [Apache Hop project metadata](https://hop.apache.org/manual/latest/projects/metadata.html)
+`compile --backend hop` writes the `.hpl` and its JSON metadata under `output/hop`. Use `--artifacts <directory>` to choose another folder. The CLI's `run` command builds the native pipeline with private in-memory Hop metadata. In Hop 2.20.0, use the export directory as the project home or point your project's metadata base folder to its `metadata` subdirectory. Open the `.hpl` and select the `etl-local` run configuration. For PostgreSQL pipelines, launch Hop with the five environment variables above. Connection metadata holds variable references. The artifact records the resolved source schema, output mappings, loading modes, and batch sizes. Standalone execution checks the live destination and publishes staged outputs after the local pipeline finishes successfully. The artifact records absolute CSV paths from the machine that compiled it. On a Turkish-locale JVM, use `-Duser.language=en -Duser.country=US` in Hop's JVM options to work around a reflective field-name issue. The DSL launcher sets these options for the Hop backend. [Apache Hop project metadata](https://hop.apache.org/manual/latest/projects/metadata.html)
 
 For standalone Hop, add `-DHOP_EMPTY_STRING_DIFFERS_FROM_NULL=Y` to `HOP_OPTIONS` before starting Hop. Copy the runtime jars from the export's `csv-runtime` directory into Hop's Java Class and expression library folder at `plugins/transforms/janino/lib`. PostgreSQL exports include the JDBC driver for the staging sink. Hop 2.20.0 supplies the Commons CSV dependency. The DSL CLI supplies the property and runtime when running Hop from this project. [Apache Hop configuration](https://hop.apache.org/manual/latest/installation-configuration.html)
 
@@ -297,7 +434,7 @@ id,value
 4,NULL
 ```
 
-Row 1 has a NULL value. Row 2 contains an empty string. Row 3 contains three spaces, and row 4 contains the text `NULL`. Both backends write NULL as an unquoted blank and an empty string as `""`. A blank record in a single-column file represents one NULL row. A quoted empty string is invalid in an explicitly numeric or temporal CSV column. Use a bare blank for missing values, or read the column as `STRING` and clean it before casting. Reader or spreadsheet settings that discard blank records or rewrite quotes can erase the distinction. Previously exported bare blanks still read as NULL. PostgreSQL uses its native NULL and empty text values.
+Row 1 has a NULL value. Row 2 contains an empty string. Row 3 contains three spaces, and row 4 contains the text `NULL` by default. A source with `NULL VALUES ("NULL")` reads row 4 as NULL and preserves `"NULL"` as text. Both backends write NULL as an unquoted blank and an empty string as `""`. A blank record in a single-column file represents one NULL row. A quoted empty string is invalid in an explicitly numeric or temporal CSV column. Use a bare blank for missing values, or read the column as `STRING` and clean it before casting. Reader or spreadsheet settings that discard blank records or rewrite quotes can erase the distinction. Previously exported bare blanks still read as NULL. PostgreSQL uses its native NULL and empty text values.
 
 The example shows the distinction in filtering, joins, grouping, and counting.
 

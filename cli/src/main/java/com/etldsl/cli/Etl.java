@@ -116,8 +116,11 @@ public final class Etl implements Runnable {
                 out.printf("  %s <- %s %s%n    %s%n", dataset.name(), dataset.inputs(), operator, dataset.schema().fields());
             }
             for (var output : plan.outputs()) {
-                out.printf("  OUTPUT %s -> %s%s%n", output.dataset(), output.endpoint(),
-                        output.endpoint().format() == Plan.Format.POSTGRESQL ? " MODE " + output.mode() : "");
+                out.printf("  OUTPUT %s -> %s%s%s%s%s%n", output.dataset(), output.endpoint(),
+                        output.endpoint().format() == Plan.Format.POSTGRESQL ? " MODE " + output.mode() : "",
+                        output.keys().isEmpty() ? "" : " KEY (" + String.join(", ", output.keys()) + ")",
+                        output.createIfMissing() ? " CREATE IF NOT EXISTS" : "",
+                        output.endpoint().format() == Plan.Format.POSTGRESQL ? " BATCH SIZE " + output.batchSize() : "");
             }
             return 0;
         }

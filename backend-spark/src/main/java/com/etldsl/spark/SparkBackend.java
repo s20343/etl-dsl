@@ -11,6 +11,7 @@ import com.etldsl.backend.QualityMetrics;
 import com.etldsl.backend.RowConversions;
 import com.etldsl.backend.ScalarValues;
 import com.etldsl.backend.StagedCsv;
+import com.etldsl.ir.CsvOptions;
 import com.etldsl.ir.Plan;
 import com.etldsl.types.TextFormat;
 import com.etldsl.types.Type;
@@ -111,7 +112,8 @@ public final class SparkBackend implements Backend {
                     var failed = col(ERROR).getField("reason").isNotNull();
                     datasets.put(stage.name(), classified.rows().filter(not(failed)).select(classified.valid()));
                     if (stage.errors().action() == Plan.ErrorAction.REJECT) {
-                        var fields = new ArrayList<Column>(Arrays.stream(input.columns()).map(org.apache.spark.sql.functions::col).toList());
+                        var rawColumns = stage instanceof Plan.Source ? stage.schema().names() : Arrays.asList(input.columns());
+                        var fields = new ArrayList<>(rawColumns.stream().map(org.apache.spark.sql.functions::col).toList());
                         var names = Plan.ERROR_COLUMNS;
                         fields.add(lit(stage instanceof Plan.Source ? stage.name() : stage.inputs().getFirst()).alias(names.get(0)));
                         fields.add(lit(stage.name()).alias(names.get(1)));
@@ -146,7 +148,7 @@ public final class SparkBackend implements Backend {
             for (var output : prepared.outputs()) {
                 var data = outputColumns(datasets.get(output.dataset()), output);
                 switch (output.endpoint().format()) {
-                    case CSV -> writeCsv(data, context.csvPath(output.endpoint()));
+                    case CSV -> writeCsv(data, context.csvPath(output.endpoint()), output.endpoint().csv());
                     case POSTGRESQL -> writePostgres(data, output, context.postgres());
                 }
             }
@@ -255,13 +257,24 @@ public final class SparkBackend implements Backend {
     }
 
     private Dataset<Row> csvRows(Plan.Source source, SparkSession spark, ExecutionContext context) {
-        var fields = source.schema().fields().stream()
-                .map(f -> DataTypes.createStructField(f.name(), DataTypes.StringType, true)).toList();
+        var fields = new ArrayList<>(source.schema().fields().stream()
+                .map(f -> DataTypes.createStructField(f.name(), DataTypes.StringType, true)).toList());
+        var options = source.endpoint().csv();
+        boolean includeRaw = usesRawCsvColumns(source);
+        if (includeRaw) {
+            for (int i = 0; i < source.schema().fields().size(); i++) {
+                fields.add(DataTypes.createStructField(CsvRecords.normalizedColumn(i), DataTypes.StringType, true));
+            }
+        }
         var header = source.schema().names();
         var paths = JavaSparkContext.fromSparkContext(spark.sparkContext())
                 .parallelize(List.of(context.csvPath(source.endpoint()).toString()), 1);
-        var rows = paths.mapPartitions(pathsInPartition -> readCsvRows(pathsInPartition.next(), header));
+        var rows = paths.mapPartitions(pathsInPartition -> readCsvRows(pathsInPartition.next(), header, options, includeRaw));
         return spark.createDataFrame(rows, DataTypes.createStructType(fields));
+    }
+
+    private boolean usesRawCsvColumns(Plan.Source source) {
+        return source.errors().recovers() && !source.endpoint().csv().nullValues().isEmpty();
     }
 
     private record Classified(Dataset<Row> rows, Column[] valid) {}
@@ -271,9 +284,13 @@ public final class SparkBackend implements Backend {
         return switch (stage) {
             case Plan.Validate validation -> new Classified(classifyValidation(validation, input),
                     Arrays.stream(input.columns()).map(org.apache.spark.sql.functions::col).toArray(Column[]::new));
-            case Plan.Source source -> classifyConversions(input, source.schema().fields().stream().map(field ->
-                    new ConversionColumn(field.name(), col(field.name()), new RowConversions.Spec(field.name(), Type.STRING,
-                            field.type(), false, source.formats().get(field.name()), source.name() + "." + field.name()))).toList());
+            case Plan.Source source -> classifyConversions(input, java.util.stream.IntStream.range(0, source.schema().fields().size())
+                    .mapToObj(index -> {
+                        var field = source.schema().fields().get(index);
+                        var operand = usesRawCsvColumns(source) ? CsvRecords.normalizedColumn(index) : field.name();
+                        return new ConversionColumn(field.name(), col(operand), new RowConversions.Spec(field.name(), Type.STRING,
+                                field.type(), false, source.formats().get(field.name()), source.name() + "." + field.name()));
+                    }).toList());
             case Plan.Projection projection -> classifyConversions(input, projection.selections().stream().map(selection -> {
                 if (selection.expression() instanceof Plan.Cast cast && cast.conversion() != Plan.Conversion.IMPLICIT) {
                     return new ConversionColumn(selection.name(), formatText(expression(cast.operand()), cast.operand().type()),
@@ -356,8 +373,9 @@ public final class SparkBackend implements Backend {
         return struct(lit(rule.name()).alias("item"), lit(category.name()).alias("category"), lit(rule.explain(reason)).alias("reason"));
     }
 
-    private static Iterator<Row> readCsvRows(String path, List<String> header) throws IOException {
-        var records = new CsvRecords(Path.of(path), header);
+    private static Iterator<Row> readCsvRows(String path, List<String> header, CsvOptions options, boolean includeRaw)
+            throws IOException {
+        var records = new CsvRecords(Path.of(path), header, options);
         TaskContext.get().addTaskCompletionListener((TaskCompletionListener) context -> {
             try {
                 records.close();
@@ -367,7 +385,7 @@ public final class SparkBackend implements Backend {
         });
         return new Iterator<>() {
             @Override public boolean hasNext() { return records.hasNext(); }
-            @Override public Row next() { return RowFactory.create((Object[]) records.next()); }
+            @Override public Row next() { return RowFactory.create((Object[]) (includeRaw ? records.nextWithRaw() : records.next())); }
         };
     }
 
@@ -858,15 +876,15 @@ public final class SparkBackend implements Backend {
         };
     }
 
-    private void writeCsv(Dataset<Row> data, Path destination) throws IOException {
+    private void writeCsv(Dataset<Row> data, Path destination, CsvOptions options) throws IOException {
         try {
-            stageCsv(data, destination);
+            stageCsv(data, destination, options);
         } catch (IOException | RuntimeException failure) {
             throw new IOException("CSV destination '" + destination + "': " + failure.getMessage(), failure);
         }
     }
 
-    private void stageCsv(Dataset<Row> data, Path destination) throws IOException {
+    private void stageCsv(Dataset<Row> data, Path destination, CsvOptions options) throws IOException {
         Files.createDirectories(destination.getParent());
         var work = Files.createTempDirectory(destination.getParent(), ".etl-spark-");
         try {
@@ -878,17 +896,16 @@ public final class SparkBackend implements Backend {
                 return when(value.isNull(), lit(""))
                         .otherwise(concat(lit("\""), replace(value, lit("\""), lit("\"\"")), lit("\"")));
             }).toArray(Column[]::new);
-            data.select(concat_ws(",", cells)).coalesce(1).write().option("lineSep", "\n").text(parts.toUri().toString());
-            var staged = work.resolve("result.csv");
+            data.select(concat_ws(options.delimiter(), cells)).coalesce(1).write().option("lineSep", "\n").text(parts.toUri().toString());
             try (var files = Files.list(parts)) {
                 var part = files.filter(path -> path.getFileName().toString().startsWith("part-"))
                         .findFirst().orElseThrow(() -> new IOException("Spark produced no CSV rows file."));
-                try (var output = Files.newOutputStream(staged)) {
-                    output.write((String.join(",", data.columns()) + "\n").getBytes(StandardCharsets.UTF_8));
-                    Files.copy(part, output);
+                try (var records = Files.newBufferedReader(part, StandardCharsets.UTF_8);
+                     var output = new StagedCsv(destination.toString(), options, Arrays.asList(data.columns()))) {
+                    output.copyRecords(records);
+                    output.publish();
                 }
             }
-            StagedCsv.replace(staged, destination);
         } finally {
             try (var files = Files.walk(work)) {
                 for (var path : files.sorted(Comparator.reverseOrder()).toList()) Files.deleteIfExists(path);

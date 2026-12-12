@@ -16,9 +16,38 @@ public record Plan(String name, List<Dataset> datasets, List<Output> outputs) {
     }
 
     public enum Format { CSV, POSTGRESQL }
-    public record Endpoint(Format format, String location) {}
-    public enum LoadMode { APPEND, OVERWRITE }
-    public record Output(String dataset, Schema schema, Endpoint endpoint, LoadMode mode, Position position) {}
+    public record Endpoint(Format format, String location, CsvOptions csv) {
+        public Endpoint(Format format, String location) {
+            this(format, location, CsvOptions.DEFAULT);
+        }
+
+        @Override public String toString() {
+            return "Endpoint[format=" + format + ", location=" + location
+                    + (csv.equals(CsvOptions.DEFAULT) ? "" : ", csv=" + csv) + "]";
+        }
+    }
+    public enum LoadMode { APPEND, OVERWRITE, UPSERT }
+    public record Output(String dataset, Schema schema, Endpoint endpoint, LoadMode mode, List<String> keys,
+                         boolean createIfMissing, int batchSize, Position position) {
+        public static final int DEFAULT_BATCH_SIZE = 512;
+        public static final int MAX_BATCH_SIZE = 10_000;
+
+        public Output {
+            keys = List.copyOf(keys);
+            if (batchSize < 1 || batchSize > MAX_BATCH_SIZE) {
+                throw new IllegalArgumentException(batchSizeRequirement());
+            }
+        }
+
+        public Output(String dataset, Schema schema, Endpoint endpoint, LoadMode mode, List<String> keys,
+                      boolean createIfMissing, Position position) {
+            this(dataset, schema, endpoint, mode, keys, createIfMissing, DEFAULT_BATCH_SIZE, position);
+        }
+
+        public static String batchSizeRequirement() {
+            return "BATCH SIZE must be an integer from 1 to " + MAX_BATCH_SIZE + ".";
+        }
+    }
 
     public enum ErrorAction { FAIL, SKIP, REJECT }
     public record ErrorPolicy(ErrorAction action, String rejected, ErrorThreshold threshold) {
