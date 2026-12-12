@@ -2,10 +2,15 @@ grammar EtlDsl;
 
 options { caseInsensitive = true; }
 
-program: PIPELINE identifier ';'? (source | transform | output)+ EOF;
+program: PIPELINE identifier ';'? (parameter | connectionDecl)* (source | transform | output)+ EOF;
+parameter: PARAM identifier type (DEFAULT parameterDefault)? ';'?;
+parameterDefault: typeParameter | (DATE | TIMESTAMP)? TEXT | TRUE | FALSE | NULL;
+parameterRef: '$' identifier;
+connectionDecl: CONNECTION identifier POSTGRESQL connectionProperty+ ';'?;
+connectionProperty: (HOST | PORT | DATABASE | USER | PASSWORD) ENV TEXT;
 source: SOURCE identifier FROM endpoint SCHEMA
     ('(' field (',' field)* ')' | INFER (OVERRIDE '(' field (',' field)* ')')?) errorPolicy? ';'?;
-endpoint: (CSV | POSTGRESQL) TEXT csvOption*;
+endpoint: (CSV | POSTGRESQL) (TEXT | parameterRef) csvOption* (CONNECTION identifier)?;
 csvOption: DELIMITER TEXT | HEADER (TRUE | FALSE) | ENCODING TEXT | NULL VALUES '(' TEXT (',' TEXT)* ')';
 field: identifier type textFormat?;
 textFormat: FORMAT TEXT;
@@ -63,6 +68,7 @@ unary: ('+' | '-') unary | atom;
 atom
     : (DATE | TIMESTAMP) TEXT
     | column
+    | parameterRef
     | NUMBER
     | TEXT
     | TRUE
@@ -85,11 +91,21 @@ identifier: ID | DATE | TIMESTAMP | FORMAT | TRUNCATE | INFER | OVERRIDE
     | DEDUPLICATE | ORDER | UNION | ALL | SORT | LIMIT | MIN | MAX | ABS | ROUND | FLOOR | CEIL
     | VALIDATE | RULE | CHECK | MESSAGE | REQUIRED | UNIQUE | ERROR | SKIP_KW | REJECT
     | QUALITY | CATEGORY | ERRORS | PERCENT | PROFILE | MODE | APPEND | OVERWRITE | UPSERT | KEY | CREATE | IF | EXISTS
-    | BATCH | SIZE | DELIMITER | HEADER | ENCODING | VALUES
+    | BATCH | SIZE | DELIMITER | HEADER | ENCODING | VALUES | PARAM | DEFAULT
+    | CONNECTION | HOST | PORT | DATABASE | USER | PASSWORD | ENV
     | YEAR | MONTH | DAY | HOUR | MINUTE | SECOND | DATE_ADD | DATE_SUB | DATE_DIFF
     | TIMESTAMP_ADD | TIMESTAMP_SUB | TIMESTAMP_DIFF;
 
 PIPELINE: 'PIPELINE';
+PARAM: 'PARAM';
+DEFAULT: 'DEFAULT';
+CONNECTION: 'CONNECTION';
+HOST: 'HOST';
+PORT: 'PORT';
+DATABASE: 'DATABASE';
+USER: 'USER';
+PASSWORD: 'PASSWORD';
+ENV: 'ENV';
 SOURCE: 'SOURCE';
 FROM: 'FROM';
 SCHEMA: 'SCHEMA';

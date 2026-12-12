@@ -7,7 +7,6 @@ import com.etldsl.types.TypeValues;
 
 import java.math.BigDecimal;
 import java.sql.Connection;
-import java.sql.DriverManager;
 import java.sql.PreparedStatement;
 import java.sql.SQLException;
 import java.sql.Types;
@@ -37,7 +36,7 @@ public final class PgLoad extends DestinationStage {
         this.output = output;
         columns = output.schema().names().stream().map(PgSettings::quote).collect(Collectors.joining(", "));
         keys = output.keys().stream().map(PgSettings::quote).collect(Collectors.joining(", "));
-        connection = DriverManager.getConnection(settings.jdbcUrl(), settings.jdbcProperties());
+        connection = settings.connect(PgSettings.destinationLabel(output));
         try {
             // The final statements need a fresh snapshot after waiting for another writer.
             connection.setTransactionIsolation(Connection.TRANSACTION_READ_COMMITTED);
@@ -88,9 +87,16 @@ public final class PgLoad extends DestinationStage {
     public static PgLoad open(Map<String, String> variables, String table, String mode, String[] names, Type[] types,
                               String[] keys, boolean createIfMissing, int batchSize)
             throws SQLException {
+        return open(PgSettings.fromEnvironment(variables), table, mode, names, types, keys, createIfMissing, batchSize);
+    }
+
+    public static PgLoad open(PgSettings settings, String table, String mode, String[] names, Type[] types,
+                              String[] keys, boolean createIfMissing, int batchSize)
+            throws SQLException {
         var fields = IntStream.range(0, names.length).mapToObj(index -> new Schema.Field(names[index], types[index])).toList();
-        return new PgLoad(PgSettings.fromEnvironment(variables), new Plan.Output(null, new Schema(fields),
-                new Plan.Endpoint(Plan.Format.POSTGRESQL, table), Plan.LoadMode.valueOf(mode), java.util.List.of(keys),
+        return new PgLoad(settings, new Plan.Output(null, new Schema(fields),
+                new Plan.Endpoint(Plan.Format.POSTGRESQL, table, com.etldsl.ir.CsvOptions.DEFAULT, settings.reference()),
+                Plan.LoadMode.valueOf(mode), java.util.List.of(keys),
                 createIfMissing, batchSize, null));
     }
 

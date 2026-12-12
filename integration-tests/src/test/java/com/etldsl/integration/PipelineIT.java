@@ -1215,6 +1215,210 @@ class PipelineIT {
     }
 
     @Test
+    void resolvesPipelineParametersAcrossCommandsAndBackends() throws Exception {
+        Files.writeString(temp.resolve("base.csv"), "id,amount\n1,10.00\n2,25.50\n");
+        Files.writeString(temp.resolve("team input=April.csv"), "id,amount\n3,90.25\n4,5.00\n");
+        var program = Files.writeString(temp.resolve("parameters.etl"), """
+                PIPELINE Parameters
+                PARAM src STRING DEFAULT "base.csv"
+                PARAM dest STRING
+                PARAM cutoff DECIMAL(8,2) DEFAULT 20
+                PARAM enabled BOOLEAN DEFAULT TRUE
+                PARAM day DATE DEFAULT DATE "2026-04-30"
+                PARAM stamp TIMESTAMP DEFAULT TIMESTAMP "2026-04-30T12:15:00"
+                PARAM label STRING DEFAULT ""
+                PARAM optional STRING DEFAULT "NULL"
+                SOURCE input FROM CSV $src SCHEMA INFER
+                TRANSFORM eligible AS FILTER input WHERE amount >= $cutoff AND $enabled
+                TRANSFORM reporting AS SELECT eligible COLUMNS id, amount, $day AS posted, $stamp AS booked,
+                    $label AS label, $optional AS marker
+                OUTPUT reporting TO CSV $dest
+                """);
+        var errors = Map.of(
+                List.<String>of(), "Missing required parameter 'dest'",
+                List.of("--param", "dest=out.csv", "--param", "unknown=value"), "Unknown parameter 'unknown'",
+                List.of("--param", "dest=out.csv", "--param", "dest=again.csv"), "Duplicate override",
+                List.of("--param", "dest=out.csv", "--param-null", "dest"), "Duplicate override",
+                List.of("--param", "dest=out.csv", "--param", "cutoff=10 OR TRUE"), "Invalid text for DECIMAL",
+                List.of("--param", "dest=out.csv", "--param", "src=missing.csv", "--param-null", "cutoff",
+                        "--param", "enabled=off"), "invalid BOOLEAN");
+        for (var entry : errors.entrySet()) {
+            var failure = cli("validate", program, null, entry.getKey().toArray(String[]::new));
+            assertEquals(2, failure.code(), failure.log());
+            assertTrue(failure.log().contains(entry.getValue()), failure.log());
+        }
+        String label = "a=\"quoted\"; OUTPUT input TO CSV \"elsewhere.csv\"";
+        // Windows ProcessBuilder leaves embedded native-command quotes to its caller.
+        String argumentLabel = System.getProperty("os.name").startsWith("Windows") ? label.replace("\"", "\\\"") : label;
+        String[] overrides = {"--param", "src=team input=April.csv", "--param", "dest=override report.csv",
+                "--param", "cutoff=50", "--param", "label=" + argumentLabel, "--param-null", "optional"};
+        assertSuccess(cli("validate", program, null, overrides));
+        var plan = cli("explain", program, null, overrides);
+        assertSuccess(plan);
+        assertTrue(plan.log().contains("team input=April.csv") && plan.log().contains("override report.csv"), plan.log());
+        assertSuccess(cli("compile", program, "hop", overrides));
+        assertTrue(Files.isRegularFile(temp.resolve("artifacts/Parameters.hpl")));
+        var header = List.of("id", "amount", "posted", "booked", "label", "marker");
+        for (String backend : BACKENDS) {
+            assertSuccess(cli("run", program, backend, "--param", "dest=default.csv"));
+            assertCsv(temp.resolve("default.csv"), header, List.of(1),
+                    List.of(row("2", "25.5", "2026-04-30", "2026-04-30T12:15:00.000000", "", "NULL")));
+            assertSuccess(cli("run", program, backend, overrides));
+            assertCsv(temp.resolve("override report.csv"), header, List.of(1),
+                    List.of(row("3", "90.25", "2026-04-30", "2026-04-30T12:15:00.000000", label, null)));
+            assertFalse(Files.exists(temp.resolve("elsewhere.csv")));
+        }
+    }
+
+    @Test
+    void routesNamedPostgresAcrossDatabasesWithoutExportingCredentials() throws Exception {
+        String suffix = UUID.randomUUID().toString().replace("-", "");
+        String from = "etl_source_" + suffix;
+        String to = "etl_target_" + suffix;
+        try (var admin = postgresConnection(); var databases = admin.createStatement()) {
+            try {
+                databases.execute("CREATE DATABASE " + from);
+                databases.execute("CREATE DATABASE " + to);
+                verifyNamedPostgres(from, to);
+            } finally {
+                databases.execute("DROP DATABASE IF EXISTS " + to);
+                databases.execute("DROP DATABASE IF EXISTS " + from);
+            }
+        }
+    }
+
+    private void verifyNamedPostgres(String from, String to) throws Exception {
+        String declarations = """
+                CONNECTION source_db POSTGRESQL
+                    HOST ENV "ETL_TEST_SOURCE_HOST" PORT ENV "ETL_TEST_SOURCE_PORT" DATABASE ENV "ETL_TEST_SOURCE_DB"
+                    USER ENV "ETL_TEST_PG_ROLE" PASSWORD ENV "ETL_TEST_SOURCE_SECRET"
+                CONNECTION target_db POSTGRESQL
+                    HOST ENV "ETL_TEST_TARGET_HOST" PORT ENV "ETL_TEST_TARGET_PORT" DATABASE ENV "ETL_TEST_TARGET_DB"
+                    USER ENV "ETL_TEST_PG_ROLE" PASSWORD ENV "ETL_TEST_TARGET_SECRET"
+                """;
+        String secret = System.getenv().getOrDefault("ETL_PG_PASSWORD", "");
+        var env = new HashMap<>(Map.of(
+                "ETL_TEST_SOURCE_HOST", System.getenv().getOrDefault("ETL_PG_HOST", "127.0.0.1"),
+                "ETL_TEST_TARGET_HOST", System.getenv().getOrDefault("ETL_PG_HOST", "127.0.0.1"),
+                "ETL_TEST_SOURCE_PORT", System.getenv().getOrDefault("ETL_PG_PORT", "5433"),
+                "ETL_TEST_TARGET_PORT", System.getenv().getOrDefault("ETL_PG_PORT", "5433"),
+                "ETL_TEST_SOURCE_DB", from, "ETL_TEST_TARGET_DB", to,
+                "ETL_TEST_PG_ROLE", System.getenv().getOrDefault("ETL_PG_USER", "etl"),
+                "ETL_TEST_SOURCE_SECRET", secret, "ETL_TEST_TARGET_SECRET", secret,
+                "ETL_PG_DATABASE", "unused_default_" + UUID.randomUUID().toString().substring(0, 8)));
+        var file = Files.writeString(temp.resolve("named.etl"), """
+                PIPELINE NamedPostgres
+                PARAM source_table STRING DEFAULT "orders"
+                PARAM minimum_id INTEGER DEFAULT 2
+                """ + declarations + """
+                SOURCE input FROM POSTGRESQL $source_table CONNECTION source_db SCHEMA INFER
+                SOURCE extra FROM POSTGRESQL "extra" CONNECTION source_db SCHEMA
+                    (id INTEGER, amount DECIMAL(12,2), active BOOLEAN, posted DATE)
+                TRANSFORM eligible AS FILTER input WHERE id >= $minimum_id
+                TRANSFORM selected AS UNION ALL eligible WITH extra
+                OUTPUT selected TO POSTGRESQL "history" CONNECTION target_db MODE APPEND MAP (id TO record_id) BATCH SIZE 1
+                OUTPUT selected TO POSTGRESQL "history" CONNECTION source_db MODE APPEND MAP (id TO record_id) BATCH SIZE 2
+                OUTPUT selected TO POSTGRESQL "snapshot" CONNECTION target_db MODE OVERWRITE MAP (id TO record_id) BATCH SIZE 2
+                OUTPUT selected TO POSTGRESQL "current_data" CONNECTION target_db
+                    MODE UPSERT KEY (id) CREATE IF NOT EXISTS BATCH SIZE 2
+                """);
+        try (var inputDb = postgresConnection(from); var input = inputDb.createStatement();
+             var outputDb = postgresConnection(to); var output = outputDb.createStatement()) {
+            input.execute("CREATE TABLE orders (id integer, amount numeric(12,2), active boolean, posted date)");
+            input.execute("CREATE TABLE extra (LIKE orders)");
+            input.execute("INSERT INTO orders VALUES (1, 1, FALSE, DATE '2026-04-29'),"
+                    + " (2, 2.25, TRUE, DATE '2026-04-30'), (3, 3.75, NULL, NULL)");
+            input.execute("INSERT INTO extra VALUES (4, NULL, FALSE, DATE '2026-05-01')");
+            output.execute("CREATE TABLE orders (unexpected text)");
+            input.execute("CREATE TABLE history (record_id integer)");
+            output.execute("CREATE TABLE history (record_id bigint)");
+            output.execute("CREATE TABLE snapshot (record_id bigint)");
+
+            var validate = cli(env, "validate", file, null, "--check-destinations");
+            assertNoPassword(validate.log(), secret);
+            assertSuccess(validate);
+            assertNull(sqlString(output, "SELECT to_regclass('public.current_data')::text"));
+            assertNull(sqlString(input, "SELECT to_regclass('public.current_data')::text"));
+            var plan = cli(env, "explain", file, null);
+            assertNoPassword(plan.log(), secret);
+            assertSuccess(plan);
+            assertTrue(plan.log().contains("connection=source_db") && plan.log().contains("connection=target_db")
+                    && plan.log().contains("amount, type=DECIMAL(12,2)"), plan.log());
+
+            var withoutTarget = new HashMap<>(env);
+            withoutTarget.put("ETL_TEST_TARGET_SECRET", "");
+            var exported = cli(withoutTarget, "compile", file, "hop", "--param", "minimum_id=2");
+            assertNoPassword(exported.log(), secret);
+            assertSuccess(exported);
+            assertFalse(exported.log().contains("Removed a hop"), exported.log());
+            var artifacts = temp.resolve("artifacts");
+            try (var files = Files.walk(artifacts)) {
+                var metadata = files.filter(path -> path.toString().endsWith(".json") || path.toString().endsWith(".hpl")).toList();
+                var texts = new ArrayList<String>();
+                for (var artifact : metadata) {
+                    var contents = Files.readString(artifact);
+                    assertNoPassword(contents, secret);
+                    texts.add(contents);
+                }
+                assertTrue(texts.stream().anyMatch(text -> text.contains("${ETL_TEST_SOURCE_SECRET}")));
+                assertTrue(texts.stream().anyMatch(text -> text.contains("${ETL_TEST_TARGET_SECRET}")));
+            }
+            var missing = cli(withoutTarget, "validate", file, null, "--check-destinations");
+            assertEquals(1, missing.code(), missing.log());
+            assertTrue(missing.log().contains("target_db") && missing.log().contains("ETL_TEST_TARGET_SECRET"), missing.log());
+            var invalid = new HashMap<>(env);
+            invalid.put("ETL_TEST_TARGET_PORT", "65536");
+            var invalidPort = cli(invalid, "validate", file, null, "--check-destinations");
+            assertEquals(1, invalidPort.code(), invalidPort.log());
+            assertTrue(invalidPort.log().contains("1 to 65535"), invalidPort.log());
+            invalid.put("ETL_TEST_TARGET_HOST", "hostname/extra?option=value");
+            var invalidHost = cli(invalid, "validate", file, null, "--check-destinations");
+            assertEquals(1, invalidHost.code(), invalidHost.log());
+            assertTrue(invalidHost.log().contains("ETL_TEST_TARGET_HOST"), invalidHost.log());
+            var injection = cli(Map.of(), "validate", file, null, "--param", "source_table=orders; DROP TABLE orders");
+            assertEquals(2, injection.code(), injection.log());
+            assertTrue(injection.log().contains("must be table or schema.table"), injection.log());
+
+            var failureFile = Files.writeString(temp.resolve("named-failure.etl"), "PIPELINE NamedPostgresFailure\n"
+                    + declarations + """
+                    SOURCE input FROM CSV "rollback.csv" SCHEMA (id INTEGER) ON ERROR SKIP
+                    OUTPUT input TO POSTGRESQL "checked" CONNECTION target_db MODE OVERWRITE BATCH SIZE 1
+                    """);
+            Files.writeString(temp.resolve("rollback.csv"), "id\n2\n3\n");
+            output.execute("CREATE TABLE checked (id integer CONSTRAINT no_three CHECK (id <> 3))");
+            output.execute("INSERT INTO checked VALUES (99)");
+            for (String backend : BACKENDS) {
+                input.execute("TRUNCATE history");
+                output.execute("TRUNCATE history, snapshot");
+                output.execute("INSERT INTO history VALUES (98)");
+                output.execute("INSERT INTO snapshot VALUES (99)");
+                var success = cli(env, "run", file, backend);
+                assertNoPassword(success.log(), secret);
+                assertSuccess(success);
+                assertDatabaseInts(input, "SELECT record_id FROM history ORDER BY record_id", 2, 3, 4);
+                assertDatabaseInts(output, "SELECT record_id FROM history ORDER BY record_id", 2, 3, 4, 98);
+                assertDatabaseInts(output, "SELECT record_id FROM snapshot ORDER BY record_id", 2, 3, 4);
+                assertDatabaseInts(output, "SELECT id FROM current_data ORDER BY id", 2, 3, 4);
+                assertEquals("2.25:true:2026-04-30", sqlString(output,
+                        "SELECT amount::text || ':' || active::text || ':' || posted::text FROM current_data WHERE id = 2"));
+                assertNull(sqlString(output, "SELECT active::text FROM current_data WHERE id = 3"));
+                assertNull(sqlString(input, "SELECT to_regclass('public.current_data')::text"));
+                var failure = cli(env, "run", failureFile, backend);
+                assertNoPassword(failure.log(), secret);
+                assertEquals(1, failure.code(), failure.log());
+                assertTrue(failure.log().contains("no_three") && failure.log().contains("target_db"), failure.log());
+                assertDatabaseInts(output, "SELECT id FROM checked", 99);
+                assertNoLoadStages(input);
+                assertNoLoadStages(output);
+            }
+        }
+    }
+
+    private static void assertNoPassword(String text, String secret) {
+        if (secret.length() >= 8) assertFalse(text.contains(secret), "PostgreSQL credential appeared in CLI output or export.");
+    }
+
+    @Test
     void manipulatesBusinessRowsAndFiltersCaseOnBothRuntimes() throws Exception {
         var file = example("data-manipulation.etl");
         var guarded = Files.copy(ROOT.resolve("examples/guarded-conversions.etl"),
@@ -2345,11 +2549,14 @@ class PipelineIT {
     }
 
     private Connection postgresConnection() throws Exception {
+        return postgresConnection(System.getenv().getOrDefault("ETL_PG_DATABASE", "etl"));
+    }
+
+    private Connection postgresConnection(String database) throws Exception {
         assumeTrue("1".equals(System.getenv("ETL_VERIFY_PG")), "Set ETL_VERIFY_PG=1 for local PostgreSQL integration.");
         var environment = System.getenv();
         String host = environment.getOrDefault("ETL_PG_HOST", "127.0.0.1");
         String port = environment.getOrDefault("ETL_PG_PORT", "5433");
-        String database = environment.getOrDefault("ETL_PG_DATABASE", "etl");
         var properties = new Properties();
         properties.setProperty("user", environment.getOrDefault("ETL_PG_USER", "etl"));
         properties.setProperty("password", environment.getOrDefault("ETL_PG_PASSWORD", ""));
@@ -2408,6 +2615,11 @@ class PipelineIT {
     private record Result(int code, String log) {}
 
     private Result cli(String operation, Path source, String backend, String... options) throws Exception {
+        return cli(Map.of(), operation, source, backend, options);
+    }
+
+    private Result cli(Map<String, String> environment, String operation, Path source, String backend, String... options)
+            throws Exception {
         var args = new ArrayList<String>();
         args.add(Path.of(System.getProperty("java.home"), "bin", "java").toString());
         args.add("-Duser.timezone=Europe/Berlin");
@@ -2430,8 +2642,9 @@ class PipelineIT {
         if (backend != null) args.addAll(List.of("--backend", backend, "--artifacts", temp.resolve("artifacts").toString()));
         args.addAll(List.of(options));
         var log = Files.createTempFile(temp, "cli-", ".log");
-        var process = new ProcessBuilder(args).directory(temp.toFile()).redirectErrorStream(true)
-                .redirectOutput(log.toFile()).start();
+        var child = new ProcessBuilder(args).directory(temp.toFile()).redirectErrorStream(true).redirectOutput(log.toFile());
+        child.environment().putAll(environment);
+        var process = child.start();
         if (!process.waitFor(90, TimeUnit.SECONDS)) {
             process.destroyForcibly();
             fail("CLI timed out: " + new String(Files.readAllBytes(log), StandardCharsets.UTF_8));

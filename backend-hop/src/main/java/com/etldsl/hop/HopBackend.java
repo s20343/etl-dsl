@@ -3,6 +3,7 @@ package com.etldsl.hop;
 import com.etldsl.backend.Backend;
 import com.etldsl.backend.CsvRecords;
 import com.etldsl.backend.ExecutionContext;
+import com.etldsl.backend.PgSettings;
 import com.etldsl.ir.Plan;
 import com.etldsl.types.TypeValues;
 
@@ -13,6 +14,8 @@ import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
+import java.util.stream.Stream;
 import org.apache.hop.core.Const;
 import org.apache.hop.core.HopEnvironment;
 import org.apache.hop.core.database.DatabaseMeta;
@@ -38,7 +41,7 @@ public final class HopBackend implements Backend.NativeCompiler {
     public Path compile(Plan plan, ExecutionContext context) throws Exception {
         context.checkFiles(plan, false);
         initializeHop();
-        var variables = variables(context);
+        var variables = variables(Map.of());
         var directory = context.artifactDirectory();
         var metadata = Files.createDirectories(directory.resolve("metadata"));
         try {
@@ -71,9 +74,9 @@ public final class HopBackend implements Backend.NativeCompiler {
     @Override
     public void run(Plan plan, ExecutionContext context) throws Exception {
         context.checkFiles(plan, true);
-        var prepared = context.postgres().prepare(plan);
+        var prepared = context.preparePostgres(plan);
         initializeHop();
-        var variables = variables(context);
+        var variables = variables(connections(prepared).contains(null) ? context.environment() : Map.of());
         var provider = new MemoryMetadataProvider(Encr.getEncoder(), variables);
         configure(prepared, provider);
         var pipeline = new HopPipelineBuilder(prepared, context).build();
@@ -101,9 +104,13 @@ public final class HopBackend implements Backend.NativeCompiler {
                 null, List.of(), local, null, false);
         provider.getSerializer(PipelineRunConfiguration.class).save(configuration);
 
-        if (usesPostgres(plan)) {
-            var database = new DatabaseMeta(CONNECTION, "POSTGRESQL", "Native", "${ETL_PG_HOST}",
-                    "${ETL_PG_DATABASE}", "${ETL_PG_PORT}", "${ETL_PG_USER}", "${ETL_PG_PASSWORD}");
+        for (var reference : connections(plan)) {
+            var database = reference == null
+                    ? new DatabaseMeta(CONNECTION, "POSTGRESQL", "Native", "${ETL_PG_HOST}", "${ETL_PG_DATABASE}",
+                            "${ETL_PG_PORT}", "${ETL_PG_USER}", "${ETL_PG_PASSWORD}")
+                    : new DatabaseMeta(connectionName(reference), "POSTGRESQL", "Native", variable(reference.host()),
+                            variable(reference.database()), variable(reference.port()), variable(reference.user()),
+                            variable(reference.password()));
             database.setQuoteAllFields(true);
             database.setSupportsBooleanDataType(true);
             database.addExtraOption(database.getPluginId(), "stringtype", "unspecified");
@@ -112,16 +119,26 @@ public final class HopBackend implements Backend.NativeCompiler {
 
     }
 
-    private boolean usesPostgres(Plan plan) {
-        return plan.outputs().stream().anyMatch(o -> o.endpoint().format() == Plan.Format.POSTGRESQL)
-                || ExecutionContext.requiredDatasets(plan).stream().anyMatch(d -> d instanceof Plan.Source source
-                && source.endpoint().format() == Plan.Format.POSTGRESQL);
+    static String connectionName(Plan.PgConnection reference) {
+        return reference == null ? CONNECTION : CONNECTION + "-" + reference.name();
     }
 
-    private Variables variables(ExecutionContext context) {
+    private static String variable(String name) { return "${" + name + "}"; }
+
+    private boolean usesPostgres(Plan plan) { return !connections(plan).isEmpty(); }
+
+    private List<Plan.PgConnection> connections(Plan plan) {
+        var sources = ExecutionContext.requiredDatasets(plan).stream().filter(Plan.Source.class::isInstance)
+                .map(Plan.Source.class::cast).map(Plan.Source::endpoint);
+        return Stream.concat(sources, plan.outputs().stream().map(Plan.Output::endpoint))
+                .filter(endpoint -> endpoint.format() == Plan.Format.POSTGRESQL).map(Plan.Endpoint::connection)
+                .distinct().toList();
+    }
+
+    private Variables variables(Map<String, String> environment) {
         var variables = new Variables();
         variables.initializeFrom(null);
-        variables.setVariables(context.postgres().variables());
+        variables.setVariables(PgSettings.fromEnvironment(environment).variables());
         variables.setVariable("HOP_AGGREGATION_ALL_NULLS_ARE_ZERO", "N");
         variables.setVariable(Const.HOP_AGGREGATION_MIN_NULL_IS_VALUED, "N");
         return variables;

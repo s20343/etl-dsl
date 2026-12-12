@@ -6,16 +6,29 @@ import com.etldsl.types.Type;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 
-public record ExecutionContext(Path sourceDirectory, Path artifactDirectory, PgSettings postgres) {
+public record ExecutionContext(Path sourceDirectory, Path artifactDirectory, Map<String, String> environment) {
+    @Override public String toString() {
+        return "ExecutionContext[sourceDirectory=" + sourceDirectory + ", artifactDirectory=" + artifactDirectory + "]";
+    }
+
+    public PgSettings postgres(Plan.Endpoint endpoint) {
+        return PgSettings.fromEnvironment(environment, endpoint.connection());
+    }
+
+    public Plan preparePostgres(Plan plan) throws SQLException {
+        return PgSettings.prepare(plan, environment);
+    }
+
     public Schema inferSchema(Plan.Endpoint source, Map<String, Type> overrides) throws IOException {
         return switch (source.format()) {
             case CSV -> CsvSchema.infer(csvPath(source), overrides, source.csv());
-            case POSTGRESQL -> postgres.inferSchema(source.location(), overrides);
+            case POSTGRESQL -> postgres(source).inferSchema(source.location(), overrides);
         };
     }
 

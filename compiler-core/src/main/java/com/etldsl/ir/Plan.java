@@ -16,14 +16,21 @@ public record Plan(String name, List<Dataset> datasets, List<Output> outputs) {
     }
 
     public enum Format { CSV, POSTGRESQL }
-    public record Endpoint(Format format, String location, CsvOptions csv) {
+    public record PgConnection(String name, String host, String port, String database, String user, String password) {}
+
+    public record Endpoint(Format format, String location, CsvOptions csv, PgConnection connection) {
         public Endpoint(Format format, String location) {
-            this(format, location, CsvOptions.DEFAULT);
+            this(format, location, CsvOptions.DEFAULT, null);
+        }
+
+        public Endpoint(Format format, String location, CsvOptions csv) {
+            this(format, location, csv, null);
         }
 
         @Override public String toString() {
             return "Endpoint[format=" + format + ", location=" + location
-                    + (csv.equals(CsvOptions.DEFAULT) ? "" : ", csv=" + csv) + "]";
+                    + (csv.equals(CsvOptions.DEFAULT) ? "" : ", csv=" + csv)
+                    + (connection == null ? "" : ", connection=" + connection.name()) + "]";
         }
     }
     public enum LoadMode { APPEND, OVERWRITE, UPSERT }

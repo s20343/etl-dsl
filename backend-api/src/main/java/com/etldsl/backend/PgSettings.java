@@ -22,9 +22,11 @@ import java.util.stream.Collectors;
 public final class PgSettings {
     private static final Set<String> SYSTEM_COLUMNS = Set.of("ctid", "tableoid", "xmin", "cmin", "xmax", "cmax");
     private final Map<String, String> variables;
+    private final Plan.PgConnection reference;
 
-    private PgSettings(Map<String, String> variables) {
+    private PgSettings(Map<String, String> variables, Plan.PgConnection reference) {
         this.variables = Map.copyOf(variables);
+        this.reference = reference;
     }
 
     public static PgSettings fromEnvironment(Map<String, String> environment) {
@@ -33,8 +35,49 @@ public final class PgSettings {
                 "ETL_PG_PORT", environment.getOrDefault("ETL_PG_PORT", "5433"),
                 "ETL_PG_DATABASE", environment.getOrDefault("ETL_PG_DATABASE", "etl"),
                 "ETL_PG_USER", environment.getOrDefault("ETL_PG_USER", "etl"),
-                "ETL_PG_PASSWORD", environment.getOrDefault("ETL_PG_PASSWORD", "")));
+                "ETL_PG_PASSWORD", environment.getOrDefault("ETL_PG_PASSWORD", "")), null);
     }
+
+    public static PgSettings fromEnvironment(Map<String, String> environment, Plan.PgConnection reference) {
+        if (reference == null) return fromEnvironment(environment);
+        var host = required(environment, reference, "HOST", reference.host());
+        var port = required(environment, reference, "PORT", reference.port());
+        var database = required(environment, reference, "DATABASE", reference.database());
+        var user = required(environment, reference, "USER", reference.user());
+        var password = required(environment, reference, "PASSWORD", reference.password());
+        if (!validHostname(host)) throw invalid(reference, "HOST", reference.host(), "use a hostname or IPv4 address");
+        if (!validPort(port)) throw invalid(reference, "PORT", reference.port(), "use an integer from 1 to 65535");
+        if (!database.matches("[A-Za-z0-9_-]+")) {
+            throw invalid(reference, "DATABASE", reference.database(), "use letters, digits, underscores or hyphens");
+        }
+        if (user.isBlank() || user.codePoints().anyMatch(Character::isISOControl)) {
+            throw invalid(reference, "USER", reference.user(), "use a nonblank role name without control characters");
+        }
+        return new PgSettings(Map.of("ETL_PG_HOST", host, "ETL_PG_PORT", port, "ETL_PG_DATABASE", database,
+                "ETL_PG_USER", user, "ETL_PG_PASSWORD", password), reference);
+    }
+
+    private static String required(Map<String, String> environment, Plan.PgConnection reference, String property, String name) {
+        var value = environment.get(name);
+        if (value == null || value.isEmpty()) throw invalid(reference, property, name, "set a nonempty environment variable");
+        return value;
+    }
+
+    private static IllegalArgumentException invalid(Plan.PgConnection reference, String property, String name, String reason) {
+        return new IllegalArgumentException("PostgreSQL connection '" + reference.name() + "' " + property
+                + " ENV '" + name + "' is invalid. " + reason + ".");
+    }
+
+    private static boolean validHostname(String host) {
+        return host.matches("[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?"
+                + "(?:\\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)*\\.?");
+    }
+
+    private static boolean validPort(String port) {
+        return port.matches("[0-9]{1,5}") && Integer.parseInt(port) >= 1 && Integer.parseInt(port) <= 65535;
+    }
+
+    Plan.PgConnection reference() { return reference; }
 
     public Map<String, String> variables() { return variables; }
 
@@ -42,8 +85,7 @@ public final class PgSettings {
         var host = variables.get("ETL_PG_HOST");
         var port = variables.get("ETL_PG_PORT");
         var database = variables.get("ETL_PG_DATABASE");
-        if (!host.matches("[A-Za-z0-9.-]+") || !port.matches("[0-9]{1,5}")
-                || Integer.parseInt(port) < 1 || Integer.parseInt(port) > 65535
+        if (!host.matches("[A-Za-z0-9.-]+") || !validPort(port)
                 || !database.matches("[A-Za-z0-9_-]+")) {
             throw new IllegalArgumentException("Invalid PostgreSQL host, port or database environment variable.");
         }
@@ -99,7 +141,7 @@ public final class PgSettings {
     }
 
     public Schema inferSchema(String table, Map<String, Type> overrides) throws IOException {
-        try (var connection = DriverManager.getConnection(jdbcUrl(), jdbcProperties())) {
+        try (var connection = connect("PostgreSQL source '" + table + "'" + connectionLabel(reference))) {
             var fields = new ArrayList<Schema.Field>();
             for (var entry : columns(connection, table).entrySet()) {
                 var name = entry.getKey();
@@ -156,39 +198,62 @@ public final class PgSettings {
     }
 
     public static String destinationLabel(Plan.Output output) {
-        return "PostgreSQL destination '" + output.endpoint().location() + "' (" + output.mode() + ")";
+        return "PostgreSQL destination '" + output.endpoint().location() + "' (" + output.mode() + ")"
+                + connectionLabel(output.endpoint().connection());
+    }
+
+    private static String connectionLabel(Plan.PgConnection reference) {
+        return reference == null ? "" : " on connection '" + reference.name() + "'";
     }
 
     /** Resolves live destination constraints and lowers safe widening to typed projections. */
-    public Plan prepare(Plan plan) throws SQLException {
+    public static Plan prepare(Plan plan, Map<String, String> environment) throws SQLException {
         var inputs = ExecutionContext.requiredDatasets(plan).stream()
                 .filter(Plan.Source.class::isInstance).map(Plan.Source.class::cast)
                 .filter(s -> s.endpoint().format() == Plan.Format.POSTGRESQL).toList();
-        if (inputs.isEmpty() && plan.outputs().stream().noneMatch(o -> o.endpoint().format() == Plan.Format.POSTGRESQL)) {
-            return plan;
+        var routes = new LinkedHashMap<Plan.PgConnection, String>();
+        for (var input : inputs) routes.putIfAbsent(input.endpoint().connection(),
+                "PostgreSQL source '" + input.endpoint().location() + "'" + connectionLabel(input.endpoint().connection()));
+        for (var output : plan.outputs()) {
+            if (output.endpoint().format() == Plan.Format.POSTGRESQL) {
+                routes.putIfAbsent(output.endpoint().connection(), destinationLabel(output));
+            }
         }
+        if (routes.isEmpty()) return plan;
+
         var datasets = new ArrayList<>(plan.datasets());
-        var outputs = new ArrayList<Plan.Output>();
-        try (var connection = connectForPlan(plan)) {
-            for (var input : inputs) checkInput(connection, input);
-            for (var output : plan.outputs()) {
-                if (output.endpoint().format() == Plan.Format.POSTGRESQL) {
-                    output = prepareOutput(connection, output, datasets, outputs.size() + 1);
+        var outputs = new ArrayList<>(plan.outputs());
+        for (var route : routes.entrySet()) {
+            var reference = route.getKey();
+            var settings = fromEnvironment(environment, reference);
+            try (var connection = settings.connect(route.getValue())) {
+                for (var input : inputs) {
+                    if (java.util.Objects.equals(input.endpoint().connection(), reference)) settings.checkInput(connection, input);
                 }
-                outputs.add(output);
+                for (int i = 0; i < outputs.size(); i++) {
+                    var output = outputs.get(i);
+                    if (output.endpoint().format() == Plan.Format.POSTGRESQL
+                            && java.util.Objects.equals(output.endpoint().connection(), reference)) {
+                        outputs.set(i, settings.prepareOutput(connection, output, datasets, i + 1));
+                    }
+                }
             }
         }
         return new Plan(plan.name(), datasets, outputs);
     }
 
-    private Connection connectForPlan(Plan plan) throws SQLException {
+    Connection connect(String label) throws SQLException {
         try {
             return DriverManager.getConnection(jdbcUrl(), jdbcProperties());
-        } catch (SQLException | IllegalArgumentException failure) {
-            var destinations = plan.outputs().stream().filter(output -> output.endpoint().format() == Plan.Format.POSTGRESQL)
-                    .map(PgSettings::destinationLabel).collect(Collectors.joining(", "));
-            var location = destinations.isEmpty() ? "PostgreSQL source" : destinations;
-            throw new SQLException(location + ": connection failed. " + failure.getMessage(), failure);
+        } catch (SQLException failure) {
+            if (reference != null) {
+                // JDBC and server diagnostic text can contain connection properties.
+                throw new SQLException(label + ": connection failed (SQLSTATE " + failure.getSQLState() + ").",
+                        failure.getSQLState());
+            }
+            throw new SQLException(label + ": connection failed. " + failure.getMessage(), failure.getSQLState(), failure);
+        } catch (IllegalArgumentException failure) {
+            throw new SQLException(label + ": connection failed. " + failure.getMessage(), failure);
         }
     }
 
@@ -211,7 +276,7 @@ public final class PgSettings {
         return columns;
     }
 
-    private void checkInput(Connection connection, Plan.Source source) throws SQLException {
+    void checkInput(Connection connection, Plan.Source source) throws SQLException {
         var table = source.endpoint().location();
         var columns = columns(connection, table);
         for (var field : source.schema().fields()) {

@@ -61,7 +61,7 @@ public final class SparkBackend implements Backend {
     @Override
     public void run(Plan plan, ExecutionContext context) throws Exception {
         context.checkFiles(plan, true);
-        var prepared = context.postgres().prepare(plan);
+        var prepared = context.preparePostgres(plan);
         var builder = SparkSession.builder().appName(plan.name()).master("local[2]")
                 .config("spark.ui.enabled", "false")
                 .config("spark.driver.host", "127.0.0.1")
@@ -149,7 +149,7 @@ public final class SparkBackend implements Backend {
                 var data = outputColumns(datasets.get(output.dataset()), output);
                 switch (output.endpoint().format()) {
                     case CSV -> writeCsv(data, context.csvPath(output.endpoint()), output.endpoint().csv());
-                    case POSTGRESQL -> writePostgres(data, output, context.postgres());
+                    case POSTGRESQL -> writePostgres(data, output, context.postgres(output.endpoint()));
                 }
             }
         }
@@ -243,8 +243,9 @@ public final class SparkBackend implements Backend {
                             source.formats().get(f.name()), source.name() + "." + f.name())
                             .alias(f.name())).toArray(Column[]::new));
         }
-        var raw = spark.read().jdbc(context.postgres().jdbcUrl(),
-                "(" + PgSettings.readQuery(source) + ") etl_source", context.postgres().jdbcProperties());
+        var settings = context.postgres(source.endpoint());
+        var raw = spark.read().jdbc(settings.jdbcUrl(),
+                "(" + PgSettings.readQuery(source) + ") etl_source", settings.jdbcProperties());
         return raw.select(source.schema().fields().stream().map(f -> {
             var value = col(f.name());
             if (PgSettings.readsAsText(f.type())) {

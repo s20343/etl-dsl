@@ -243,6 +243,18 @@ Standalone Hop 2.20.0 ran the exported `FlexibleCsv.hpl`. The headerless Windows
 
 Final `mvn clean verify` with `ETL_VERIFY_PG=1` passed on 12 December 2026 in 19 minutes 58 seconds. All 86 tests passed, including 27 compiler tests, two backend smoke tests, and 57 integration tests, with zero failures, errors, or skips. The disposable PostgreSQL 17.7 server stopped after verification.
 
+## Milestone 6 Batch 2 parameters and named PostgreSQL connections
+
+SRC-03 binds typed parameter defaults and CLI overrides to ordinary plan literals before schema inference. Connector locations use the same path and table checks as literal locations. The focused `mvn verify` checkpoint on 12 December 2026 passed 28 compiler tests, two backend smoke tests, and one integration test with zero failures, errors, or skips in 47.873 seconds. The integration case exercised validation, explanation, native export, and execution on Hop and Spark, including spaces and literal quotes. This checkpoint preceded SRC-04 implementation.
+
+SRC-04 attaches named PostgreSQL connection references to endpoints and resolves them per database operation. Destination preparation reuses one metadata connection per route and the established transactional loader. Hop metadata stores environment-variable references. Named native Hop reads use a streaming JDBC transform so the same property checks and literal credential handling apply in standalone runs.
+
+The focused PostgreSQL-enabled `mvn verify` passed 29 compiler tests, two backend smoke tests, and six integration tests in 3 minutes 4 seconds. The named-connection test used two disposable databases and checked inference, read-only validation, mapped APPEND and OVERWRITE, UPSERT, creation, batch size, rollback, and secret-free exports and diagnostics. The selected regressions covered default PostgreSQL connectivity and loading, CSV options, inference, and localized conversion.
+
+Standalone Hop 2.20.0 ran an export compiled with overridden table names and a cutoff of 190 and placed IDs `101` and `102` in the named archive database. Removing the target password caused a failure and preserved both rows. A separate disposable server using SCRAM authenticated the standalone run and returned SQLSTATE 28P01 for an incorrect password without leaking its value. Compiler tests also verified that invalid password declarations omit the submitted text.
+
+Final `mvn clean verify` with `ETL_VERIFY_PG=1` passed on 12 December 2026 in 20 minutes 45 seconds. All 90 tests passed, including 29 compiler tests, two backend smoke tests, and 59 integration tests, with zero failures, errors, or skips. The disposable PostgreSQL 17.7 server stopped after verification.
+
 ## Supported operations
 
 | Operation | Apache Hop | Apache Spark |

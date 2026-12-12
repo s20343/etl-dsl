@@ -339,12 +339,12 @@ final class HopPipelineBuilder {
     }
 
     private TransformMeta javaClass(String label, String name, String code,
-                                    List<UserDefinedJavaClassMeta.FieldInfo> fields, TransformMeta input) {
+                                    List<UserDefinedJavaClassMeta.FieldInfo> fields, TransformMeta... inputs) {
         var meta = new UserDefinedJavaClassMeta();
         meta.setDefault();
         meta.replaceDefinitions(List.of(new UserDefinedJavaClassDef(UserDefinedJavaClassDef.ClassType.TRANSFORM_CLASS, name, code)));
         meta.setFieldInfo(fields);
-        return add(label, meta, input);
+        return add(label, meta, inputs);
     }
 
     static String field(int index) {
@@ -429,6 +429,7 @@ final class HopPipelineBuilder {
     }
 
     private TransformMeta tableInput(Plan.Source source) {
+        if (source.endpoint().connection() != null) return namedTableInput(source);
         var meta = new TableInputMeta();
         meta.setDefault();
         meta.setConnection(HopBackend.CONNECTION);
@@ -444,6 +445,63 @@ final class HopPipelineBuilder {
             return field;
         }).toList());
         return add("PostgreSQL " + source.name(), meta);
+    }
+
+    private TransformMeta namedTableInput(Plan.Source source) {
+        var names = source.schema().names().stream().map(HopExpressions::string).collect(Collectors.joining(", "));
+        var types = source.schema().fields().stream().map(field -> javaType(field.type())).collect(Collectors.joining(", "));
+        var code = """
+                private com.etldsl.backend.PgRead rows;
+                %s
+                public boolean processRow() throws HopException {
+                    try {
+                        if (rows == null) rows = com.etldsl.backend.PgRead.open(namedPostgres(), %s,
+                            new String[]{%s}, new com.etldsl.types.Type[]{%s});
+                        Object[] row = rows.next();
+                        if (row == null) {
+                            setOutputDone();
+                            return false;
+                        }
+                        incrementLinesInput();
+                        putRow(data.outputRowMeta, row);
+                        return true;
+                    } catch (Exception failure) {
+                        throw new HopException(failure.getMessage(), failure);
+                    }
+                }
+                public void dispose() {
+                    try {
+                        if (rows != null) rows.close();
+                    } catch (java.sql.SQLException failure) {
+                        logError("Closing PostgreSQL source failed.", failure);
+                    } finally {
+                        super.dispose();
+                    }
+                }
+                """.formatted(namedPostgres(source.endpoint().connection()), HopExpressions.string(source.endpoint().location()), names, types);
+        var fields = source.schema().fields().stream().map(field -> javaField(field.name(),
+                PgSettings.readsAsText(field.type()) ? Type.STRING : field.type())).toList();
+        return javaClass("PostgreSQL " + source.name(), "ReadNamedPostgres", code, fields);
+    }
+
+    private String namedPostgres(Plan.PgConnection reference) {
+        return """
+                private com.etldsl.backend.PgSettings namedPostgres() throws Exception {
+                    org.apache.hop.core.database.DatabaseMeta connection = (org.apache.hop.core.database.DatabaseMeta)
+                        getPipeline().getMetadataProvider().getSerializer(org.apache.hop.core.database.DatabaseMeta.class).load(%s);
+                    if (connection == null) throw new HopException("Named PostgreSQL connection metadata is missing.");
+                    return com.etldsl.backend.PgSettings.fromEnvironment(System.getenv(), new com.etldsl.ir.Plan.PgConnection(
+                        %s, environmentName(connection.getHostname()), environmentName(connection.getPort()),
+                        environmentName(connection.getDatabaseName()), environmentName(connection.getUsername()),
+                        environmentName(connection.getPassword())));
+                }
+                private String environmentName(String reference) throws HopException {
+                    if (reference == null || !reference.startsWith("${") || !reference.endsWith("}")) {
+                        throw new HopException("Named PostgreSQL metadata must contain environment-variable references.");
+                    }
+                    return reference.substring(2, reference.length() - 1);
+                }
+                """.formatted(HopExpressions.string(HopBackend.connectionName(reference)), HopExpressions.string(reference.name()));
     }
 
     private TransformMeta validate(Plan.Validate validation) {
@@ -892,7 +950,8 @@ final class HopPipelineBuilder {
         var names = output.schema().names().stream().map(HopExpressions::string).collect(Collectors.joining(", "));
         var types = output.schema().fields().stream().map(field -> javaType(field.type())).collect(Collectors.joining(", "));
         var keys = output.keys().stream().map(HopExpressions::string).collect(Collectors.joining(", "));
-        var stage = "com.etldsl.backend.PgLoad.open(postgresVariables(), "
+        var reference = output.endpoint().connection();
+        var stage = "com.etldsl.backend.PgLoad.open(" + (reference == null ? "postgresVariables()" : "namedPostgres()") + ", "
                 + HopExpressions.string(output.endpoint().location()) + ", " + HopExpressions.string(output.mode().name())
                 + ", new String[]{" + names + "}, new com.etldsl.types.Type[]{" + types + "}, new String[]{" + keys + "}, "
                 + output.createIfMissing() + ", " + output.batchSize() + ")";
@@ -910,7 +969,7 @@ final class HopPipelineBuilder {
         var fields = physical(output.schema());
         // Keep the destination names visible in the native Select Values metadata.
         // The stage receives the values in explicit destination column order.
-        stageOutput(PgSettings.destinationLabel(output), stage, variables,
+        stageOutput(PgSettings.destinationLabel(output), stage, reference == null ? variables : namedPostgres(reference),
                 select("Map PostgreSQL " + output.dataset(), input, fields, output.schema().names()));
     }
 

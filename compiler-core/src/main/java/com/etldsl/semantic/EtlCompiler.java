@@ -30,7 +30,13 @@ public final class EtlCompiler {
     }
 
     public Plan compile(String source, SourceSchemaResolver schemas) {
-        return new Analysis(schemas).compile(new AstParser().parse(source));
+        return compile(source, schemas, Map.of());
+    }
+
+    /** A null override explicitly binds a typed NULL. All other values are literal text. */
+    public Plan compile(String source, SourceSchemaResolver schemas, Map<String, String> overrides) {
+        var program = new AstParser().parse(source);
+        return new Analysis(schemas, PipelineParameters.bind(program, overrides)).compile(program);
     }
 
     private static CompilationException error(Position position, String detail) {
@@ -39,15 +45,19 @@ public final class EtlCompiler {
 
     private static final class Analysis {
         private final SourceSchemaResolver schemas;
+        private final Map<String, Plan.Literal> parameters;
+        private final Map<String, Plan.PgConnection> connections = new LinkedHashMap<>();
         private final Map<String, Plan.Dataset> datasets = new LinkedHashMap<>();
         private final List<Plan.Output> outputs = new ArrayList<>();
         private final Set<Plan.Endpoint> destinations = new HashSet<>();
 
-        private Analysis(SourceSchemaResolver schemas) {
+        private Analysis(SourceSchemaResolver schemas, Map<String, Plan.Literal> parameters) {
             this.schemas = schemas;
+            this.parameters = parameters;
         }
 
         Plan compile(Ast.Program program) {
+            program.connections().forEach(this::connection);
             for (var statement : program.statements()) {
                 switch (statement) {
                     case Ast.Source source -> define(source.name(), source.position(), source(source));
@@ -57,6 +67,29 @@ public final class EtlCompiler {
             }
             if (outputs.isEmpty()) throw error(new Position(1, 1), "Pipeline requires at least one OUTPUT.");
             return new Plan(program.name(), List.copyOf(datasets.values()), outputs);
+        }
+
+        private void connection(Ast.Connection declaration) {
+            var name = declaration.name().toLowerCase(java.util.Locale.ROOT);
+            if (connections.containsKey(name)) {
+                throw error(declaration.position(), "Duplicate PostgreSQL connection '" + declaration.name() + "'.");
+            }
+            var properties = new LinkedHashMap<String, String>();
+            for (var property : declaration.properties()) {
+                if (!property.environment().matches("[A-Za-z_][A-Za-z_0-9]*")) {
+                    throw error(property.position(), "Invalid environment-variable name for " + property.name() + ".");
+                }
+                if (properties.putIfAbsent(property.name(), property.environment()) != null) {
+                    throw error(property.position(), "Duplicate " + property.name() + " for connection '" + declaration.name() + "'.");
+                }
+            }
+            for (var property : List.of("HOST", "PORT", "DATABASE", "USER", "PASSWORD")) {
+                if (!properties.containsKey(property)) {
+                    throw error(declaration.position(), "Connection '" + declaration.name() + "' requires " + property + " ENV.");
+                }
+            }
+            connections.put(name, new Plan.PgConnection(declaration.name(), properties.get("HOST"),
+                    properties.get("PORT"), properties.get("DATABASE"), properties.get("USER"), properties.get("PASSWORD")));
         }
 
         private void output(Ast.Output output) {
@@ -82,7 +115,7 @@ public final class EtlCompiler {
                     throw error(output.position(), Plan.Output.batchSizeRequirement());
                 }
             }
-            if (!destinations.add(new Plan.Endpoint(endpoint.format(), endpoint.location()))) {
+            if (!destinations.add(new Plan.Endpoint(endpoint.format(), endpoint.location(), CsvOptions.DEFAULT, endpoint.connection()))) {
                 throw error(output.position(), "Duplicate output destination '" + endpoint.location() + "'.");
             }
             if (!output.mapping().isEmpty()) {
@@ -171,7 +204,11 @@ public final class EtlCompiler {
         }
 
         private Plan.Endpoint endpoint(Ast.Endpoint ast, boolean source) {
-            var location = ast.location();
+            var value = (Plan.Literal) expression(ast.location(), null);
+            if (!value.type().isString() || value.value() == null) {
+                throw error(ast.location().position(), "A connector location requires a non-NULL STRING.");
+            }
+            var location = (String) value.value();
             if (ast.format() == Ast.Format.POSTGRESQL) {
                 if (!location.matches("[A-Za-z_][A-Za-z_0-9]*(\\.[A-Za-z_][A-Za-z_0-9]*)?")) {
                     throw error(ast.position(), "PostgreSQL location must be table or schema.table.");
@@ -182,7 +219,15 @@ public final class EtlCompiler {
                     || location.contains("?") || location.contains("[") || location.contains("]")) {
                 throw error(ast.position(), "CSV location must be a nonempty local path without glob characters.");
             }
-            return new Plan.Endpoint(Plan.Format.valueOf(ast.format().name()), location, csvOptions(ast, source));
+            Plan.PgConnection connection = null;
+            if (ast.connection() != null) {
+                if (ast.format() != Ast.Format.POSTGRESQL) {
+                    throw error(ast.position(), "CONNECTION applies only to PostgreSQL endpoints.");
+                }
+                connection = connections.get(ast.connection().toLowerCase(java.util.Locale.ROOT));
+                if (connection == null) throw error(ast.position(), "Unknown PostgreSQL connection '" + ast.connection() + "'.");
+            }
+            return new Plan.Endpoint(Plan.Format.valueOf(ast.format().name()), location, csvOptions(ast, source), connection);
         }
 
         private CsvOptions csvOptions(Ast.Endpoint endpoint, boolean source) {
@@ -635,12 +680,19 @@ public final class EtlCompiler {
             return switch (ast) {
                 case Ast.Column column -> column(column, input);
                 case Ast.Literal literal -> literal(literal);
+                case Ast.ParameterRef parameter -> parameter(parameter);
                 case Ast.Cast cast -> cast(cast, input);
                 case Ast.Binary binary -> binary(binary, input);
                 case Ast.Unary unary -> unary(unary, input);
                 case Ast.Call call -> call(call, input);
                 case Ast.Case conditional -> conditional(conditional, input);
             };
+        }
+
+        private Plan.Literal parameter(Ast.ParameterRef reference) {
+            var value = parameters.get(reference.name());
+            if (value == null) throw error(reference.position(), "Unknown parameter '" + reference.name() + "'.");
+            return value;
         }
 
         private Plan.Expr call(Ast.Call call, Plan.Dataset input) {
@@ -697,6 +749,12 @@ public final class EtlCompiler {
                     var arg = call.arguments().get(1);
                     String text = arg instanceof Ast.Literal literal && literal.kind() == Ast.LiteralKind.NUMBER
                             ? literal.value() : "";
+                    if (arg instanceof Ast.ParameterRef reference) {
+                        var value = parameter(reference);
+                        if (Type.INTEGER.equals(value.type()) || Type.LONG.equals(value.type())) {
+                            text = java.util.Objects.toString(value.value(), "");
+                        }
+                    }
                     scale = nonnegativeInteger(text, Type.MAX_PRECISION, arg.position(), "ROUND precision");
                 }
                 if (type.isDecimal() && function != Plan.AdvancedFunction.ABS) {
@@ -756,9 +814,15 @@ public final class EtlCompiler {
         }
 
         private Plan.TimeUnit timeUnit(Ast.Expr argument) {
-            if (argument instanceof Ast.Literal literal && literal.kind() == Ast.LiteralKind.STRING) {
+            String text = argument instanceof Ast.Literal literal && literal.kind() == Ast.LiteralKind.STRING
+                    ? literal.value() : null;
+            if (argument instanceof Ast.ParameterRef reference) {
+                var value = parameter(reference);
+                if (value.type().isString()) text = (String) value.value();
+            }
+            if (text != null) {
                 try {
-                    return Plan.TimeUnit.valueOf(literal.value().toUpperCase(java.util.Locale.ROOT));
+                    return Plan.TimeUnit.valueOf(text.toUpperCase(java.util.Locale.ROOT));
                 } catch (IllegalArgumentException ignored) {
                     // Report the accepted unit literals below.
                 }

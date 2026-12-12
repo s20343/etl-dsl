@@ -11,11 +11,14 @@ public final class Ast {
     public enum Function { SUM, COUNT, AVG, MIN, MAX }
     public enum LiteralKind { NUMBER, STRING, BOOLEAN, DATE, TIMESTAMP, NULL }
 
-    public record Program(String name, List<Statement> statements) {}
+    public record Program(String name, List<Parameter> parameters, List<Connection> connections, List<Statement> statements) {}
+    public record Parameter(String name, Type type, Literal defaultValue, Position position) {}
+    public record Connection(String name, List<ConnectionProperty> properties, Position position) {}
+    public record ConnectionProperty(String name, String environment, Position position) {}
     public sealed interface Statement permits Source, Transform, Output {
         Position position();
     }
-    public record Endpoint(Format format, String location, List<CsvOption> csvOptions, Position position) {}
+    public record Endpoint(Format format, Expr location, List<CsvOption> csvOptions, String connection, Position position) {}
     public record CsvOption(String name, List<String> arguments, Position position) {}
     public record FormatClause(String text, Position position) {}
     public record Field(String name, Type type, FormatClause format, Position position) {}
@@ -63,11 +66,12 @@ public final class Ast {
     public record Projection(Expr expr, String alias, Position position) {}
     public record Aggregate(Function function, Column column, String alias, Position position) {}
 
-    public sealed interface Expr permits Column, Literal, Binary, Unary, Cast, Call, Case {
+    public sealed interface Expr permits Column, Literal, ParameterRef, Binary, Unary, Cast, Call, Case {
         Position position();
     }
     public record Column(String qualifier, String name, Position position) implements Expr {}
     public record Literal(LiteralKind kind, String value, Position position) implements Expr {}
+    public record ParameterRef(String name, Position position) implements Expr {}
     public record Binary(String operator, Expr left, Expr right, Position position) implements Expr {}
     public record Unary(String operator, Expr operand, Position position) implements Expr {}
     public record Cast(Expr operand, Type type, FormatClause format, boolean truncate, Position position) implements Expr {}

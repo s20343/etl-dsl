@@ -2,7 +2,6 @@ package com.etldsl.cli;
 
 import com.etldsl.backend.Backend;
 import com.etldsl.backend.ExecutionContext;
-import com.etldsl.backend.PgSettings;
 import com.etldsl.diagnostics.CompilationException;
 import com.etldsl.ir.Plan;
 import com.etldsl.semantic.EtlCompiler;
@@ -10,7 +9,11 @@ import com.etldsl.semantic.EtlCompiler;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.ServiceLoader;
 import java.util.concurrent.Callable;
 import picocli.CommandLine;
@@ -48,15 +51,42 @@ public final class Etl implements Runnable {
         @Parameters(index = "0", paramLabel = "DSL_FILE", description = "Path to the .etl program.")
         Path file;
 
+        @Option(names = "--param", paramLabel = "NAME=VALUE", description = "Override a typed pipeline parameter. Repeat for multiple values.")
+        List<String> parameterValues = new ArrayList<>();
+
+        @Option(names = "--param-null", paramLabel = "NAME", description = "Set a pipeline parameter to NULL.")
+        List<String> nullParameters = new ArrayList<>();
+
         @Spec CommandLine.Model.CommandSpec command;
 
         Plan plan() throws IOException {
-            return new EtlCompiler().compile(Files.readString(file), context(Path.of("output/hop"))::inferSchema);
+            return new EtlCompiler().compile(Files.readString(file), context(Path.of("output/hop"))::inferSchema, parameters());
+        }
+
+        private Map<String, String> parameters() {
+            var result = new LinkedHashMap<String, String>();
+            for (String assignment : parameterValues) {
+                int equals = assignment.indexOf('=');
+                if (equals < 1) throw parameterError("--param requires NAME=VALUE.");
+                addParameter(result, assignment.substring(0, equals), assignment.substring(equals + 1));
+            }
+            for (String name : nullParameters) addParameter(result, name, null);
+            return result;
+        }
+
+        private void addParameter(Map<String, String> values, String name, String value) {
+            if (!name.matches("[A-Za-z_][A-Za-z_0-9]*")) throw parameterError("Invalid pipeline parameter name.");
+            if (values.containsKey(name)) throw parameterError("Duplicate override for parameter '" + name + "'.");
+            values.put(name, value);
+        }
+
+        private CommandLine.ParameterException parameterError(String message) {
+            return new CommandLine.ParameterException(command.commandLine(), message);
         }
 
         ExecutionContext context(Path artifacts) {
             return new ExecutionContext(file.toAbsolutePath().normalize().getParent(), artifacts.toAbsolutePath().normalize(),
-                    PgSettings.fromEnvironment(System.getenv()));
+                    System.getenv());
         }
     }
 
@@ -70,7 +100,7 @@ public final class Etl implements Runnable {
             if (checkDestinations) {
                 var context = context(Path.of("output/hop"));
                 context.checkFiles(plan, false);
-                context.postgres().prepare(plan);
+                context.preparePostgres(plan);
             }
             command.commandLine().getOut().printf("%s is valid (%d datasets, %d outputs).%n",
                     plan.name(), plan.datasets().size(), plan.outputs().size());

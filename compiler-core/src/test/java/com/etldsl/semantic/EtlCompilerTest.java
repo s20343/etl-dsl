@@ -9,9 +9,107 @@ import com.etldsl.types.Schema;
 import com.etldsl.types.TextFormat;
 import com.etldsl.types.Type;
 import java.util.List;
+import java.util.Map;
 import org.junit.jupiter.api.Test;
 
 class EtlCompilerTest {
+    @Test
+    void validatesNamedPostgresDeclarationsAndRoutesIdenticalTableNamesIndependently() {
+        var properties = "HOST ENV \"PG_HOST\" PORT ENV \"PG_PORT\" DATABASE ENV \"PG_DB\" "
+                + "USER ENV \"PG_USER\" PASSWORD ENV \"PG_SECRET\"";
+        var declaration = "CONNECTION origin POSTGRESQL " + properties + "\n";
+        var pipeline = "PIPELINE named\n" + declaration + declaration.replace("origin", "target") + """
+                SOURCE input FROM POSTGRESQL "table_data" CONNECTION ORIGIN SCHEMA (id INTEGER)
+                OUTPUT input TO POSTGRESQL "archive" CONNECTION origin
+                OUTPUT input TO POSTGRESQL "archive" CONNECTION target
+                """;
+        var plan = compiler.compile(pipeline);
+        var source = (Plan.Source) plan.datasets().getFirst();
+        assertEquals("origin", source.endpoint().connection().name());
+        assertEquals("PG_SECRET", source.endpoint().connection().password());
+        assertEquals(List.of("origin", "target"), plan.outputs().stream()
+                .map(output -> output.endpoint().connection().name()).toList());
+        assertFalse(source.endpoint().toString().contains("PG_SECRET"));
+
+        for (var invalid : Map.of(
+                pipeline.replace("CONNECTION target POSTGRESQL", "CONNECTION ORIGIN POSTGRESQL"), "Duplicate PostgreSQL connection",
+                pipeline.replace("CONNECTION ORIGIN SCHEMA", "CONNECTION absent SCHEMA"), "Unknown PostgreSQL connection",
+                pipeline.replace("PASSWORD ENV \"PG_SECRET\"", ""), "requires PASSWORD ENV",
+                pipeline.replace("PORT ENV \"PG_PORT\"", "HOST ENV \"PG_PORT\""), "Duplicate HOST",
+                pipeline.replace("\"PG_SECRET\"", "\"invalid env name\""), "Invalid environment-variable name",
+                pipeline.replace("PASSWORD ENV \"PG_SECRET\"", "PASSWORD \"plaintext\""), "PASSWORD requires ENV",
+                pipeline.replace("OUTPUT input TO POSTGRESQL \"archive\" CONNECTION target", "OUTPUT input TO CSV \"archive\" CONNECTION target"),
+                "applies only to PostgreSQL endpoints",
+                pipeline.replace("CONNECTION target\n", "CONNECTION origin\n"), "Duplicate output destination").entrySet()) {
+            var failure = assertThrows(CompilationException.class, () -> compiler.compile(invalid.getKey()));
+            assertTrue(failure.getMessage().contains(invalid.getValue()), failure.getMessage());
+            assertFalse(failure.getMessage().contains("plaintext"));
+        }
+        var malformedPassword = pipeline.replace("ENV \"PG_SECRET\"", "\"plaintext\\q\"");
+        var failure = assertThrows(CompilationException.class, () -> compiler.compile(malformedPassword));
+        assertTrue(failure.getMessage().contains("Syntax error"));
+        assertFalse(failure.getMessage().contains("plaintext"));
+    }
+
+    @Test
+    void bindsTypedParametersBeforeInferenceAndValidatesConnectorLocations() {
+        String program = """
+                PIPELINE Demo
+                PARAM path STRING
+                PARAM target STRING DEFAULT "archive"
+                PARAM cutoff DECIMAL(8,2) DEFAULT -1.25
+                PARAM day DATE DEFAULT DATE "2026-04-30"
+                PARAM when_at TIMESTAMP DEFAULT "2026-04-30T12:15:00"
+                PARAM label STRING(8) DEFAULT ""
+                PARAM enabled BOOLEAN DEFAULT TRUE
+                PARAM nullable INTEGER DEFAULT NULL
+                SOURCE input FROM CSV $path SCHEMA INFER
+                TRANSFORM selected AS SELECT input COLUMNS
+                    $cutoff AS amount, $day AS posted, $when_at AS booked, $label AS label,
+                    $enabled AS enabled, $nullable IS NULL AS missing
+                OUTPUT selected TO POSTGRESQL $target
+                """;
+        var plan = compiler.compile(program, (endpoint, overrides) -> {
+            assertEquals("team input=April.csv", endpoint.location());
+            return new Schema(List.of(new Schema.Field("id", Type.INTEGER)));
+        }, Map.of("path", "team input=April.csv", "cutoff", "12.5"));
+        assertEquals("public.archive", plan.outputs().getFirst().endpoint().location());
+        var columns = ((Plan.Projection) plan.datasets().getLast()).selections();
+        assertEquals(new Plan.Literal(new java.math.BigDecimal("12.50"), Type.decimal(8, 2)), columns.getFirst().expression());
+        assertEquals(new Plan.Literal("", Type.string(8)), columns.get(3).expression());
+        assertEquals(List.of(Type.decimal(8, 2), Type.DATE, Type.TIMESTAMP, Type.string(8), Type.BOOLEAN, Type.BOOLEAN),
+                columns.stream().map(selection -> selection.expression().type()).toList());
+        assertTrue(assertThrows(CompilationException.class, () -> compiler.compile(program)).getMessage().contains("Missing required parameter 'path'"));
+        var explicit = program.replace("SCHEMA INFER", "SCHEMA (id INTEGER)");
+        for (var entry : Map.of("wrong", "Unknown parameter", "cutoff", "precision loss", "label", "truncation",
+                "target", "table or schema.table", "enabled", "invalid BOOLEAN",
+                "day", "invalid DATE", "when_at", "invalid TIMESTAMP").entrySet()) {
+            String value = switch (entry.getKey()) {
+                case "cutoff" -> "12.501";
+                case "label" -> "much too long";
+                case "target" -> "archive; DROP TABLE customers";
+                case "day" -> "2026-04-31";
+                case "when_at" -> "2026-04-30T12:15:00Z";
+                default -> "invalid";
+            };
+            var failure = assertThrows(CompilationException.class, () -> compiler.compile(explicit,
+                    (endpoint, overrides) -> fail("Should not infer"), Map.of("path", "input.csv", entry.getKey(), value)));
+            assertTrue(failure.getMessage().toLowerCase(java.util.Locale.ROOT)
+                    .contains(entry.getValue().toLowerCase(java.util.Locale.ROOT)), failure.getMessage());
+        }
+        for (var invalid : Map.of(
+                explicit.replace("PARAM target STRING", "PARAM path STRING\nPARAM target STRING"), "Duplicate parameter",
+                explicit.replace("DEFAULT -1.25", "DEFAULT TRUE"), "must be a DECIMAL",
+                explicit.replace("DEFAULT -1.25", "DEFAULT 10000000"), "overflow",
+                explicit.replace("CSV $path", "CSV $nullable"), "requires a non-NULL STRING",
+                explicit.replace("CSV $path", "CSV $unknown"), "Unknown parameter").entrySet()) {
+            var failure = assertThrows(CompilationException.class, () -> compiler.compile(invalid.getKey(),
+                    (endpoint, overrides) -> fail("Should not infer"), Map.of("path", "input.csv")));
+            assertTrue(failure.getMessage().toLowerCase(java.util.Locale.ROOT)
+                    .contains(invalid.getValue().toLowerCase(java.util.Locale.ROOT)), failure.getMessage());
+        }
+    }
+
     private final EtlCompiler compiler = new EtlCompiler();
     private final String source = """
             PIPELINE sample

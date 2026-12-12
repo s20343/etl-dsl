@@ -46,6 +46,79 @@ The example writes to `public.sales_report` and reads it back into `public.sales
 
 Connection properties come from `ETL_PG_HOST`, `ETL_PG_PORT`, `ETL_PG_DATABASE`, `ETL_PG_USER`, and `ETL_PG_PASSWORD`. The defaults are `127.0.0.1`, `5433`, `etl`, and `etl` for the first four values. PostgreSQL execution requires a password value. PostgreSQL sources with explicit schemas must have columns compatible with the declared types. Supported SQL types include `text`, `varchar(n)`, `smallint`, `integer`, `bigint`, `numeric(p,s)`, `boolean`, `date`, and `timestamp without time zone`.
 
+## Reusing a pipeline with parameters
+
+Declare `PARAM name TYPE` after `PIPELINE`, before sources and transformations. Add `DEFAULT` followed by a typed literal, or supply a value each time you use the pipeline.
+
+```text
+PIPELINE CustomerReport
+PARAM input_file STRING DEFAULT "customers.csv"
+PARAM output_file STRING
+PARAM minimum_amount DECIMAL(12,2) DEFAULT 1000
+SOURCE customers FROM CSV $input_file SCHEMA (id INTEGER, name STRING, amount DECIMAL(12,2))
+TRANSFORM eligible AS FILTER customers WHERE amount >= $minimum_amount
+OUTPUT eligible TO CSV $output_file
+```
+
+`validate`, `explain`, `compile`, and `run` accept repeated `--param NAME=VALUE` and `--param-null NAME` options. Names are case-sensitive. Values use the declared DSL type and its normal checked conversions. Use ISO dates and local ISO timestamps for temporal overrides. A quoted shell argument such as `'label=April priority orders'` preserves spaces. The first equals sign separates the name and value. `--param 'label='` supplies an empty string, `--param label=NULL` supplies the text `NULL` for a string, and `--param-null label` supplies SQL NULL. `DEFAULT NULL` defines a nullable default.
+
+Parameters are resolved as typed literals before schema inference or destination checks. Use `$name` in scalar expressions and as a whole CSV path or PostgreSQL table argument. Paths stay relative to the DSL file. Table names must be `table` or `schema.table`. Native Hop exports contain the resolved parameters. Recompile to use different parameter values.
+
+```powershell
+.\etl.ps1 validate examples/parameterized-report.etl --param minimum_amount=190
+.\etl.ps1 explain examples/parameterized-report.etl --param minimum_amount=190
+.\etl.ps1 run examples/parameterized-report.etl --backend hop --param minimum_amount=190
+.\etl.ps1 run examples/parameterized-report.etl --backend spark --param minimum_amount=190
+Get-Content output/parameterized-report.csv
+```
+
+The override returns order IDs `101` and `102`. With the default cutoff of 150, the report also includes `103`.
+
+## Named PostgreSQL connections
+
+```text
+CONNECTION archive POSTGRESQL
+    HOST ENV "ARCHIVE_HOST"
+    PORT ENV "ARCHIVE_PORT"
+    DATABASE ENV "ARCHIVE_DB"
+    USER ENV "ARCHIVE_USER"
+    PASSWORD ENV "ARCHIVE_PASSWORD"
+OUTPUT orders TO POSTGRESQL "order_archive" CONNECTION archive
+    MODE UPSERT KEY (order_id) CREATE IF NOT EXISTS BATCH SIZE 2
+```
+
+Declare connections after `PIPELINE` and before sources and transformations. Connection names are case-insensitive. Supply all five properties as environment-variable references. A named connection needs a hostname or IPv4 address, a port from 1 to 65535, a database name with letters, digits, underscores or hyphens, and a valid PostgreSQL role and password. Put `CONNECTION name` immediately after the table on a PostgreSQL source or destination. Endpoints without a name use `ETL_PG_*`.
+
+An inferred PostgreSQL source needs its selected connection during validation, explanation, compilation, and execution. Explicit source schemas and destination credentials are checked when the operation connects, including `validate --check-destinations`. Native Hop metadata stores environment-variable references, and a standalone run reads those values from its process environment. The referenced environment values can change between runs with compatible schemas. Each destination commits its own transaction on its selected database.
+
+To try `examples/named-postgres.etl`, start the Compose development database and load the `.env` variables above. The setup commands create a demo source table and a separate archive database. Run them once in a development environment where those names are available.
+
+```powershell
+docker compose exec -T postgres createdb -U $env:ETL_PG_USER etl_named_archive
+docker compose exec -T postgres psql -v ON_ERROR_STOP=1 -U $env:ETL_PG_USER -d $env:ETL_PG_DATABASE -c 'CREATE TABLE public.named_order_source (order_id integer PRIMARY KEY, customer_id integer, amount numeric(12,2))'
+Get-Content datasets/orders.csv | docker compose exec -T postgres psql -v ON_ERROR_STOP=1 -U $env:ETL_PG_USER -d $env:ETL_PG_DATABASE -c '\copy public.named_order_source FROM STDIN WITH (FORMAT CSV, HEADER TRUE)'
+
+foreach ($prefix in @('ORDER_SOURCE', 'ORDER_ARCHIVE')) {
+    [Environment]::SetEnvironmentVariable("${prefix}_HOST", $env:ETL_PG_HOST, 'Process')
+    [Environment]::SetEnvironmentVariable("${prefix}_PORT", $env:ETL_PG_PORT, 'Process')
+    [Environment]::SetEnvironmentVariable("${prefix}_USER", $env:ETL_PG_USER, 'Process')
+    [Environment]::SetEnvironmentVariable("${prefix}_PASSWORD", $env:ETL_PG_PASSWORD, 'Process')
+}
+$env:ORDER_SOURCE_DB = $env:ETL_PG_DATABASE
+$env:ORDER_ARCHIVE_DB = 'etl_named_archive'
+
+.\etl.ps1 validate examples/named-postgres.etl --check-destinations --param minimum_amount=190
+.\etl.ps1 run examples/named-postgres.etl --backend hop --param minimum_amount=190
+.\etl.ps1 run examples/named-postgres.etl --backend spark --param minimum_amount=190
+docker compose exec -T postgres psql -U $env:ETL_PG_USER -d $env:ORDER_ARCHIVE_DB -c 'SELECT * FROM public.named_order_archive ORDER BY order_id'
+```
+
+The archive database contains order IDs `101` and `102` once each. For standalone Hop, compile the example with the same override and use `NamedPostgresArchive.hpl` with the `etl-local` run configuration and the same environment variables.
+
+The PostgreSQL-enabled Maven suite creates and drops two isolated databases for named-connection testing. Run it on a disposable server with a verification role that has `CREATEDB`.
+
+The final 12 December 2026 verification passed all 90 tests with PostgreSQL 17.7 enabled. Standalone Hop loaded the named target and preserved its rows when a credential was unavailable.
+
 ## Configuring CSV files
 
 ```text

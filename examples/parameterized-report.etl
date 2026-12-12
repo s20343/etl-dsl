@@ -1,0 +1,9 @@
+PIPELINE CustomerReport
+PARAM input_file STRING DEFAULT "../datasets/orders.csv"
+PARAM output_file STRING DEFAULT "../output/parameterized-report.csv"
+PARAM minimum_amount DECIMAL(12,2) DEFAULT 150
+
+SOURCE orders FROM CSV $input_file SCHEMA (order_id INTEGER, customer_id INTEGER, amount DECIMAL(12,2))
+TRANSFORM eligible AS FILTER orders WHERE amount >= $minimum_amount
+TRANSFORM ordered AS SORT eligible BY order_id
+OUTPUT ordered TO CSV $output_file

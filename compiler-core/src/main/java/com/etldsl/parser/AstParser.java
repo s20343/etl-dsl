@@ -17,6 +17,14 @@ public final class AstParser {
             @Override
             public void syntaxError(Recognizer<?, ?> recognizer, Object symbol, int line, int column,
                                     String message, RecognitionException error) {
+                if (recognizer instanceof EtlDslLexer) {
+                    // The lexer can include a fragment of malformed quoted input in its default message.
+                    message = "Invalid token or quoted text.";
+                } else if (recognizer instanceof EtlDslParser parser
+                        && parser.getContext() instanceof EtlDslParser.ConnectionPropertyContext property
+                        && property.getStart().getType() == EtlDslParser.PASSWORD) {
+                    message = "PASSWORD requires ENV followed by a quoted environment-variable name.";
+                }
                 throw new CompilationException("Syntax", new Position(line, column + 1), message);
             }
         };
@@ -97,7 +105,34 @@ public final class AstParser {
                     statements.add((Ast.Statement) visit(child));
                 }
             }
-            return new Ast.Program(ctx.identifier().getText(), List.copyOf(statements));
+            return new Ast.Program(ctx.identifier().getText(), ctx.parameter().stream().map(this::visitParameter).toList(),
+                    ctx.connectionDecl().stream().map(this::visitConnectionDecl).toList(), List.copyOf(statements));
+        }
+
+        @Override public Ast.Connection visitConnectionDecl(EtlDslParser.ConnectionDeclContext ctx) {
+            var properties = ctx.connectionProperty().stream().map(property -> new Ast.ConnectionProperty(
+                    keyword(property.getStart().getText()), unquote(property.TEXT()), position(property))).toList();
+            return new Ast.Connection(ctx.identifier().getText(), properties, position(ctx));
+        }
+
+        @Override public Ast.Parameter visitParameter(EtlDslParser.ParameterContext ctx) {
+            return new Ast.Parameter(ctx.identifier().getText(), type(ctx.type()),
+                    ctx.parameterDefault() == null ? null : visitParameterDefault(ctx.parameterDefault()), position(ctx));
+        }
+
+        @Override public Ast.Literal visitParameterDefault(EtlDslParser.ParameterDefaultContext ctx) {
+            if (ctx.typeParameter() != null) {
+                return new Ast.Literal(Ast.LiteralKind.NUMBER, ctx.getText(), position(ctx));
+            }
+            if (ctx.NULL() != null) return new Ast.Literal(Ast.LiteralKind.NULL, null, position(ctx));
+            if (ctx.TEXT() == null) return new Ast.Literal(Ast.LiteralKind.BOOLEAN, ctx.getText(), position(ctx));
+            var kind = ctx.DATE() != null ? Ast.LiteralKind.DATE
+                    : ctx.TIMESTAMP() != null ? Ast.LiteralKind.TIMESTAMP : Ast.LiteralKind.STRING;
+            return new Ast.Literal(kind, unquote(ctx.TEXT()), position(ctx));
+        }
+
+        @Override public Ast.ParameterRef visitParameterRef(EtlDslParser.ParameterRefContext ctx) {
+            return new Ast.ParameterRef(ctx.identifier().getText(), position(ctx));
         }
 
         @Override public Ast.Source visitSource(EtlDslParser.SourceContext ctx) {
@@ -131,7 +166,11 @@ public final class AstParser {
                         : option.TEXT().stream().map(AstParser::unquote).toList();
                 return new Ast.CsvOption(name, arguments, position(option));
             }).toList();
-            return new Ast.Endpoint(format, unquote(ctx.TEXT()), options, position(ctx));
+            var location = ctx.parameterRef() == null
+                    ? new Ast.Literal(Ast.LiteralKind.STRING, unquote(ctx.TEXT()), position(ctx.TEXT().getSymbol()))
+                    : visitParameterRef(ctx.parameterRef());
+            var connection = ctx.identifier() == null ? null : ctx.identifier().getText();
+            return new Ast.Endpoint(format, location, options, connection, position(ctx));
         }
 
         @Override public Ast.Transform visitTransform(EtlDslParser.TransformContext ctx) {
@@ -297,6 +336,7 @@ public final class AstParser {
         }
 
         @Override public Ast.Expr visitAtom(EtlDslParser.AtomContext ctx) {
+            if (ctx.parameterRef() != null) return visitParameterRef(ctx.parameterRef());
             if (ctx.column() != null) return visitColumn(ctx.column());
             if (ctx.call() != null) return visitCall(ctx.call());
             if (ctx.caseExpr() != null) return visitCaseExpr(ctx.caseExpr());
