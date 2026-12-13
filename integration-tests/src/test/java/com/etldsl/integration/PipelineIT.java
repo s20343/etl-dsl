@@ -2126,6 +2126,171 @@ class PipelineIT {
     }
 
     @Test
+    void extractsTypedPostgresQueriesThroughDefaultAndNamedConnections() throws Exception {
+        String schema = "etl_query_" + UUID.randomUUID().toString().replace("-", "");
+        try (var connection = postgresConnection(); var sql = connection.createStatement()) {
+            sql.execute("CREATE SCHEMA " + schema);
+            try {
+                sql.execute("CREATE TABLE " + schema + ".orders (id integer, label varchar(8), amount numeric(28,6),"
+                        + " stamp timestamp, posted date, paid boolean)");
+                sql.execute("CREATE TABLE " + schema + ".chosen (id integer)");
+                sql.execute("INSERT INTO " + schema + ".chosen VALUES (1), (2)");
+                sql.execute("INSERT INTO " + schema + ".orders VALUES "
+                        + "(1, '', 123456789012345678.123456, TIMESTAMP '2026-04-30 12:15:00.999999', DATE '2024-02-29', TRUE),"
+                        + "(2, NULL, 0.000001, NULL, NULL, TRUE), (3, 'ignored', 12.000000, NULL, NULL, FALSE)");
+                var records = "WITH matched AS (SELECT o.* FROM " + schema + ".orders o JOIN "
+                        + schema + ".chosen c ON o.id = c.id) SELECT id AS order_id, label, amount, stamp, posted,"
+                        + " paid, current_setting('transaction_read_only')::varchar(3) AS read_mode FROM matched WHERE paid";
+                var totals = "SELECT count(*) AS records, sum(amount) AS total FROM " + schema + ".orders WHERE paid";
+                var environment = queryEnvironment(System.getenv().getOrDefault("ETL_PG_USER", "etl"),
+                        System.getenv().getOrDefault("ETL_PG_PASSWORD", ""));
+                var program = Files.writeString(temp.resolve("postgres-query.etl"), """
+                        PIPELINE QueryResults
+                        """ + queryConnection() + """
+                        SOURCE orders FROM POSTGRESQL QUERY %s SCHEMA INFER
+                        SOURCE totals FROM POSTGRESQL QUERY %s CONNECTION reader
+                            SCHEMA INFER OVERRIDE (total DECIMAL(28,6))
+                        SOURCE empty_rows FROM POSTGRESQL QUERY %s SCHEMA (order_id INTEGER)
+                        TRANSFORM ordered AS SORT orders BY order_id ASC
+                        TRANSFORM for_db AS SELECT ordered COLUMNS order_id, label, amount
+                        OUTPUT ordered TO JSON "orders.json"
+                        OUTPUT totals TO CSV "totals.csv"
+                        OUTPUT empty_rows TO JSON "empty.json"
+                        OUTPUT for_db TO POSTGRESQL "%s.loaded" MODE OVERWRITE CREATE IF NOT EXISTS
+                        """.formatted(queryLiteral(records), queryLiteral(totals),
+                        queryLiteral("SELECT id AS order_id FROM " + schema + ".orders WHERE FALSE"), schema));
+                assertSuccess(cli(environment, "validate", program, null, "--check-destinations"));
+                var explain = cli(environment, "explain", program, null);
+                assertSuccess(explain);
+                assertTrue(explain.log().contains("connection=reader"), explain.log());
+                assertFalse(explain.log().contains("current_setting"), explain.log());
+                assertSuccess(cli(environment, "compile", program, "hop"));
+                var fields = List.of("order_id", "label", "amount", "stamp", "posted", "paid", "read_mode");
+                var expected = List.of(
+                        jsonRow(fields, BigDecimal.ONE, "", new BigDecimal("123456789012345678.123456"),
+                                "2026-04-30T12:15:00.999999", "2024-02-29", true, "on"),
+                        jsonRow(fields, BigDecimal.valueOf(2), null, new BigDecimal("0.000001"), null, null, true, "on"));
+                for (String backend : BACKENDS) {
+                    assertSuccess(cli(environment, "run", program, backend));
+                    var orders = jsonRows(temp.resolve("orders.json"));
+                    assertEquals(expected, orders);
+                    assertEquals(fields, new ArrayList<>(orders.getFirst().keySet()));
+                    assertCsv(temp.resolve("totals.csv"), List.of("records", "total"), List.of(),
+                            List.of(row("2", "123456789012345678.123457")));
+                    assertEquals(List.of(), jsonRows(temp.resolve("empty.json")));
+                    assertDatabaseInts(sql, "SELECT order_id FROM " + schema + ".loaded ORDER BY order_id", 1, 2);
+                    assertEquals("", sqlString(sql, "SELECT label FROM " + schema + ".loaded WHERE order_id = 1"));
+                    assertNull(sqlString(sql, "SELECT label FROM " + schema + ".loaded WHERE order_id = 2"));
+                    assertEquals("123456789012345678.123456",
+                            sqlString(sql, "SELECT amount::text FROM " + schema + ".loaded WHERE order_id = 1"));
+                }
+            } finally {
+                sql.execute("DROP SCHEMA " + schema + " CASCADE");
+            }
+        }
+    }
+
+    @Test
+    void diagnosesInvalidPostgresQueryMetadataWithoutReadingRows() throws Exception {
+        try (var connection = postgresConnection()) {
+            var file = temp.resolve("metadata.etl");
+            for (var scenario : List.of(
+                    List.of("SELECT 1 AS id, 2 AS \"ID\"", "SCHEMA INFER", "Duplicate or ambiguous PostgreSQL query column"),
+                    List.of("SELECT sum(1::numeric) AS total", "SCHEMA INFER", "Cannot infer 'total'"),
+                    List.of("SELECT 1 + AS id", "SCHEMA INFER", "SQLSTATE 42601"),
+                    List.of("SELECT 1 AS id", "SCHEMA (id STRING)", "must match STRING"),
+                    List.of("SELECT now() AS stamp", "SCHEMA (stamp TIMESTAMP)", "must match TIMESTAMP"),
+                    List.of("SELECT 1 AS id", "SCHEMA (missing INTEGER)", "Missing PostgreSQL column 'missing'"))) {
+                Files.writeString(file, queryProgram(scenario.get(0), scenario.get(1), "OUTPUT input TO CSV \"unused.csv\""));
+                var result = cli("validate", file, null, "--check-destinations");
+                assertNotEquals(0, result.code(), result.log());
+                assertTrue(result.log().contains(scenario.get(2)), result.log());
+            }
+        }
+    }
+
+    @Test
+    void enforcesPostgresQueryPermissionsAndReadOnlyExecutionBeforePublication() throws Exception {
+        String schema = "etl_query_" + UUID.randomUUID().toString().replace("-", "");
+        String reader = schema + "_reader";
+        String password = UUID.randomUUID().toString();
+        try (var connection = postgresConnection(); var sql = connection.createStatement()) {
+            sql.execute("CREATE SCHEMA " + schema);
+            try {
+                sql.execute("CREATE ROLE " + reader + " LOGIN PASSWORD '" + password + "'");
+                sql.execute("CREATE TABLE " + schema + ".guard (id integer)");
+                sql.execute("CREATE TABLE " + schema + ".destination (id integer)");
+                sql.execute("INSERT INTO " + schema + ".guard VALUES (7)");
+                sql.execute("INSERT INTO " + schema + ".destination VALUES (99)");
+                sql.execute("GRANT USAGE ON SCHEMA " + schema + " TO " + reader);
+                sql.execute("CREATE FUNCTION " + schema + ".attempt_write() RETURNS integer LANGUAGE sql VOLATILE"
+                        + " AS 'INSERT INTO " + schema + ".guard VALUES (8) RETURNING id'");
+                var outputs = """
+                        TRANSFORM hidden AS LIMIT input 0
+                        OUTPUT hidden TO CSV "prior.csv"
+                        OUTPUT hidden TO JSON "prior.json"
+                        OUTPUT hidden TO POSTGRESQL "%s.destination" MODE OVERWRITE
+                        """.formatted(schema);
+                var file = temp.resolve("postgres-query-failures.etl");
+                var csv = Files.writeString(temp.resolve("prior.csv"), "id\n99\n");
+                var json = Files.writeString(temp.resolve("prior.json"), "[{\"id\":99}]");
+                var writerQuery = "SELECT " + schema + ".attempt_write() AS id";
+                Files.writeString(file, queryProgram(writerQuery, "SCHEMA INFER", outputs));
+                assertSuccess(cli("validate", file, null, "--check-destinations"));
+                assertDatabaseInts(sql, "SELECT id FROM " + schema + ".guard", 7);
+                for (var backend : BACKENDS) {
+                    Files.writeString(file, queryProgram(writerQuery, "SCHEMA INFER", outputs));
+                    assertQueryRunFailure(Map.of(), file, backend, "SQLSTATE 25006");
+                    Files.writeString(file, queryProgram("SELECT 1 + AS id", "SCHEMA (id INTEGER)", outputs));
+                    assertQueryRunFailure(Map.of(), file, backend, "SQLSTATE 42601");
+                    Files.writeString(file, "PIPELINE QueryChecks\n" + queryConnection()
+                            + "SOURCE input FROM POSTGRESQL QUERY " + queryLiteral("SELECT id FROM " + schema + ".guard")
+                            + " CONNECTION reader SCHEMA (id INTEGER)\n" + outputs);
+                    var log = assertQueryRunFailure(queryEnvironment(reader, password), file, backend, "SQLSTATE 42501");
+                    assertFalse(log.contains(password), log);
+                    assertDatabaseInts(sql, "SELECT id FROM " + schema + ".guard", 7);
+                    assertDatabaseInts(sql, "SELECT id FROM " + schema + ".destination", 99);
+                    assertEquals("id\n99\n", Files.readString(csv));
+                    assertEquals("[{\"id\":99}]", Files.readString(json));
+                }
+            } finally {
+                sql.execute("DROP SCHEMA " + schema + " CASCADE");
+                sql.execute("DROP ROLE IF EXISTS " + reader);
+            }
+        }
+    }
+
+    private String assertQueryRunFailure(Map<String, String> environment, Path file, String backend, String state)
+            throws Exception {
+        var result = cli(environment, "run", file, backend);
+        assertEquals(1, result.code(), result.log());
+        assertTrue(result.log().contains(state), result.log());
+        return result.log();
+    }
+
+    private String queryProgram(String sql, String schema, String output) {
+        return "PIPELINE QueryChecks\nSOURCE input FROM POSTGRESQL QUERY " + queryLiteral(sql) + " " + schema + "\n" + output;
+    }
+
+    private String queryLiteral(String sql) {
+        return "\"" + sql.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n") + "\"";
+    }
+
+    private String queryConnection() {
+        return """
+                CONNECTION reader POSTGRESQL HOST ENV "QUERY_HOST" PORT ENV "QUERY_PORT"
+                    DATABASE ENV "QUERY_DB" USER ENV "QUERY_USER" PASSWORD ENV "QUERY_SECRET"
+                """;
+    }
+
+    private Map<String, String> queryEnvironment(String user, String password) {
+        return Map.of("QUERY_HOST", System.getenv().getOrDefault("ETL_PG_HOST", "127.0.0.1"),
+                "QUERY_PORT", System.getenv().getOrDefault("ETL_PG_PORT", "5433"),
+                "QUERY_DB", System.getenv().getOrDefault("ETL_PG_DATABASE", "etl"),
+                "QUERY_USER", user, "QUERY_SECRET", password);
+    }
+
+    @Test
     void validatesAndLoadsAutomaticAndExplicitPostgresMappings() throws Exception {
         String schema = "etl_test_" + UUID.randomUUID().toString().replace("-", "");
         try (var connection = postgresConnection(); var sql = connection.createStatement()) {

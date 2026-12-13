@@ -204,12 +204,21 @@ public final class EtlCompiler {
         }
 
         private Plan.Endpoint endpoint(Ast.Endpoint ast, boolean source) {
+            if (ast.query() && (!source || ast.format() != Ast.Format.POSTGRESQL)) {
+                throw error(ast.position(), "QUERY requires a PostgreSQL source.");
+            }
             var value = (Plan.Literal) expression(ast.location(), null);
             if (!value.type().isString() || value.value() == null) {
                 throw error(ast.location().position(), "A connector location requires a non-NULL STRING.");
             }
             var location = (String) value.value();
-            if (ast.format() == Ast.Format.POSTGRESQL) {
+            if (ast.query()) {
+                try {
+                    PostgresQuery.validate(location);
+                } catch (IllegalArgumentException invalid) {
+                    throw error(ast.location().position(), invalid.getMessage());
+                }
+            } else if (ast.format() == Ast.Format.POSTGRESQL) {
                 if (!location.matches("[A-Za-z_][A-Za-z_0-9]*(\\.[A-Za-z_][A-Za-z_0-9]*)?")) {
                     throw error(ast.position(), "PostgreSQL location must be table or schema.table.");
                 }
@@ -227,7 +236,7 @@ public final class EtlCompiler {
                 connection = connections.get(ast.connection().toLowerCase(java.util.Locale.ROOT));
                 if (connection == null) throw error(ast.position(), "Unknown PostgreSQL connection '" + ast.connection() + "'.");
             }
-            return new Plan.Endpoint(Plan.Format.valueOf(ast.format().name()), location, csvOptions(ast, source), connection);
+            return new Plan.Endpoint(Plan.Format.valueOf(ast.format().name()), location, csvOptions(ast, source), connection, ast.query());
         }
 
         private CsvOptions csvOptions(Ast.Endpoint endpoint, boolean source) {

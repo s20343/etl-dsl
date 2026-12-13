@@ -7,6 +7,7 @@ import com.etldsl.backend.CsvRecords;
 import com.etldsl.backend.DestinationStage;
 import com.etldsl.backend.ExecutionContext;
 import com.etldsl.backend.JsonInput;
+import com.etldsl.backend.PgRead;
 import com.etldsl.backend.PgSettings;
 import com.etldsl.backend.PgLoad;
 import com.etldsl.backend.QualityMetrics;
@@ -28,6 +29,7 @@ import java.math.RoundingMode;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Comparator;
@@ -36,6 +38,7 @@ import java.util.Iterator;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.NoSuchElementException;
 import java.util.function.Predicate;
 import org.apache.spark.TaskContext;
 import org.apache.spark.api.java.JavaSparkContext;
@@ -249,9 +252,14 @@ public final class SparkBackend implements Backend {
                             source.formats().get(f.name()), source.name() + "." + f.name())
                             .alias(f.name())).toArray(Column[]::new));
         }
-        var settings = context.postgres(source.endpoint());
-        var raw = spark.read().jdbc(settings.jdbcUrl(),
-                "(" + PgSettings.readQuery(source) + ") etl_source", settings.jdbcProperties());
+        Dataset<Row> raw;
+        if (source.endpoint().query()) {
+            raw = queryRows(source, spark);
+        } else {
+            var settings = context.postgres(source.endpoint());
+            raw = spark.read().jdbc(settings.jdbcUrl(),
+                    "(" + PgSettings.readQuery(source) + ") etl_source", settings.jdbcProperties());
+        }
         return raw.select(source.schema().fields().stream().map(f -> {
             var value = col(f.name());
             if (PgSettings.readsAsText(f.type())) {
@@ -261,6 +269,57 @@ public final class SparkBackend implements Backend {
             }
             return value.alias(f.name());
         }).toArray(Column[]::new));
+    }
+
+    private Dataset<Row> queryRows(Plan.Source source, SparkSession spark) {
+        var fields = source.schema().fields().stream().map(field -> {
+            var rawType = PgSettings.readsAsText(field.type()) ? DataTypes.StringType
+                    : field.type().equals(Type.INTEGER) ? DataTypes.LongType : type(field.type());
+            return DataTypes.createStructField(field.name(), rawType, true);
+        }).toList();
+        var names = source.schema().names().toArray(String[]::new);
+        var types = source.schema().fields().stream().map(field -> field.type()).toArray(Type[]::new);
+        var connection = source.endpoint().connection();
+        var name = source.name();
+        var queries = JavaSparkContext.fromSparkContext(spark.sparkContext())
+                .parallelize(List.of(source.endpoint().location()), 1);
+        var rows = queries.mapPartitions(partition -> readQueryRows(partition.next(), connection, name, names, types));
+        return spark.createDataFrame(rows, DataTypes.createStructType(fields));
+    }
+
+    private static Iterator<Row> readQueryRows(String sql, Plan.PgConnection connection, String name,
+                                               String[] names, Type[] types) throws SQLException {
+        var reader = PgRead.openQuery(PgSettings.fromEnvironment(System.getenv(), connection), name, sql, names, types);
+        TaskContext.get().addTaskCompletionListener((TaskCompletionListener) context -> {
+            try {
+                reader.close();
+            } catch (SQLException failure) {
+                throw new IllegalStateException(failure.getMessage(), failure);
+            }
+        });
+        return new Iterator<>() {
+            private Object[] pending;
+            private boolean exhausted;
+
+            @Override public boolean hasNext() {
+                if (pending == null && !exhausted) {
+                    try {
+                        pending = reader.next();
+                        exhausted = pending == null;
+                    } catch (SQLException failure) {
+                        throw new IllegalStateException(failure.getMessage(), failure);
+                    }
+                }
+                return !exhausted;
+            }
+
+            @Override public Row next() {
+                if (!hasNext()) throw new NoSuchElementException();
+                var row = RowFactory.create(pending);
+                pending = null;
+                return row;
+            }
+        };
     }
 
     private Dataset<Row> csvRows(Plan.Source source, SparkSession spark, ExecutionContext context) {

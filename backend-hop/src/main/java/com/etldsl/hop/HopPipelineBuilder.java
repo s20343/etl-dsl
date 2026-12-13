@@ -477,7 +477,7 @@ final class HopPipelineBuilder {
     }
 
     private TransformMeta tableInput(Plan.Source source) {
-        if (source.endpoint().connection() != null) return namedTableInput(source);
+        if (source.endpoint().query() || source.endpoint().connection() != null) return jdbcInput(source);
         var meta = new TableInputMeta();
         meta.setDefault();
         meta.setConnection(HopBackend.CONNECTION);
@@ -495,7 +495,7 @@ final class HopPipelineBuilder {
         return add("PostgreSQL " + source.name(), meta);
     }
 
-    private TransformMeta namedTableInput(Plan.Source source) {
+    private TransformMeta jdbcInput(Plan.Source source) {
         var names = source.schema().names().stream().map(HopExpressions::string).collect(Collectors.joining(", "));
         var types = source.schema().fields().stream().map(field -> javaType(field.type())).collect(Collectors.joining(", "));
         var code = """
@@ -503,7 +503,7 @@ final class HopPipelineBuilder {
                 %s
                 public boolean processRow() throws HopException {
                     try {
-                        if (rows == null) rows = com.etldsl.backend.PgRead.open(namedPostgres(), %s,
+                        if (rows == null) rows = com.etldsl.backend.PgRead.%s(%s, %s,
                             new String[]{%s}, new com.etldsl.types.Type[]{%s});
                         Object[] row = rows.next();
                         if (row == null) {
@@ -526,10 +526,14 @@ final class HopPipelineBuilder {
                         super.dispose();
                     }
                 }
-                """.formatted(namedPostgres(source.endpoint().connection()), HopExpressions.string(source.endpoint().location()), names, types);
+                """.formatted(source.endpoint().connection() == null ? "" : namedPostgres(source.endpoint().connection()),
+                source.endpoint().query() ? "openQuery" : "open",
+                source.endpoint().connection() == null ? "com.etldsl.backend.PgSettings.fromEnvironment(System.getenv())" : "namedPostgres()",
+                (source.endpoint().query() ? HopExpressions.string(source.name()) + ", " : "")
+                        + HopExpressions.string(source.endpoint().location()), names, types);
         var fields = source.schema().fields().stream().map(field -> javaField(field.name(),
                 PgSettings.readsAsText(field.type()) ? Type.STRING : field.type())).toList();
-        return javaClass("PostgreSQL " + source.name(), "ReadNamedPostgres", code, fields);
+        return javaClass("PostgreSQL " + source.name(), "ReadPostgres", code, fields);
     }
 
     private String namedPostgres(Plan.PgConnection reference) {

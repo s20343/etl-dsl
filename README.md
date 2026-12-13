@@ -115,9 +115,52 @@ docker compose exec -T postgres psql -U $env:ETL_PG_USER -d $env:ORDER_ARCHIVE_D
 
 The archive database contains order IDs `101` and `102` once each. For standalone Hop, compile the example with the same override and use `NamedPostgresArchive.hpl` with the `etl-local` run configuration and the same environment variables.
 
-The PostgreSQL-enabled Maven suite creates and drops two isolated databases for named-connection testing. Run it on a disposable server with a verification role that has `CREATEDB`.
+The PostgreSQL-enabled Maven suite creates and drops isolated databases for named-connection testing and a temporary restricted role for query permissions testing. Run it on a disposable server with a verification role that has `CREATEDB` and `CREATEROLE`.
 
 The final 12 December 2026 verification passed all 90 tests with PostgreSQL 17.7 enabled. Standalone Hop loaded the named target and preserved its rows when a credential was unavailable.
+
+## PostgreSQL query sources
+
+Put `QUERY` before a quoted SQL string. The source uses `ETL_PG_*` by default. To use a declared connection, add `CONNECTION name` after the SQL string.
+
+~~~sql
+SOURCE active_customers FROM POSTGRESQL
+    QUERY "SELECT id, name, amount FROM public.customers WHERE active = TRUE"
+    SCHEMA (id INTEGER, name STRING, amount DECIMAL(12,2))
+
+SOURCE totals FROM POSTGRESQL
+    QUERY "SELECT COUNT(*) AS customers, SUM(amount) AS total FROM public.customers WHERE active = TRUE"
+    CONNECTION reporting
+    SCHEMA INFER OVERRIDE (total DECIMAL(20,2))
+~~~
+
+- Queries can select and alias columns, filter or join relations, compute aggregates, and use read-only common table expressions. Query-derived datasets can use the same transformations and CSV, JSON, or PostgreSQL outputs as table-derived datasets. Use a DSL `SORT` before `LIMIT` or output when the order matters.
+- `SCHEMA INFER` describes the result through JDBC without executing the query or fetching rows. It preserves PostgreSQL's column-label order and works for zero-row results. Use unique SQL aliases that are valid DSL identifiers. Case-only duplicates are ambiguous. Explicit schema entries select result columns by their exact labels and set the DSL column order.
+- The supported types are `INTEGER`, `LONG`, `DECIMAL`, `STRING`, `BOOLEAN`, `DATE`, and `TIMESTAMP` without a time zone. Bounded character and decimal columns retain their reported bounds when available. Specify an override for results with unknown decimal precision, such as a plain `SUM(numeric)`, or cast the SQL expression to an appropriate PostgreSQL result type. A DSL override checks values against its declared precision and scale without rounding. Timestamp values retain up to six fractional digits. Empty text and SQL `NULL` remain distinct. Floating-point values and timestamps with time zones require an explicit conversion in SQL to a supported result type.
+- Inferred sources need PostgreSQL during `validate`, `explain`, `compile`, and `run`. For explicit schemas, use `validate --check-destinations` to check live result metadata. Each extraction checks live metadata and fetches in groups of up to 512 rows through the shared JDBC reader. Hop's independent branches can open separate cursors for the same source. Source errors are fatal and preserve dependent destination contents. PostgreSQL errors include SQLSTATE when available. [pgJDBC cursor-based reads](https://jdbc.postgresql.org/documentation/query/)
+
+Use one `SELECT` statement, optionally preceded by `WITH`. Leave off the semicolon. The compiler rejects write commands, data-modifying CTEs, `SELECT INTO`, row locking, and recognized side-effecting or session-control calls. Use standard single-quoted SQL strings and double-quoted SQL identifiers. Dollar quoting, `E` and `U&` quoting, SQL placeholders, and question-mark operators are excluded. Double an apostrophe within a SQL string and escape SQL double quotes inside the DSL literal as `\"`. SQL text is a fixed DSL literal.
+
+Both metadata inspection and data extraction run in PostgreSQL read-only transactions. Read-only mode still allows some side effects, including ones from functions, extensions, and foreign systems. Give the query connection a dedicated read role with `CONNECT`, schema `USAGE`, and `SELECT` on the specific tables or views the pipeline needs. Restrict its ability to execute untrusted functions or access external resources. Use a separate named connection for destinations that need write access. [PostgreSQL transaction access modes](https://www.postgresql.org/docs/17/sql-set-transaction.html)
+
+Start the Compose database and load the `ETL_PG_*` variables as shown above. The example uses its own small query result and needs no seed tables.
+
+~~~powershell
+.\etl.ps1 validate examples/postgres-query.etl --check-destinations
+.\etl.ps1 explain examples/postgres-query.etl
+.\etl.ps1 run examples/postgres-query.etl --backend hop
+Get-Content output/postgres-query.csv
+.\etl.ps1 run examples/postgres-query.etl --backend spark
+Get-Content output/postgres-query.csv
+Get-Content -Raw output/postgres-query.json
+.\etl.ps1 compile examples/postgres-query.etl --backend hop --artifacts output/hop-query
+~~~
+
+Both runs return IDs `101` and `102` in that order. ID `101` has an empty label and exact amount `123456789012345678.90`. ID `102` has a NULL label and amount `0.01`. In CSV the first label is `""` and the second label is an unquoted empty field. In JSON they appear as `""` and `null`.
+
+For standalone Hop 2.20.0, use `PostgresQuery.hpl` from `output/hop-query` with the `etl-local` run configuration. Use the export as the project home and add its `csv-runtime/*` to Hop's classpath as described under native execution below. This includes the shared reader and PostgreSQL JDBC driver. Supply the `ETL_PG_*` variables or the named connection's environment variables to the Hop process. The export contains the literal SQL and credential references.
+
+On 13 December 2026, `mvn clean verify` with `ETL_VERIFY_PG=1` and PostgreSQL 17.7 passed all 107 tests, comprising 33 compiler tests, two backend smoke tests, and 72 integration tests. There were zero failures, errors, or skips. Standalone Hop 2.20.0 extracted the named query successfully and preserved existing CSV, JSON, and PostgreSQL destinations when PostgreSQL blocked a write during extraction. See [the Batch 4A verification record](PROGRESS.md#milestone-6-batch-4a-postgresql-query-sources).
 
 ## Configuring CSV files
 

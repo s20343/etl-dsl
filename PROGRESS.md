@@ -277,13 +277,25 @@ Standalone Hop 2.20.0 ran a CSV-to-JSON export with the bundled Gson jar. It wro
 
 The final `mvn clean verify` with `ETL_VERIFY_PG=1` and PostgreSQL 17.7 passed on 13 December 2026 in 24 minutes 46 seconds. All 102 tests passed, including 31 compiler tests, two backend smoke tests, and 69 integration tests, with zero failures, errors, or skips. The disposable server shut down after verification. This completes Batch 3B and the source and destination portions of SRC-05.
 
+## Milestone 6 Batch 4A PostgreSQL query sources
+
+SRC-06 implements `SOURCE … FROM POSTGRESQL QUERY "…"` with default or named connection routing. The intermediate plan stores the query literal and connection reference. Compilation checks the SQL form, and JDBC describes the result without extracting rows for inference. Hop, standalone Hop, and Spark use the same bounded JDBC reader and typed conversions. PostgreSQL enforces a read-only transaction for both inspection and extraction. Applications should use a least-privilege read role for query sources. `examples/postgres-query.etl` demonstrates aliases, filtering, inference, and exact decimal and NULL preservation in CSV and JSON.
+
+On 13 December 2026, the initial focused run passed 33 compiler tests, two backend smoke tests, and seven of eight selected PostgreSQL integration tests. The remaining test supplied `--artifacts` twice and stopped before running its extraction checks. The corrected test passed on both backends in the focused retry. Logs are `.tooling/query4a-focused.log` and `.tooling/query4a-focused-retry.log`.
+
+Standalone Hop 2.20.0 ran a named query from the exported `PostgresQuery.hpl` with the bundled JDBC driver. Both files preserved the exact decimal, empty string and NULL. A separate export failed with SQLSTATE 25006 when a function tried to write and preserved its existing CSV, JSON, and PostgreSQL targets. The exports retained the named environment reference and contained no password value. The log is `.tooling/query4a-native.log`.
+
+The PostgreSQL trace in `.tooling/query4a-metadata-trace.log` confirms that inference executes `SET TRANSACTION READ ONLY` before the driver parses the result shape. The trace contains no execution of the user query.
+
+Final `mvn clean verify` with `ETL_VERIFY_PG=1` and PostgreSQL 17.7 passed on 13 December 2026 at 13:35 CET. Maven took 25 minutes 52 seconds. All 107 tests passed, including 33 compiler tests, two backend smoke tests, and 72 integration tests, with zero failures, errors, or skips. The Maven log is `.tooling/query4a-final.log`. The disposable PostgreSQL instance shut down cleanly after verification. This completes SRC-06 and Milestone 6 Batch 4A.
+
 ## Supported operations
 
 | Operation | Apache Hop | Apache Spark |
 | --- | --- | --- |
 | CSV input and output | Streaming CSV input and a native staged sink | Streaming CSV input into DataFrames and staged text output |
 | JSON input and output | Native streaming source and staged sink | Streaming source into DataFrames and staged sink |
-| PostgreSQL input and loading | Table Input and shared transactional JDBC sink | DataFrame JDBC reader and shared transactional JDBC sink |
+| PostgreSQL input and loading | Native table or streaming query input and shared transactional JDBC sink | Table or streaming query input into DataFrames and shared transactional JDBC sink |
 | Filter and logical/comparison expressions | Java Filter and User Defined Java Expression | DataFrame filter and column expressions |
 | Select, map, rename, arithmetic, and cast | Select Values and User Defined Java Expression | DataFrame projections and column expressions |
 | NULL, string functions, and CASE | Guarded User Defined Java Expression formulas | DataFrame expressions and Unicode case conversion |

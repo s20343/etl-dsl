@@ -14,6 +14,51 @@ import org.junit.jupiter.api.Test;
 
 class EtlCompilerTest {
     @Test
+    void compilesPostgresQueriesAndKeepsTableSourcesCompatible() {
+        var plan = compiler.compile("""
+                PIPELINE PgQueries
+                CONNECTION source_db POSTGRESQL HOST ENV "HOST" PORT ENV "PORT"
+                    DATABASE ENV "DB" USER ENV "USER" PASSWORD ENV "PASSWORD"
+                SOURCE input FROM POSTGRESQL QUERY "/* outer /* nested */ */ WITH data AS (SELECT 1 AS id) SELECT id, 'DELETE;it''s text' AS label FROM data -- end"
+                    CONNECTION source_db SCHEMA INFER OVERRIDE (label STRING(24))
+                SOURCE other FROM POSTGRESQL "records" SCHEMA (id INTEGER)
+                OUTPUT input TO CSV "query.csv"
+                OUTPUT other TO CSV "table.csv"
+                """, (endpoint, overrides) -> {
+            assertTrue(endpoint.query());
+            assertTrue(endpoint.location().startsWith("/* outer"));
+            assertEquals("source_db", endpoint.connection().name());
+            assertEquals(Map.of("label", Type.string(24)), overrides);
+            return new Schema(List.of(new Schema.Field("id", Type.INTEGER), new Schema.Field("label", Type.STRING)));
+        });
+        var query = (Plan.Source) plan.datasets().getFirst();
+        assertEquals(List.of("id", "label"), query.schema().names());
+        assertEquals(Type.string(24), query.schema().field("label").type());
+        assertFalse(query.endpoint().toString().contains("SELECT"));
+        var table = (Plan.Source) plan.datasets().get(1);
+        assertFalse(table.endpoint().query());
+        assertEquals("public.records", table.endpoint().location());
+    }
+
+    @Test
+    void rejectsUnsupportedPostgresQueryFormsAndEndpoints() {
+        for (var sql : List.of("INSERT INTO t VALUES (1)", "UPDATE t SET id=2", "DELETE FROM t", "MERGE INTO t",
+                "DROP TABLE t", "SELECT 1; SELECT 2", "SELECT 1;",
+                "WITH t AS (DELETE FROM x RETURNING id) SELECT id FROM t", "WITH t AS (SELECT 1) VALUES (2)",
+                "SELECT 1 INTO t", "SELECT * FROM t FOR SHARE", "SELECT * FROM t FOR NO KEY UPDATE",
+                "SELECT nextval('x')", "SELECT pg_catalog.pg_advisory_lock(1)", "SELECT pg_catalog.pg_notify ('a','b')",
+                "SELECT ? AS id", "SELECT $$abc$$ AS id", "SELECT E'abc' AS id", "SELECT (1 AS id")) {
+            assertInvalid("SOURCE db FROM POSTGRESQL QUERY \"" + sql + "\" SCHEMA (id INTEGER)\n"
+                    + "OUTPUT db TO CSV \"out.csv\"\n", "Invalid PostgreSQL QUERY");
+        }
+        assertInvalid("SOURCE db FROM CSV QUERY \"SELECT 1 AS id\" SCHEMA (id INTEGER)\n", "requires a PostgreSQL source");
+        assertInvalid("OUTPUT input TO POSTGRESQL QUERY \"SELECT 1 AS id\"\n", "requires a PostgreSQL source");
+        assertInvalid("SOURCE db FROM POSTGRESQL QUERY $text SCHEMA (id INTEGER)\n", "Syntax error");
+        assertInvalid("SOURCE db FROM POSTGRESQL QUERY \"SELECT 1 AS id\" SCHEMA (id INTEGER) ON ERROR SKIP\n",
+                "requires a CSV source or a JSON source");
+    }
+
+    @Test
     void compilesJsonSourcesWithParametersInferenceFormatsAndPolicies() {
         var program = """
                 PIPELINE JsonShape

@@ -170,7 +170,7 @@ public final class AstParser {
                     ? new Ast.Literal(Ast.LiteralKind.STRING, unquote(ctx.TEXT()), position(ctx.TEXT().getSymbol()))
                     : visitParameterRef(ctx.parameterRef());
             var connection = ctx.identifier() == null ? null : ctx.identifier().getText();
-            return new Ast.Endpoint(format, location, options, connection, position(ctx));
+            return new Ast.Endpoint(format, location, options, connection, ctx.QUERY() != null, position(ctx));
         }
 
         @Override public Ast.Transform visitTransform(EtlDslParser.TransformContext ctx) {

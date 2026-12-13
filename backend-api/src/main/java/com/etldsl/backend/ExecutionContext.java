@@ -22,14 +22,19 @@ public record ExecutionContext(Path sourceDirectory, Path artifactDirectory, Map
     }
 
     public Plan preparePostgres(Plan plan) throws SQLException {
-        return PgSettings.prepare(plan, environment);
+        return preparePostgres(plan, false);
+    }
+
+    public Plan preparePostgres(Plan plan, boolean inspectQueries) throws SQLException {
+        return PgSettings.prepare(plan, environment, inspectQueries);
     }
 
     public Schema inferSchema(Plan.Endpoint source, Map<String, Type> overrides) throws IOException {
         return switch (source.format()) {
             case CSV -> CsvSchema.infer(filePath(source), overrides, source.csv());
             case JSON -> JsonSchema.infer(filePath(source), overrides);
-            case POSTGRESQL -> postgres(source).inferSchema(source.location(), overrides);
+            case POSTGRESQL -> source.query() ? postgres(source).inferQuery(source.location(), overrides)
+                    : postgres(source).inferSchema(source.location(), overrides);
         };
     }
 

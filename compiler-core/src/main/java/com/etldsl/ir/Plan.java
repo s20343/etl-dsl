@@ -16,9 +16,13 @@ public record Plan(String name, List<Dataset> datasets, List<Output> outputs) {
     }
 
     public enum Format { CSV, JSON, POSTGRESQL }
-    public record PgConnection(String name, String host, String port, String database, String user, String password) {}
+    public record PgConnection(String name, String host, String port, String database, String user, String password)
+            implements java.io.Serializable {}
 
-    public record Endpoint(Format format, String location, CsvOptions csv, PgConnection connection) {
+    public record Endpoint(Format format, String location, CsvOptions csv, PgConnection connection, boolean query) {
+        public Endpoint(Format format, String location, CsvOptions csv, PgConnection connection) {
+            this(format, location, csv, connection, false);
+        }
         public Endpoint(Format format, String location) {
             this(format, location, CsvOptions.DEFAULT, null);
         }
@@ -28,7 +32,7 @@ public record Plan(String name, List<Dataset> datasets, List<Output> outputs) {
         }
 
         @Override public String toString() {
-            return "Endpoint[format=" + format + ", location=" + location
+            return "Endpoint[format=" + format + (query ? ", query" : ", location=" + location)
                     + (csv.equals(CsvOptions.DEFAULT) ? "" : ", csv=" + csv)
                     + (connection == null ? "" : ", connection=" + connection.name()) + "]";
         }

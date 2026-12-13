@@ -100,7 +100,7 @@ public final class Etl implements Runnable {
             if (checkDestinations) {
                 var context = context(Path.of("output/hop"));
                 context.checkFiles(plan, false);
-                context.preparePostgres(plan);
+                context.preparePostgres(plan, true);
             }
             command.commandLine().getOut().printf("%s is valid (%d datasets, %d outputs).%n",
                     plan.name(), plan.datasets().size(), plan.outputs().size());

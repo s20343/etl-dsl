@@ -1,0 +1,9 @@
+PIPELINE PostgresQuery
+
+SOURCE orders FROM POSTGRESQL
+    QUERY "WITH sample_orders (order_id, note, amount, paid) AS (VALUES (101, '', 123456789012345678.90, TRUE), (102, NULL, 0.01, TRUE), (103, 'unpaid', 20.00, FALSE)) SELECT order_id, note::varchar(16) AS label, amount::numeric(20,2) AS amount FROM sample_orders WHERE paid"
+    SCHEMA INFER
+
+TRANSFORM ordered AS SORT orders BY order_id
+OUTPUT ordered TO CSV "../output/postgres-query.csv"
+OUTPUT ordered TO JSON "../output/postgres-query.json"

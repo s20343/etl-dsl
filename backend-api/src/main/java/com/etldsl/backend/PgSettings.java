@@ -1,6 +1,7 @@
 package com.etldsl.backend;
 
 import com.etldsl.ir.Plan;
+import com.etldsl.semantic.PostgresQuery;
 import com.etldsl.types.Schema;
 import com.etldsl.types.Type;
 import com.etldsl.types.TypeConversions;
@@ -114,7 +115,14 @@ public final class PgSettings {
 
     public static String readQuery(Plan.Source source) {
         var columns = source.schema().fields().stream().map(PgSettings::readColumn).collect(Collectors.joining(", "));
-        return "SELECT " + columns + " FROM " + quotedTable(source.endpoint().location());
+        var endpoint = source.endpoint();
+        return "SELECT " + columns + " FROM "
+                + (endpoint.query() ? queryRelation(endpoint.location()) : quotedTable(endpoint.location()));
+    }
+
+    private static String queryRelation(String sql) {
+        PostgresQuery.validate(sql);
+        return "(\n" + sql + "\n) AS \"__etl_query\"";
     }
 
     private static String readColumn(Schema.Field field) {
@@ -142,26 +150,40 @@ public final class PgSettings {
 
     public Schema inferSchema(String table, Map<String, Type> overrides) throws IOException {
         try (var connection = connect("PostgreSQL source '" + table + "'" + connectionLabel(reference))) {
-            var fields = new ArrayList<Schema.Field>();
-            for (var entry : columns(connection, table).entrySet()) {
+            return infer(columns(connection, table), table, overrides);
+        } catch (SQLException failure) {
+            throw new IOException("Reading PostgreSQL schema for " + table + " failed. " + failure.getMessage(), failure);
+        }
+    }
+
+    Schema inferQuery(String sql, Map<String, Type> overrides) throws IOException {
+        var label = "PostgreSQL query" + connectionLabel(reference);
+        try (var connection = connectQuery()) {
+            PgRead.beginQueryTransaction(connection);
+            return infer(queryColumns(connection, sql), label, overrides);
+        } catch (SQLException failure) {
+            throw new IOException(queryFailure(label, failure).getMessage());
+        }
+    }
+
+    private Schema infer(Map<String, Column> columns, String relation, Map<String, Type> overrides) throws IOException {
+        var fields = new ArrayList<Schema.Field>();
+        for (var entry : columns.entrySet()) {
                 var name = entry.getKey();
                 var column = entry.getValue();
                 var type = overrides.get(name);
                 if (type != null && !matches(type, column)) {
-                    throw new IOException("Override '" + name + "' in " + table + " must match PostgreSQL type "
+                    throw new IOException("Override '" + name + "' in " + relation + " must match PostgreSQL type "
                             + column.typeName() + ".");
                 }
                 if (type == null) type = inferredType(column);
                 if (type == null) {
-                    throw new IOException("Cannot infer '" + name + "' in " + table + " from PostgreSQL type "
+                    throw new IOException("Cannot infer '" + name + "' in " + relation + " from PostgreSQL type "
                             + column.typeName() + ". Supply an OVERRIDE for NUMERIC or select supported columns in an explicit schema.");
                 }
                 fields.add(new Schema.Field(name, type));
-            }
-            return new Schema(fields);
-        } catch (SQLException failure) {
-            throw new IOException("Reading PostgreSQL schema for " + table + " failed. " + failure.getMessage(), failure);
         }
+        return new Schema(fields);
     }
 
     private Type inferredType(Column column) {
@@ -207,13 +229,12 @@ public final class PgSettings {
     }
 
     /** Resolves live destination constraints and lowers safe widening to typed projections. */
-    public static Plan prepare(Plan plan, Map<String, String> environment) throws SQLException {
+    public static Plan prepare(Plan plan, Map<String, String> environment, boolean inspectQueries) throws SQLException {
         var inputs = ExecutionContext.requiredDatasets(plan).stream()
                 .filter(Plan.Source.class::isInstance).map(Plan.Source.class::cast)
-                .filter(s -> s.endpoint().format() == Plan.Format.POSTGRESQL).toList();
+                .filter(s -> s.endpoint().format() == Plan.Format.POSTGRESQL && (inspectQueries || !s.endpoint().query())).toList();
         var routes = new LinkedHashMap<Plan.PgConnection, String>();
-        for (var input : inputs) routes.putIfAbsent(input.endpoint().connection(),
-                "PostgreSQL source '" + input.endpoint().location() + "'" + connectionLabel(input.endpoint().connection()));
+        for (var input : inputs) routes.putIfAbsent(input.endpoint().connection(), sourceLabel(input));
         for (var output : plan.outputs()) {
             if (output.endpoint().format() == Plan.Format.POSTGRESQL) {
                 routes.putIfAbsent(output.endpoint().connection(), destinationLabel(output));
@@ -226,9 +247,20 @@ public final class PgSettings {
         for (var route : routes.entrySet()) {
             var reference = route.getKey();
             var settings = fromEnvironment(environment, reference);
-            try (var connection = settings.connect(route.getValue())) {
+            boolean queries = inputs.stream().anyMatch(input -> input.endpoint().query()
+                    && java.util.Objects.equals(input.endpoint().connection(), reference));
+            try (var connection = queries ? settings.connectQuery() : settings.connect(route.getValue())) {
+                if (queries) PgRead.beginQueryTransaction(connection);
                 for (var input : inputs) {
-                    if (java.util.Objects.equals(input.endpoint().connection(), reference)) settings.checkInput(connection, input);
+                    if (java.util.Objects.equals(input.endpoint().connection(), reference)) {
+                        if (input.endpoint().query()) {
+                            try {
+                                settings.checkQuery(connection, input);
+                            } catch (SQLException failure) {
+                                throw settings.queryFailure(sourceLabel(input), failure);
+                            }
+                        } else settings.checkInput(connection, input);
+                    }
                 }
                 for (int i = 0; i < outputs.size(); i++) {
                     var output = outputs.get(i);
@@ -240,6 +272,33 @@ public final class PgSettings {
             }
         }
         return new Plan(plan.name(), datasets, outputs);
+    }
+
+    static String sourceLabel(Plan.Source source) {
+        return source.endpoint().query()
+                ? "PostgreSQL query source '" + source.name() + "'" + connectionLabel(source.endpoint().connection())
+                : "PostgreSQL source '" + source.endpoint().location() + "'" + connectionLabel(source.endpoint().connection());
+    }
+
+    Connection connectQuery() throws SQLException {
+        var properties = jdbcProperties();
+        properties.setProperty("logServerErrorDetail", "false");
+        properties.setProperty("preferQueryMode", "extended");
+        try {
+            return DriverManager.getConnection(jdbcUrl(), properties);
+        } catch (SQLException failure) {
+            var state = failure.getSQLState();
+            throw new SQLException("PostgreSQL query connection" + connectionLabel(reference) + " failed"
+                    + (state == null ? "." : " (SQLSTATE " + state + ")."), state);
+        }
+    }
+
+    SQLException queryFailure(String label, SQLException failure) {
+        String state = failure.getSQLState();
+        String password = variables.get("ETL_PG_PASSWORD");
+        String detail = java.util.Objects.toString(failure.getMessage(), "Query failed.");
+        if (!password.isEmpty()) detail = detail.replace(password, "[redacted]");
+        return new SQLException(label + (state == null ? "" : " (SQLSTATE " + state + ")") + ": " + detail, state);
     }
 
     Connection connect(String label) throws SQLException {
@@ -278,12 +337,37 @@ public final class PgSettings {
 
     void checkInput(Connection connection, Plan.Source source) throws SQLException {
         var table = source.endpoint().location();
-        var columns = columns(connection, table);
+        checkColumns(source, columns(connection, table), table);
+    }
+
+    void checkQuery(Connection connection, Plan.Source source) throws SQLException {
+        checkColumns(source, queryColumns(connection, source.endpoint().location()), "query results");
+    }
+
+    private Map<String, Column> queryColumns(Connection connection, String sql) throws SQLException {
+        var columns = new LinkedHashMap<String, Column>();
+        var names = new java.util.HashSet<String>();
+        try (var statement = connection.prepareStatement("SELECT * FROM " + queryRelation(sql))) {
+            var metadata = statement.getMetaData();
+            if (metadata == null || metadata.getColumnCount() == 0) throw new SQLException("Query has no result columns.");
+            for (int i = 1; i <= metadata.getColumnCount(); i++) {
+                var name = metadata.getColumnLabel(i);
+                if (!names.add(name.toLowerCase(java.util.Locale.ROOT))) {
+                    throw new SQLException("Duplicate or ambiguous PostgreSQL query column '" + name + "'. Use distinct aliases.");
+                }
+                columns.put(name, new Column(metadata.getColumnType(i), metadata.getColumnTypeName(i),
+                        metadata.getPrecision(i), metadata.getScale(i)));
+            }
+        }
+        return columns;
+    }
+
+    private void checkColumns(Plan.Source source, Map<String, Column> columns, String relation) throws SQLException {
         for (var field : source.schema().fields()) {
             var column = columns.get(field.name());
-            if (column == null) throw new SQLException("Missing PostgreSQL column '" + field.name() + "' in " + table);
+            if (column == null) throw new SQLException("Missing PostgreSQL column '" + field.name() + "' in " + relation);
             if (!matches(field.type(), column)) {
-                throw new SQLException("Column '" + field.name() + "' in " + table + " must match "
+                throw new SQLException("Column '" + field.name() + "' in " + relation + " must match "
                         + field.type() + " for PostgreSQL input, found " + column.typeName() + ".");
             }
         }
