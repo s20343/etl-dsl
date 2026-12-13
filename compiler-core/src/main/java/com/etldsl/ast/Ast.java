@@ -7,7 +7,7 @@ import java.util.List;
 public final class Ast {
     private Ast() {}
 
-    public enum Format { CSV, POSTGRESQL }
+    public enum Format { CSV, JSON, POSTGRESQL }
     public enum Function { SUM, COUNT, AVG, MIN, MAX }
     public enum LiteralKind { NUMBER, STRING, BOOLEAN, DATE, TIMESTAMP, NULL }
 

@@ -1,0 +1,6 @@
+PIPELINE WriteJsonOrders
+PARAM output_file STRING DEFAULT "../output/written-orders.json"
+SOURCE orders FROM CSV "../datasets/orders.csv"
+    SCHEMA (order_id INTEGER, customer_id INTEGER, amount DECIMAL(12,2))
+TRANSFORM ordered AS SORT orders BY order_id
+OUTPUT ordered TO JSON $output_file

@@ -1,0 +1,5 @@
+PIPELINE RoundtripJsonOrders
+SOURCE orders FROM JSON "../output/written-orders.json"
+    SCHEMA (order_id INTEGER, customer_id INTEGER, amount DECIMAL(12,2))
+TRANSFORM ordered AS SORT orders BY order_id
+OUTPUT ordered TO CSV "../output/json-roundtrip.csv"

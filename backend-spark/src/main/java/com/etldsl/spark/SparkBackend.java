@@ -4,13 +4,16 @@ import static org.apache.spark.sql.functions.*;
 
 import com.etldsl.backend.Backend;
 import com.etldsl.backend.CsvRecords;
+import com.etldsl.backend.DestinationStage;
 import com.etldsl.backend.ExecutionContext;
+import com.etldsl.backend.JsonInput;
 import com.etldsl.backend.PgSettings;
 import com.etldsl.backend.PgLoad;
 import com.etldsl.backend.QualityMetrics;
 import com.etldsl.backend.RowConversions;
 import com.etldsl.backend.ScalarValues;
 import com.etldsl.backend.StagedCsv;
+import com.etldsl.backend.StagedJson;
 import com.etldsl.ir.CsvOptions;
 import com.etldsl.ir.Plan;
 import com.etldsl.types.TextFormat;
@@ -93,10 +96,12 @@ public final class SparkBackend implements Backend {
                     datasets.put(report.name(), quality(report, policies.get(report.owner()), rows, counts));
                     continue;
                 }
-                if (dataset instanceof Plan.Recoverable stage && stage.errors().recovers()) {
-                    Dataset<Row> input = stage instanceof Plan.Source source ? csvRows(source, spark, context)
+                boolean json = dataset instanceof Plan.Source source && source.endpoint().format() == Plan.Format.JSON;
+                if (dataset instanceof Plan.Recoverable stage && (stage.errors().recovers() || json)) {
+                    Dataset<Row> input = stage instanceof Plan.Source source
+                            ? (json ? jsonRows(source, spark, context) : csvRows(source, spark, context))
                             : datasets.get(stage.inputs().getFirst());
-                    materialize(input);
+                    if (!json) materialize(input);
                     var classified = classify(stage, input);
                     materialize(classified.rows());
                     var threshold = stage.errors().threshold();
@@ -148,8 +153,9 @@ public final class SparkBackend implements Backend {
             for (var output : prepared.outputs()) {
                 var data = outputColumns(datasets.get(output.dataset()), output);
                 switch (output.endpoint().format()) {
-                    case CSV -> writeCsv(data, context.csvPath(output.endpoint()), output.endpoint().csv());
+                    case CSV -> writeCsv(data, context.filePath(output.endpoint()), output.endpoint().csv());
                     case POSTGRESQL -> writePostgres(data, output, context.postgres(output.endpoint()));
+                    case JSON -> writeJson(data, output, context.filePath(output.endpoint()));
                 }
             }
         }
@@ -269,7 +275,7 @@ public final class SparkBackend implements Backend {
         }
         var header = source.schema().names();
         var paths = JavaSparkContext.fromSparkContext(spark.sparkContext())
-                .parallelize(List.of(context.csvPath(source.endpoint()).toString()), 1);
+                .parallelize(List.of(context.filePath(source.endpoint()).toString()), 1);
         var rows = paths.mapPartitions(pathsInPartition -> readCsvRows(pathsInPartition.next(), header, options, includeRaw));
         return spark.createDataFrame(rows, DataTypes.createStructType(fields));
     }
@@ -278,6 +284,25 @@ public final class SparkBackend implements Backend {
         return source.errors().recovers() && !source.endpoint().csv().nullValues().isEmpty();
     }
 
+    private Dataset<Row> jsonRows(Plan.Source source, SparkSession spark, ExecutionContext context) {
+        var fields = new ArrayList<>(source.schema().fields().stream()
+                .map(field -> DataTypes.createStructField(field.name(), DataTypes.StringType, true)).toList());
+        for (int i = 0; i < source.schema().fields().size(); i++) {
+            var target = source.schema().fields().get(i).type();
+            fields.add(DataTypes.createStructField(JsonInput.convertedColumn(i), convertedType(target), true));
+        }
+        ERROR_FIELDS.forEach(field -> fields.add(DataTypes.createStructField(jsonError(field), DataTypes.StringType, true)));
+        var specs = source.schema().fields().stream().map(field -> RowConversions.sourceSpec(source, field))
+                .toArray(RowConversions.Spec[]::new);
+        boolean failOnConversion = !source.errors().recovers();
+        var paths = JavaSparkContext.fromSparkContext(spark.sparkContext())
+                .parallelize(List.of(context.filePath(source.endpoint()).toString()), 1);
+        var rows = paths.mapPartitions(pathsInPartition -> readJsonRows(pathsInPartition.next(), specs, failOnConversion));
+        return spark.createDataFrame(rows, DataTypes.createStructType(fields));
+    }
+
+    private static String jsonError(String field) { return "$json_error_" + field; }
+
     private record Classified(Dataset<Row> rows, Column[] valid) {}
     private record ConversionColumn(String name, Column value, RowConversions.Spec spec) {}
 
@@ -285,13 +310,22 @@ public final class SparkBackend implements Backend {
         return switch (stage) {
             case Plan.Validate validation -> new Classified(classifyValidation(validation, input),
                     Arrays.stream(input.columns()).map(org.apache.spark.sql.functions::col).toArray(Column[]::new));
-            case Plan.Source source -> classifyConversions(input, java.util.stream.IntStream.range(0, source.schema().fields().size())
-                    .mapToObj(index -> {
+            case Plan.Source source -> {
+                var indexes = java.util.stream.IntStream.range(0, source.schema().fields().size());
+                if (source.endpoint().format() == Plan.Format.JSON) {
+                    var diagnostics = ERROR_FIELDS.stream().map(field -> col(jsonError(field)).alias(field)).toArray(Column[]::new);
+                    var valid = indexes.mapToObj(index -> {
                         var field = source.schema().fields().get(index);
-                        var operand = usesRawCsvColumns(source) ? CsvRecords.normalizedColumn(index) : field.name();
-                        return new ConversionColumn(field.name(), col(operand), new RowConversions.Spec(field.name(), Type.STRING,
-                                field.type(), false, source.formats().get(field.name()), source.name() + "." + field.name()));
-                    }).toList());
+                        return col(JsonInput.convertedColumn(index)).cast(type(field.type())).alias(field.name());
+                    }).toArray(Column[]::new);
+                    yield new Classified(input.withColumn(ERROR, struct(diagnostics)), valid);
+                }
+                yield classifyConversions(input, indexes.mapToObj(index -> {
+                    var field = source.schema().fields().get(index);
+                    var operand = usesRawCsvColumns(source) ? CsvRecords.normalizedColumn(index) : field.name();
+                    return new ConversionColumn(field.name(), col(operand), RowConversions.sourceSpec(source, field));
+                }).toList());
+            }
             case Plan.Projection projection -> classifyConversions(input, projection.selections().stream().map(selection -> {
                 if (selection.expression() instanceof Plan.Cast cast && cast.conversion() != Plan.Conversion.IMPLICIT) {
                     return new ConversionColumn(selection.name(), formatText(expression(cast.operand()), cast.operand().type()),
@@ -318,9 +352,7 @@ public final class SparkBackend implements Backend {
                 valid[i] = col(name).alias(column.name());
             } else {
                 var target = column.spec().to();
-                var translated = target.temporal() ? DataTypes.StringType
-                        : target.equals(Type.INTEGER) ? DataTypes.LongType : type(target);
-                fields.add(DataTypes.createStructField(name, translated, true));
+                fields.add(DataTypes.createStructField(name, convertedType(target), true));
                 specs.add(column.spec());
                 operands.add(column.value().alias(name));
                 valid[i] = col(CONVERTED).getField(name).cast(type(target)).alias(column.name());
@@ -337,6 +369,10 @@ public final class SparkBackend implements Backend {
         var rows = input.select(selected.toArray(Column[]::new)).withColumn(ERROR,
                 struct(ERROR_FIELDS.stream().map(field -> col(CONVERTED).getField(field).alias(field)).toArray(Column[]::new)));
         return new Classified(rows, valid);
+    }
+
+    private DataType convertedType(Type type) {
+        return type.temporal() ? DataTypes.StringType : type.equals(Type.INTEGER) ? DataTypes.LongType : type(type);
     }
 
     private Dataset<Row> classifyValidation(Plan.Validate validation, Dataset<Row> input) {
@@ -387,6 +423,22 @@ public final class SparkBackend implements Backend {
         return new Iterator<>() {
             @Override public boolean hasNext() { return records.hasNext(); }
             @Override public Row next() { return RowFactory.create((Object[]) (includeRaw ? records.nextWithRaw() : records.next())); }
+        };
+    }
+
+    private static Iterator<Row> readJsonRows(String path, RowConversions.Spec[] specs, boolean failOnConversion)
+            throws IOException {
+        var records = new JsonInput(Path.of(path), specs, failOnConversion);
+        TaskContext.get().addTaskCompletionListener((TaskCompletionListener) context -> {
+            try {
+                records.close();
+            } catch (IOException failure) {
+                throw new UncheckedIOException(failure);
+            }
+        });
+        return new Iterator<>() {
+            @Override public boolean hasNext() { return records.hasNext(); }
+            @Override public Row next() { return RowFactory.create(records.next()); }
         };
     }
 
@@ -850,16 +902,28 @@ public final class SparkBackend implements Backend {
         }).toArray(Column[]::new));
     }
 
+    private void writeRows(Dataset<Row> data, DestinationStage stage, int width) throws Exception {
+        var rows = data.toLocalIterator();
+        var values = new Object[width];
+        while (rows.hasNext()) {
+            var row = rows.next();
+            for (int i = 0; i < width; i++) values[i] = row.get(i);
+            stage.add(values);
+        }
+        stage.publish();
+    }
+
+    private void writeJson(Dataset<Row> data, Plan.Output output, Path destination) throws IOException {
+        try (var stage = new StagedJson(destination, output.schema())) {
+            writeRows(data, stage, output.schema().fields().size());
+        } catch (Exception failure) {
+            throw new IOException("JSON destination '" + destination + "': " + failure.getMessage(), failure);
+        }
+    }
+
     private void writePostgres(Dataset<Row> data, Plan.Output output, PgSettings settings) throws IOException {
         try (var load = new PgLoad(settings, output)) {
-            var rows = data.toLocalIterator();
-            var values = new Object[output.schema().fields().size()];
-            while (rows.hasNext()) {
-                var row = rows.next();
-                for (int i = 0; i < values.length; i++) values[i] = row.get(i);
-                load.add(values);
-            }
-            load.publish();
+            writeRows(data, load, output.schema().fields().size());
         } catch (Exception failure) {
             throw new IOException(PgSettings.destinationLabel(output) + ": " + failure.getMessage(), failure);
         }

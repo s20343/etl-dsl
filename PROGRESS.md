@@ -255,11 +255,34 @@ Standalone Hop 2.20.0 ran an export compiled with overridden table names and a c
 
 Final `mvn clean verify` with `ETL_VERIFY_PG=1` passed on 12 December 2026 in 20 minutes 45 seconds. All 90 tests passed, including 29 compiler tests, two backend smoke tests, and 59 integration tests, with zero failures, errors, or skips. The disposable PostgreSQL 17.7 server stopped after verification.
 
+## Milestone 6 Batch 3A JSON sources
+
+The source portion of SRC-05 adds a JSON endpoint and a shared Gson streaming reader for flat UTF-8 arrays. Inference reuses the scalar type accumulator and scans all records. The connector keeps exact number text and shares checked conversions, source rejection metadata, and threshold enforcement. Spark and the native Hop graph consume the same classified records.
+
+The focused PostgreSQL 17.7 `mvn verify` run passed 30 compiler tests, two backend smoke tests, and ten integration tests in 4 minutes 22 seconds with zero failures, errors, or skips. The selected cases covered the JSON connector, protected destinations, CSV regressions, parameter resolution, type conversion, and data quality.
+
+The native JSON export included Gson. Standalone Hop 2.20.0 produced the same four rows as Spark. Its REJECT export preserved the raw fields for ID `102` and reported string truncation. A separate run encountered nested JSON and kept the prior CSV bytes intact.
+
+Final `mvn clean verify` with `ETL_VERIFY_PG=1` and PostgreSQL 17.7 finished successfully on 12 December 2026 at 21:08 CET in 41 minutes 57 seconds. The Maven log and test reports confirm 96 passing tests, including 30 compiler tests, two backend smoke tests, and 64 integration tests, with zero failures, errors, or skips. The JSON-to-PostgreSQL test ran on both backends. The disposable server shut down after verification. The existing run was confirmed on 13 December 2026 against the latest implementation and reused.
+
+Batch 3A completed the JSON source portion of SRC-05.
+
+## Milestone 6 Batch 3B JSON destinations
+
+The typed output plan now accepts JSON paths and parameters. Hop and Spark stream typed rows through the same Gson writer, and CSV and JSON share the sibling-file staging and atomic move. JSON output uses schema property order, writes NULL explicitly, and publishes successful empty arrays.
+
+The focused PostgreSQL-enabled `mvn verify` on 13 December 2026 passed 31 compiler tests, two backend smoke tests, and eight integration tests in 2 minutes 31 seconds, with zero failures, errors, or skips. The selected cases checked exact typed round trips, sorting and limits, PostgreSQL input, quality outputs, file preservation and cleanup, and the CSV, parameter, and JSON-source regressions. The log is `.tooling/json3b-focused.log`.
+
+Standalone Hop 2.20.0 ran a CSV-to-JSON export with the bundled Gson jar. It wrote the five orders in sorted ID order, kept the existing JSON after an upstream conversion failure, replaced it with `[]` after a successful empty run, and removed the temporary files. Its log is `.tooling/json3b-native.log`. Before the full run, the example also successfully round-tripped Spark's JSON through Hop to CSV. The full PostgreSQL-enabled run logs to `.tooling/json3b-final.log`.
+
+The final `mvn clean verify` with `ETL_VERIFY_PG=1` and PostgreSQL 17.7 passed on 13 December 2026 in 24 minutes 46 seconds. All 102 tests passed, including 31 compiler tests, two backend smoke tests, and 69 integration tests, with zero failures, errors, or skips. The disposable server shut down after verification. This completes Batch 3B and the source and destination portions of SRC-05.
+
 ## Supported operations
 
 | Operation | Apache Hop | Apache Spark |
 | --- | --- | --- |
 | CSV input and output | Streaming CSV input and a native staged sink | Streaming CSV input into DataFrames and staged text output |
+| JSON input and output | Native streaming source and staged sink | Streaming source into DataFrames and staged sink |
 | PostgreSQL input and loading | Table Input and shared transactional JDBC sink | DataFrame JDBC reader and shared transactional JDBC sink |
 | Filter and logical/comparison expressions | Java Filter and User Defined Java Expression | DataFrame filter and column expressions |
 | Select, map, rename, arithmetic, and cast | Select Values and User Defined Java Expression | DataFrame projections and column expressions |

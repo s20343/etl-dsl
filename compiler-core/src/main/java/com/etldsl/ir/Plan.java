@@ -15,7 +15,7 @@ public record Plan(String name, List<Dataset> datasets, List<Output> outputs) {
         outputs = List.copyOf(outputs);
     }
 
-    public enum Format { CSV, POSTGRESQL }
+    public enum Format { CSV, JSON, POSTGRESQL }
     public record PgConnection(String name, String host, String port, String database, String user, String password) {}
 
     public record Endpoint(Format format, String location, CsvOptions csv, PgConnection connection) {

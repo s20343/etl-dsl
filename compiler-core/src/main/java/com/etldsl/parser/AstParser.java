@@ -158,7 +158,7 @@ public final class AstParser {
         }
 
         @Override public Ast.Endpoint visitEndpoint(EtlDslParser.EndpointContext ctx) {
-            var format = ctx.CSV() != null ? Ast.Format.CSV : Ast.Format.POSTGRESQL;
+            var format = Ast.Format.valueOf(keyword(ctx.getStart().getText()));
             var options = ctx.csvOption().stream().map(option -> {
                 var name = keyword(option.getStart().getText());
                 var arguments = name.equals("HEADER")

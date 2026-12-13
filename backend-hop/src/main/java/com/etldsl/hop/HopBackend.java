@@ -62,6 +62,11 @@ public final class HopBackend implements Backend.NativeCompiler {
         var libraries = Files.createDirectories(directory.resolve("csv-runtime"));
         var runtimeClasses = new ArrayList<Class<?>>(List.of(CsvRecords.class, TypeValues.class));
         if (usesPostgres(plan)) runtimeClasses.add(Class.forName("org.postgresql.Driver"));
+        if (plan.outputs().stream().anyMatch(output -> output.endpoint().format() == Plan.Format.JSON)
+                || ExecutionContext.requiredDatasets(plan).stream().anyMatch(dataset -> dataset instanceof Plan.Source source
+                && source.endpoint().format() == Plan.Format.JSON)) {
+            runtimeClasses.add(Class.forName("com.google.gson.stream.JsonReader"));
+        }
         for (var runtime : runtimeClasses) {
             var location = Path.of(runtime.getProtectionDomain().getCodeSource().getLocation().toURI());
             if (Files.isRegularFile(location)) {

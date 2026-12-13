@@ -16,7 +16,7 @@ public final class TypeValues {
         public enum Category { INVALID_CONVERSION, NUMERIC_OVERFLOW, PRECISION_LOSS, STRING_TRUNCATION }
         private final Category category;
 
-        private ConversionFailure(Category category, String message) {
+        public ConversionFailure(Category category, String message) {
             super(message);
             this.category = category;
         }

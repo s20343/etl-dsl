@@ -7,14 +7,13 @@ import java.io.Reader;
 import java.nio.charset.CharacterCodingException;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.nio.file.StandardCopyOption;
 import java.util.List;
 import org.apache.commons.csv.CSVFormat;
 
 /** Writes already encoded CSV cells to a sibling file, then publishes by atomic rename. */
 public final class StagedCsv extends DestinationStage {
     private final Path target;
-    private final Path staged;
+    private final StagedFile staged;
     private final BufferedWriter writer;
     private final CsvOptions options;
 
@@ -30,10 +29,9 @@ public final class StagedCsv extends DestinationStage {
     private StagedCsv(String path, CsvOptions options, List<String> columns, String legacyHeader) throws IOException {
         target = Path.of(path);
         this.options = options;
-        Files.createDirectories(target.getParent());
-        staged = Files.createTempFile(target.getParent(), ".etl-csv-", ".tmp");
+        staged = new StagedFile(target, "CSV", ".etl-csv-");
         try {
-            writer = Files.newBufferedWriter(staged, options.charset());
+            writer = Files.newBufferedWriter(staged.temporary(), options.charset());
             try {
                 if (legacyHeader != null) {
                     writer.write(legacyHeader);
@@ -47,7 +45,7 @@ public final class StagedCsv extends DestinationStage {
                 throw failure;
             }
         } catch (IOException failure) {
-            try { Files.deleteIfExists(staged); } catch (IOException cleanup) { failure.addSuppressed(cleanup); }
+            try { staged.close(); } catch (IOException cleanup) { failure.addSuppressed(cleanup); }
             throw outputFailure(failure);
         }
     }
@@ -78,7 +76,7 @@ public final class StagedCsv extends DestinationStage {
         } catch (IOException failure) {
             throw outputFailure(failure);
         }
-        Files.move(staged, target, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+        staged.publish();
     }
 
     private IOException outputFailure(IOException failure) {
@@ -88,12 +86,10 @@ public final class StagedCsv extends DestinationStage {
     }
 
     @Override public void close() throws IOException {
-        try (writer) {
+        try (staged; writer) {
             // Close before deleting the stage, also on Windows.
         } catch (IOException failure) {
             throw outputFailure(failure);
-        } finally {
-            Files.deleteIfExists(staged);
         }
     }
 }

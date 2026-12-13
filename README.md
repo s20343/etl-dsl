@@ -157,9 +157,83 @@ Both runs produce four data rows. Row 1 contains `Żółć; "A"`, amount `1234.5
 
 The final 12 December 2026 `mvn clean verify` with PostgreSQL 17.7 enabled passed all 86 tests. Standalone Hop produced the same Windows-1250 bytes as Spark and preserved the original output after a failed encoding.
 
+## Reading flat JSON files
+
+```text
+SOURCE orders FROM JSON "orders.json"
+    SCHEMA (id INTEGER, name STRING, amount DECIMAL(12,2))
+    ON ERROR REJECT TO rejected MAX ERRORS 5 PERCENT
+OUTPUT orders TO CSV "orders.csv"
+OUTPUT rejected TO CSV "rejected.csv"
+```
+
+A JSON source reads a local UTF-8 file containing one top-level array of flat objects. It reads one record at a time. Use a quoted path or a `STRING` parameter as the complete path. Relative paths resolve from the DSL file.
+
+`validate`, `explain`, and `compile` read the file when they need to infer the schema. With an explicit schema these commands check the declaration, and `run` checks the file and its values.
+
+- Properties match by exact name and can appear in any order. Each missing property and JSON `null` becomes DSL NULL. An explicit schema ignores extra scalar properties. Strings preserve empty text, whitespace, and literal `"NULL"`.
+- Native numbers are converted from their JSON spelling with exact precision. A native number can fill an integral column only when its value is a whole number in range. Native Booleans can fill BOOLEAN columns. Any scalar can fill STRING, subject to its length bound. Quoted values use the checked text conversions, including date and timestamp parsing and an optional `FORMAT`. Numeric `FORMAT` applies to quoted values.
+- `SCHEMA INFER` considers all objects, orders columns lexicographically by property name, and accepts `OVERRIDE`. Native whole numbers infer INTEGER or LONG when they fit. Native numbers with fraction or exponent syntax infer DECIMAL when the common precision fits. ISO date and timestamp strings infer their temporal type, and other strings stay STRING. Mixed kinds, numbers beyond the supported decimal precision, and NULL-only properties infer STRING. Missing values and NULL do not affect inference. Use an explicit schema for `[]` or an array with no properties.
+- Duplicate properties, nested objects or arrays, non-object records, malformed JSON, and invalid UTF-8 are fatal. FAIL is the default for conversion errors. SKIP and REJECT apply to conversion failures in flat records. A rejected record contains the declared fields as STRING plus the usual diagnostics. Native numbers retain their spelling, Booleans appear as `true` or `false`, and strings retain their decoded text. Each invalid record counts once toward error thresholds and QUALITY.
+
+With SKIP or REJECT, set an absolute threshold with `MAX ERRORS 5` or a percentage threshold with `MAX ERRORS 5 PERCENT`. Exceeding the threshold fails the run. `QUALITY` reports accepted, invalid, skipped, and rejected counts. A structural error or threshold failure preserves existing dependent CSV and PostgreSQL destinations.
+
+Run the inferred and rejection examples on both backends.
+
+```powershell
+foreach ($backend in @('hop', 'spark')) {
+    .\etl.ps1 run examples/json-orders.etl --backend $backend
+    .\etl.ps1 run examples/json-reject.etl --backend $backend
+    Get-Content output/json-orders.csv, output/json-rejected.csv, output/json-quality.csv -Encoding UTF8
+}
+```
+
+`json-orders.csv` contains IDs `101` through `104`, with a NULL amount on `102` and an empty name on `103`. The rejection example accepts three records and rejects `102` because `Żaneta` exceeds `STRING(5)`. The quality report shows four total records and one rejection.
+
+To run outside the CLI, compile `examples/json-orders.etl` with `--backend hop` and open `JsonOrders.hpl` with the `etl-local` configuration. The export includes Gson in its `csv-runtime` folder. Use that folder in the native Hop setup below. A matching Gson jar already on the Hop classpath can serve as the runtime dependency.
+
+The final `mvn clean verify` on 12 December 2026 passed all 96 tests with `ETL_VERIFY_PG=1` and PostgreSQL 17.7 enabled. Standalone Hop 2.20.0 matched Spark's output and preserved the existing CSV after a structural failure.
+
+## Writing flat JSON files
+
+```text
+OUTPUT orders TO JSON "orders.json"
+OUTPUT filtered TO JSON $output_file
+```
+
+Use a quoted path or a `STRING` parameter for the entire destination path. Relative paths resolve from the DSL file. Each destination is a UTF-8 file containing one array of flat objects. Properties follow the compiled schema order. Every schema column appears in each object, and an empty result writes `[]`.
+
+| DSL value | JSON representation |
+| --- | --- |
+| INTEGER, LONG | Whole number |
+| DECIMAL | Exact number, preserving the declared scale |
+| BOOLEAN | `true` or `false` |
+| STRING | Escaped JSON string with Unicode text preserved |
+| DATE | String in `YYYY-MM-DD` form |
+| TIMESTAMP | Local timestamp string with six fractional digits |
+| NULL | `null` |
+
+Empty strings, whitespace-only strings, and the text `"NULL"` remain distinct. A compatible explicit schema restores the DSL types on readback. Use `SORT` or `SORT` followed by `LIMIT` for deterministic array row order. Accepted and rejected datasets, `QUALITY` results, and `PROFILE` results can all use JSON destinations.
+
+Both backends stream rows through the same Gson writer. Spark hands rows to the writer one partition at a time. The writer stages each destination in its own directory and publishes the completed array with an atomic rename. The filesystem must support atomic replacement. Upstream or write failures preserve the previous dependent file, and each destination publishes independently. Abrupt process termination can leave a temporary file.
+
+Run the writer and explicit-schema round trip from the repository root.
+
+```powershell
+foreach ($backend in @('hop', 'spark')) {
+    .\etl.ps1 run examples/write-json.etl --backend $backend
+    .\etl.ps1 run examples/roundtrip-json.etl --backend $backend
+    Get-Content output/written-orders.json, output/json-roundtrip.csv -Encoding UTF8
+}
+```
+
+Both outputs contain orders `101` through `105` in order. The JSON file puts `order_id`, `customer_id`, and `amount` in that property order and writes amounts such as `200.00` as numbers. To test standalone Hop, compile `examples/write-json.etl` with `--backend hop` and use `WriteJsonOrders.hpl`, the exported `csv-runtime` jars including Gson, and the `etl-local` configuration.
+
+On 13 December 2026, `mvn clean verify` passed all 102 tests with `ETL_VERIFY_PG=1` and PostgreSQL 17.7. Standalone Hop preserved the existing JSON after an upstream conversion failure and replaced it with `[]` after a successful empty run.
+
 ## Inferring a source schema
 
-`SCHEMA INFER` derives a schema from a CSV or PostgreSQL source. Add `OVERRIDE` to declare the types of particular columns. Use the existing `SCHEMA (...)` form to control every column.
+`SCHEMA INFER` derives a schema from a CSV, JSON, or PostgreSQL source. Add `OVERRIDE` to declare the types of particular columns. Use the existing `SCHEMA (...)` form to control every column.
 
 ```text
 SOURCE sales FROM CSV "../datasets/inferred-sales.csv"
@@ -717,13 +791,13 @@ Rejected datasets contain the original stage input columns, followed by five tex
 
 | Column | Contents |
 | --- | --- |
-| `_etl_source` | Input dataset for the stage, or the CSV source name when conversion occurred at ingestion |
+| `_etl_source` | Input dataset for the stage, or the source name when conversion occurred at ingestion |
 | `_etl_stage` | Name of the SOURCE or TRANSFORM that rejected the row |
 | `_etl_item` | Input column, calculated column alias, or validation rule name |
 | `_etl_category` | Stable category from the lists above |
 | `_etl_reason` | Reason for the failure, including the rule's optional custom message |
 
-CSV source rejects preserve all fields as unbounded text, including invalid values and leading zeros. Transformation rejects retain the types and values of their input dataset. Both preserve NULL, empty text, and whitespace according to the existing connector semantics. REJECT requires these diagnostic names to be available in the rejected schema. Use SELECT or RENAME before a later rejection to resolve collisions. Write rejected datasets with normal CSV or PostgreSQL OUTPUT statements. PostgreSQL destinations need compatible types, such as `text` for raw CSV fields and diagnostic columns.
+CSV and JSON source rejects preserve the declared fields as unbounded text, including invalid values and leading zeros in text. Transformation rejects retain the types and values of their input dataset. Both preserve NULL, empty text, and whitespace according to the connector semantics. REJECT requires these diagnostic names to be available in the rejected schema. Use SELECT or RENAME before a later rejection to resolve collisions. Write rejected datasets with normal CSV or PostgreSQL OUTPUT statements. PostgreSQL destinations need compatible types, such as `text` for raw source fields and diagnostic columns.
 
 ### Verify the three policies
 
@@ -840,7 +914,7 @@ The final 11 December 2026 `mvn clean verify` run passed all 64 tests with Postg
 ## Language and execution semantics
 
 - Declare datasets before use. Keywords are case-insensitive, identifiers are matched as written, and columns within a schema must have distinct names even when case is ignored.
-- CSV inputs are local UTF-8 files with comma separators, double-quoted fields, and a header matching the declared column names and order. Relative paths resolve from the DSL file. Use forward slashes in Windows paths. CSV output is also a single UTF-8 file with a header. Output row order is unspecified.
+- CSV and JSON inputs are local files. CSV defaults to comma, UTF-8, and a header. JSON sources read one UTF-8 array of flat records. Relative paths resolve from the DSL file. Use forward slashes in Windows paths. CSV output writes one file. Output row order is unspecified unless the pipeline sorts it.
 - Filter predicates admit rows that evaluate to true. Logic follows SQL's three-valued rules, and NULL join keys are excluded. Empty string keys can match. Grouping and distinct preserve empty strings separately from NULL. `COUNT(*)` counts all rows, and `COUNT(column)` counts every non-NULL value, including empty strings. `SUM` and `AVG` ignore NULL. On empty input, an ungrouped aggregate emits one row with zero counts and null sums/averages.
 - `INTEGER` is 32-bit, `LONG` is 64-bit, and integral arithmetic promotes to `LONG`. Text casts accept signed whole numbers for integral targets, decimal or exponent notation for `DECIMAL`, and `true` or `false` for `BOOLEAN`. Invalid conversions, division by zero, and overflow fail at runtime when evaluated.
 - `SELECT dataset COLUMNS ...` projects columns or named expressions. `MAP dataset ADD expression AS alias` adds columns. `RENAME dataset COLUMNS old TO new` renames columns. `DISTINCT dataset` compares the whole row. String comparison supports case-sensitive equality and inequality.

@@ -14,6 +14,62 @@ import org.junit.jupiter.api.Test;
 
 class EtlCompilerTest {
     @Test
+    void compilesJsonSourcesWithParametersInferenceFormatsAndPolicies() {
+        var program = """
+                PIPELINE JsonShape
+                PARAM path STRING DEFAULT "rows.json"
+                SOURCE json FROM JSON $path SCHEMA INFER OVERRIDE (posted DATE FORMAT "dd/MM/yyyy")
+                    ON ERROR REJECT TO rejected MAX ERRORS 5 PERCENT
+                TRANSFORM health AS QUALITY json
+                OUTPUT json TO CSV "rows.csv"
+                OUTPUT rejected TO CSV "rejected.csv"
+                OUTPUT health TO CSV "health.csv"
+                """;
+        var plan = compiler.compile(program, (endpoint, overrides) -> {
+            assertEquals(Plan.Format.JSON, endpoint.format());
+            assertEquals("team input.json", endpoint.location());
+            assertEquals(Map.of("posted", Type.DATE), overrides);
+            return new Schema(List.of(new Schema.Field("id", Type.INTEGER), new Schema.Field("posted", Type.STRING)));
+        }, Map.of("path", "team input.json"));
+        var source = (Plan.Source) plan.datasets().getFirst();
+        assertEquals(Plan.ErrorAction.REJECT, source.errors().action());
+        assertTrue(source.errors().threshold().percent());
+        assertEquals(Type.DATE, source.schema().field("posted").type());
+        assertEquals(List.of("id", "posted", "_etl_source", "_etl_stage", "_etl_item", "_etl_category", "_etl_reason"),
+                plan.datasets().get(1).schema().names());
+        assertInvalid("""
+                SOURCE file FROM JSON "items.json" HEADER FALSE SCHEMA (id INTEGER)
+                OUTPUT file TO CSV "out.csv"
+                """, "CSV options apply only to CSV endpoints");
+        assertInvalid("""
+                SOURCE file FROM JSON "items-*.json" SCHEMA (id INTEGER)
+                OUTPUT file TO CSV "out.csv"
+                """, "JSON location must be a nonempty local path");
+    }
+
+    @Test
+    void compilesJsonDestinationsAndRejectsOtherConnectorsOptions() {
+        var plan = compiler.compile("""
+                PIPELINE JsonOutputs
+                PARAM path STRING DEFAULT "out.json"
+                SOURCE input FROM CSV "input.csv" SCHEMA (name STRING, id INTEGER)
+                OUTPUT input TO JSON $path
+                OUTPUT input TO JSON "another.json"
+                """, (endpoint, overrides) -> fail("Unexpected inference"), Map.of("path", "team report.json"));
+        assertEquals(List.of("team report.json", "another.json"),
+                plan.outputs().stream().map(output -> output.endpoint().location()).toList());
+        assertTrue(plan.outputs().stream().allMatch(output -> output.endpoint().format() == Plan.Format.JSON));
+        assertEquals(List.of("name", "id"), plan.outputs().getFirst().schema().names());
+        for (var option : Map.of("HEADER FALSE", "CSV options apply only to CSV endpoints",
+                "ENCODING \"UTF-8\"", "CSV options apply only to CSV endpoints", "MODE APPEND", "MODE applies to PostgreSQL",
+                "CONNECTION unknown", "CONNECTION applies only to PostgreSQL", "KEY (id)", "requires MODE UPSERT",
+                "MAP (id TO other)", "MAP applies to PostgreSQL", "CREATE IF NOT EXISTS", "applies to PostgreSQL",
+                "BATCH SIZE 2", "BATCH SIZE applies to PostgreSQL").entrySet()) {
+            assertInvalid("OUTPUT input TO JSON \"out.json\" " + option.getKey() + "\n", option.getValue());
+        }
+    }
+
+    @Test
     void validatesNamedPostgresDeclarationsAndRoutesIdenticalTableNamesIndependently() {
         var properties = "HOST ENV \"PG_HOST\" PORT ENV \"PG_PORT\" DATABASE ENV \"PG_DB\" "
                 + "USER ENV \"PG_USER\" PASSWORD ENV \"PG_SECRET\"";
@@ -732,7 +788,7 @@ class EtlCompilerTest {
         assertInvalid("""
                 SOURCE db FROM POSTGRESQL "my_table" SCHEMA (day DATE FORMAT "dd/MM/yyyy")
                 OUTPUT db TO CSV "out.csv"
-                """, "Use FORMAT on a CSV column");
+                """, "Use FORMAT on a CSV or JSON column");
     }
 
     @Test

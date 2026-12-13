@@ -11,7 +11,7 @@ import java.util.Locale;
 import java.util.Set;
 import java.util.regex.Pattern;
 
-/** A validated text representation at a CSV source or a CAST boundary. */
+/** A validated text representation at a file source or a CAST boundary. */
 public sealed interface TextFormat extends Serializable {
     String spec();
 

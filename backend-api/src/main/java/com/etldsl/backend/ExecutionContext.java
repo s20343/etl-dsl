@@ -27,12 +27,13 @@ public record ExecutionContext(Path sourceDirectory, Path artifactDirectory, Map
 
     public Schema inferSchema(Plan.Endpoint source, Map<String, Type> overrides) throws IOException {
         return switch (source.format()) {
-            case CSV -> CsvSchema.infer(csvPath(source), overrides, source.csv());
+            case CSV -> CsvSchema.infer(filePath(source), overrides, source.csv());
+            case JSON -> JsonSchema.infer(filePath(source), overrides);
             case POSTGRESQL -> postgres(source).inferSchema(source.location(), overrides);
         };
     }
 
-    public Path csvPath(Plan.Endpoint endpoint) {
+    public Path filePath(Plan.Endpoint endpoint) {
         return sourceDirectory.resolve(endpoint.location()).toAbsolutePath().normalize();
     }
 
@@ -53,9 +54,9 @@ public record ExecutionContext(Path sourceDirectory, Path artifactDirectory, Map
     public void checkFiles(Plan plan, boolean execution) throws IOException {
         var inputs = new ArrayList<Path>();
         for (var dataset : requiredDatasets(plan)) {
-            if (dataset instanceof Plan.Source source && source.endpoint().format() == Plan.Format.CSV) {
-                var path = csvPath(source.endpoint());
-                if (execution) {
+            if (dataset instanceof Plan.Source source && source.endpoint().format() != Plan.Format.POSTGRESQL) {
+                var path = filePath(source.endpoint());
+                if (execution && source.endpoint().format() == Plan.Format.CSV) {
                     try (var records = new CsvRecords(path, source.schema().names(), source.endpoint().csv())) {
                         // Validate the header before running either backend.
                     }
@@ -65,17 +66,16 @@ public record ExecutionContext(Path sourceDirectory, Path artifactDirectory, Map
         }
         var outputs = new ArrayList<Path>();
         for (var output : plan.outputs()) {
-            if (output.endpoint().format() != Plan.Format.CSV) continue;
-            var path = csvPath(output.endpoint());
+            if (output.endpoint().format() == Plan.Format.POSTGRESQL) continue;
+            String format = output.endpoint().format().name();
+            var path = filePath(output.endpoint());
             for (var input : inputs) {
-                if (sameFile(path, input)) throw new IOException("CSV output would replace an input: " + path);
+                if (sameFile(path, input)) throw new IOException(format + " output would replace an input: " + path);
             }
             for (var other : outputs) {
-                if (sameFile(path, other)) throw new IOException("CSV outputs share the same path: " + path);
+                if (sameFile(path, other)) throw new IOException("File outputs share the same path: " + path);
             }
-            if (Files.isDirectory(path) || Files.isSymbolicLink(path)) {
-                throw new IOException("CSV output must be a regular file path: " + path);
-            }
+            StagedFile.checkTarget(path, format);
             outputs.add(path);
         }
     }

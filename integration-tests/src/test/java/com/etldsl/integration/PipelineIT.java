@@ -3,7 +3,14 @@ package com.etldsl.integration;
 import static org.junit.jupiter.api.Assertions.*;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
+import com.etldsl.backend.StagedJson;
+import com.etldsl.types.Schema;
+import com.etldsl.types.Type;
+import com.google.gson.JsonParser;
+import com.google.gson.Strictness;
+import com.google.gson.stream.JsonReader;
 import java.io.File;
+import java.io.IOException;
 import java.math.BigDecimal;
 import java.nio.ByteBuffer;
 import java.nio.charset.Charset;
@@ -15,6 +22,7 @@ import java.sql.DriverManager;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Properties;
@@ -1416,6 +1424,472 @@ class PipelineIT {
 
     private static void assertNoPassword(String text, String secret) {
         if (secret.length() >= 8) assertFalse(text.contains(secret), "PostgreSQL credential appeared in CLI output or export.");
+    }
+
+    @Test
+    void writesTypedJsonAndRoundTripsInSortAndLimitOrder() throws Exception {
+        String label = "Żółć 😀\ntext\tquotes \"A\" and backslash \\";
+        var schema = "(id INTEGER, ref LONG, label STRING(60), amount DECIMAL(32,6), paid BOOLEAN, day DATE, stamp TIMESTAMP)";
+        var names = List.of("id", "ref", "label", "amount", "paid", "day", "stamp");
+        try (var csv = CSVFormat.DEFAULT.builder().setQuoteMode(QuoteMode.ALL_NON_NULL).setNullString("").get()
+                .print(Files.newBufferedWriter(temp.resolve("typed.csv")))) {
+            csv.printRecord(names);
+            csv.printRecord(1, null, "", null, false, null, null);
+            csv.printRecord(4, "9223372036854775807", label, "123456789012345678.123456", true,
+                    "2026-04-30", "2026-04-30T12:15:00.123456");
+            csv.printRecord(2, null, "   ", null, null, null, null);
+            csv.printRecord(5, null, null, null, null, null, null);
+            csv.printRecord(3, "-9223372036854775808", "NULL", "-0.000001", null, null, null);
+        }
+        var file = Files.writeString(temp.resolve("write-json.etl"), """
+                PIPELINE WriteJson
+                PARAM output_file STRING
+                SOURCE orders FROM CSV "typed.csv" SCHEMA %s
+                TRANSFORM ordered AS SORT orders BY id DESC
+                TRANSFORM top_rows AS LIMIT ordered 3
+                TRANSFORM no_rows AS LIMIT ordered 0
+                OUTPUT ordered TO JSON $output_file
+                OUTPUT top_rows TO JSON "limited.json"
+                OUTPUT no_rows TO JSON "empty.json"
+                """.formatted(schema));
+        var reread = Files.writeString(temp.resolve("reread-json.etl"), """
+                PIPELINE RereadJson
+                SOURCE orders FROM JSON "team output.json" SCHEMA %s
+                TRANSFORM ordered AS SORT orders BY id DESC
+                OUTPUT ordered TO JSON "roundtrip.json"
+                """.formatted(schema));
+        var options = new String[]{"--param", "output_file=team output.json"};
+        assertSuccess(cli("validate", file, null, options));
+        var explanation = cli("explain", file, null, options);
+        assertSuccess(explanation);
+        assertTrue(explanation.log().contains("format=JSON") && explanation.log().contains("team output.json"), explanation.log());
+        assertSuccess(cli("compile", file, "hop", options));
+        try (var files = Files.list(temp.resolve("artifacts/csv-runtime"))) {
+            assertTrue(files.anyMatch(path -> path.getFileName().toString().startsWith("gson-")));
+        }
+        var expected = List.of(
+                jsonRow(names, new BigDecimal("5"), null, null, null, null, null, null),
+                jsonRow(names, new BigDecimal("4"), new BigDecimal("9223372036854775807"), label,
+                        new BigDecimal("123456789012345678.123456"), true, "2026-04-30", "2026-04-30T12:15:00.123456"),
+                jsonRow(names, new BigDecimal("3"), new BigDecimal("-9223372036854775808"), "NULL",
+                        new BigDecimal("-0.000001"), null, null, null),
+                jsonRow(names, new BigDecimal("2"), null, "   ", null, null, null, null),
+                jsonRow(names, new BigDecimal("1"), null, "", null, false, null, null));
+        for (String backend : BACKENDS) {
+            Files.writeString(temp.resolve("team output.json"), "[{\"old\":true}]");
+            Files.writeString(temp.resolve("empty.json"), "[{\"old\":true}]");
+            assertSuccess(cli("run", file, backend, options));
+            var actual = jsonRows(temp.resolve("team output.json"));
+            assertEquals(expected, actual);
+            actual.forEach(record -> assertEquals(names, List.copyOf(record.keySet())));
+            assertEquals(expected.subList(0, 3), jsonRows(temp.resolve("limited.json")));
+            assertEquals("[]", Files.readString(temp.resolve("empty.json")));
+            assertSuccess(cli("run", reread, backend));
+            assertEquals(expected, jsonRows(temp.resolve("roundtrip.json")));
+            assertNoJsonStages();
+        }
+    }
+
+    @Test
+    void writesJsonAcceptedRejectedQualityAndProfileOutputs() throws Exception {
+        Files.copy(ROOT.resolve("datasets/json-orders.json"), temp.resolve("json-orders.json"));
+        var file = Files.writeString(temp.resolve("quality-json-output.etl"), """
+                PIPELINE JsonQualityOutputs
+                SOURCE orders FROM JSON "json-orders.json"
+                    SCHEMA (id INTEGER, name STRING(5), amount DECIMAL(12,2), paid BOOLEAN, posted DATE)
+                    ON ERROR REJECT TO rejected MAX ERRORS 25 PERCENT
+                TRANSFORM quality AS QUALITY orders
+                TRANSFORM profile_data AS PROFILE orders COLUMNS name
+                OUTPUT orders TO JSON "accepted.json"
+                OUTPUT rejected TO JSON "rejected.json"
+                OUTPUT quality TO JSON "quality.json"
+                OUTPUT profile_data TO JSON "profile.json"
+                """);
+        for (String backend : BACKENDS) {
+            assertSuccess(cli("run", file, backend));
+            var accepted = jsonRows(temp.resolve("accepted.json"));
+            assertEquals(List.of(new BigDecimal("101"), new BigDecimal("103"), new BigDecimal("104")),
+                    accepted.stream().map(row -> (BigDecimal) row.get("id")).sorted().toList());
+            assertEquals(new BigDecimal("100.00"), accepted.stream().filter(row -> new BigDecimal("104").equals(row.get("id")))
+                    .findFirst().orElseThrow().get("amount"));
+            var rejected = jsonRows(temp.resolve("rejected.json")).getFirst();
+            assertEquals(List.of("id", "name", "amount", "paid", "posted",
+                    "_etl_source", "_etl_stage", "_etl_item", "_etl_category", "_etl_reason"), List.copyOf(rejected.keySet()));
+            assertEquals("102", rejected.get("id"));
+            assertEquals("Żaneta", rejected.get("name"));
+            assertNull(rejected.get("amount"));
+            assertEquals("false", rejected.get("paid"));
+            assertEquals("STRING_TRUNCATION", rejected.get("_etl_category"));
+            var quality = jsonRows(temp.resolve("quality.json")).getFirst();
+            assertEquals(new BigDecimal("4"), quality.get("total_records"));
+            assertEquals(new BigDecimal("1"), quality.get("rejected_records"));
+            assertEquals(new BigDecimal("25.000000"), quality.get("error_percent"));
+            var profile = jsonRows(temp.resolve("profile.json")).getFirst();
+            assertEquals("name", profile.get("column_name"));
+            assertEquals(new BigDecimal("3"), profile.get("total_rows"));
+            assertEquals(new BigDecimal("0"), profile.get("null_count"));
+            assertNoJsonStages();
+        }
+    }
+
+    @Test
+    void protectsJsonDestinationsAfterSourceAndQualityFailures() throws Exception {
+        var output = temp.resolve("destination.json");
+        var input = temp.resolve("values.csv");
+        var file = temp.resolve("failure-json-output.etl");
+        String original = "[{\"id\":99}]";
+        var cases = List.of(
+                row("id\n1\nbad\n", "", "orders", "Invalid text for INTEGER"),
+                row("id\n1\n-2\n", "\nTRANSFORM cleaned AS VALIDATE orders RULE positive CHECK id > 0", "cleaned", "CHECK evaluated to FALSE"),
+                row("id\n1\nbad\n", " ON ERROR SKIP MAX ERRORS 0", "orders", "exceeded MAX ERRORS"));
+        for (String backend : BACKENDS) {
+            for (var scenario : cases) {
+                Files.writeString(output, original);
+                Files.writeString(input, scenario.getFirst());
+                Files.writeString(file, """
+                        PIPELINE FailedJsonOutput
+                        SOURCE orders FROM CSV "values.csv" SCHEMA (id INTEGER)%s
+                        TRANSFORM no_rows AS LIMIT %s 0
+                        OUTPUT no_rows TO JSON "destination.json"
+                        """.formatted(scenario.get(1), scenario.get(2)));
+                var result = cli("run", file, backend);
+                assertEquals(1, result.code(), result.log());
+                assertTrue(result.log().contains(scenario.get(3)), result.log());
+                assertEquals(original, Files.readString(output));
+                assertNoJsonStages();
+            }
+        }
+        Files.writeString(file, """
+                PIPELINE ConflictingJson
+                SOURCE orders FROM CSV "values.csv" SCHEMA (id INTEGER)
+                OUTPUT orders TO JSON "values.csv"
+                """);
+        var collision = cli("compile", file, "hop");
+        assertEquals(1, collision.code(), collision.log());
+        assertTrue(collision.log().contains("JSON output would replace an input"), collision.log());
+        Files.writeString(file, """
+                PIPELINE ConflictingFileOutputs
+                SOURCE orders FROM CSV "values.csv" SCHEMA (id STRING)
+                OUTPUT orders TO CSV "destination.json"
+                OUTPUT orders TO JSON "./destination.json"
+                """);
+        var duplicate = cli("compile", file, "hop");
+        assertEquals(1, duplicate.code(), duplicate.log());
+        assertTrue(duplicate.log().contains("File outputs share the same path"), duplicate.log());
+        assertEquals(original, Files.readString(output));
+    }
+
+    @Test
+    void cleansJsonStagesAfterEncodingAndPublicationFailures() throws Exception {
+        var output = Files.writeString(temp.resolve("write-failure.json"), "[{\"old\":true}]");
+        var schema = new Schema(List.of(new Schema.Field("value", Type.STRING)));
+        assertThrows(IOException.class, () -> {
+            try (var stage = new StagedJson(output, schema)) {
+                stage.add(new Object[]{String.valueOf(Character.MIN_HIGH_SURROGATE)});
+                stage.publish();
+            }
+        });
+        assertEquals("[{\"old\":true}]", Files.readString(output));
+        assertNoJsonStages();
+
+        var blocked = temp.resolve("blocked.json");
+        try (var stage = new StagedJson(blocked, schema)) {
+            stage.add(new Object[]{"staged"});
+            Files.createDirectory(blocked);
+            Files.writeString(blocked.resolve("sentinel"), "keep");
+            assertThrows(IOException.class, stage::publish);
+        }
+        assertEquals("keep", Files.readString(blocked.resolve("sentinel")));
+        assertNoJsonStages();
+    }
+
+    @Test
+    void writesPostgresTypesToJson() throws Exception {
+        String schema = "etl_test_" + UUID.randomUUID().toString().replace("-", "");
+        try (var connection = postgresConnection(); var sql = connection.createStatement()) {
+            sql.execute("CREATE SCHEMA " + schema);
+            try {
+                sql.execute("CREATE TABLE " + schema + ".orders (id bigint, amount numeric(28,6), stamp timestamp, paid boolean)");
+                sql.execute("INSERT INTO " + schema + ".orders VALUES "
+                        + "(9223372036854775807, 123456789012345678.123456, TIMESTAMP '2026-04-30 12:15:00.999999', true)");
+                var program = Files.writeString(temp.resolve("postgres-json-output.etl"), """
+                        PIPELINE PostgresJson
+                        SOURCE orders FROM POSTGRESQL "%s.orders"
+                            SCHEMA (id LONG, amount DECIMAL(28,6), stamp TIMESTAMP, paid BOOLEAN)
+                        OUTPUT orders TO JSON "postgres.json"
+                        """.formatted(schema));
+                var expected = List.of(jsonRow(List.of("id", "amount", "stamp", "paid"),
+                        new BigDecimal("9223372036854775807"), new BigDecimal("123456789012345678.123456"),
+                        "2026-04-30T12:15:00.999999", true));
+                for (String backend : BACKENDS) {
+                    assertSuccess(cli("run", program, backend));
+                    assertEquals(expected, jsonRows(temp.resolve("postgres.json")));
+                }
+            } finally {
+                sql.execute("DROP SCHEMA " + schema + " CASCADE");
+            }
+        }
+    }
+
+    private List<Map<String, Object>> jsonRows(Path path) throws IOException {
+        try (var reader = new JsonReader(Files.newBufferedReader(path))) {
+            reader.setStrictness(Strictness.STRICT);
+            var rows = new ArrayList<Map<String, Object>>();
+            reader.beginArray();
+            while (reader.hasNext()) {
+                var object = JsonParser.parseReader(reader).getAsJsonObject();
+                var fields = new LinkedHashMap<String, Object>();
+                object.entrySet().forEach(entry -> {
+                    var value = entry.getValue();
+                    if (value.isJsonNull()) {
+                        fields.put(entry.getKey(), null);
+                    } else {
+                        var scalar = value.getAsJsonPrimitive();
+                        fields.put(entry.getKey(), scalar.isBoolean() ? scalar.getAsBoolean()
+                                : scalar.isNumber() ? scalar.getAsBigDecimal() : scalar.getAsString());
+                    }
+                });
+                rows.add(fields);
+            }
+            reader.endArray();
+            assertEquals(com.google.gson.stream.JsonToken.END_DOCUMENT, reader.peek());
+            return rows;
+        }
+    }
+
+    private Map<String, Object> jsonRow(List<String> names, Object... values) {
+        var row = new LinkedHashMap<String, Object>();
+        for (int i = 0; i < names.size(); i++) row.put(names.get(i), values[i]);
+        return row;
+    }
+
+    private void assertNoJsonStages() throws IOException {
+        try (var files = Files.list(temp)) {
+            assertFalse(files.anyMatch(path -> path.getFileName().toString().startsWith(".etl-json-")));
+        }
+    }
+
+    @Test
+    void readsExplicitJsonWithCheckedScalarsAndParameterizedPaths() throws Exception {
+        Files.writeString(temp.resolve("team orders.json"), """
+                [
+                    {"stamp":"2026-04-30T12:15:00.123456","amount":123456789012345678.123456,"id":1e0,
+                     "label":"Żółć \\uD83D\\uDE00\\ntext\\t\\"A\\"","ref":9223372036854775807,"enabled":true,
+                     "day":"30/04/2026","extra":false},
+                    {"id":2,"label":"","amount":"1.234,50","enabled":"false"},
+                    {"id":3,"label":"   ","amount":null,"day":null},
+                    {"id":4,"label":"NULL","amount":-2.25,"enabled":false},
+                    {"id":5,"label":5e2},
+                    {"id":6,"Label":"ignored exact-case mismatch"}
+                ]
+                """);
+        var file = Files.writeString(temp.resolve("read-json.etl"), """
+                PIPELINE ReadJson
+                PARAM input_file STRING
+                SOURCE orders FROM JSON $input_file SCHEMA
+                    (id INTEGER, ref LONG, label STRING(30), amount DECIMAL(32,6) FORMAT "de-DE",
+                     enabled BOOLEAN, day DATE FORMAT "dd/MM/yyyy", stamp TIMESTAMP)
+                TRANSFORM ordered AS SORT orders BY id
+                OUTPUT ordered TO CSV "orders.csv"
+                """);
+        var param = new String[]{"--param", "input_file=team orders.json"};
+        assertSuccess(cli("validate", file, null, param));
+        var explanation = cli("explain", file, null, param);
+        assertSuccess(explanation);
+        assertTrue(explanation.log().contains("format=JSON") && explanation.log().contains("team orders.json"), explanation.log());
+        assertSuccess(cli("compile", file, "hop", param));
+        try (var files = Files.list(temp.resolve("artifacts/csv-runtime"))) {
+            assertTrue(files.anyMatch(path -> path.getFileName().toString().startsWith("gson-")));
+        }
+        var expected = List.of(
+                row("1", "9223372036854775807", "Żółć 😀\ntext\t\"A\"", "123456789012345678.123456",
+                        "true", "2026-04-30", "2026-04-30T12:15:00.123456"),
+                row("2", null, "", "1234.5", "false", null, null),
+                row("3", null, "   ", null, null, null, null),
+                row("4", null, "NULL", "-2.25", "false", null, null),
+                row("5", null, "5e2", null, null, null, null),
+                row("6", null, null, null, null, null, null));
+        for (String backend : BACKENDS) {
+            assertSuccess(cli("run", file, backend, param));
+            assertCsv(temp.resolve("orders.csv"), List.of("id", "ref", "label", "amount", "enabled", "day", "stamp"),
+                    List.of(3), expected);
+        }
+    }
+
+    @Test
+    void infersJsonFromAllRecordsAndSupportsAnExplicitEmptyArray() throws Exception {
+        Files.writeString(temp.resolve("infer.json"), """
+                [
+                    {"stamp":"2026-04-30T12:15:00","wide":1,"id":1,"qty":1e-2,"nil":null,"flag":true,
+                     "mixed":10,"code":"001","posted":"30/04/2026"},
+                    {"code":"002","mixed":"010","wide":2147483648,"id":2,"qty":123456789012345678.123,
+                     "posted":"01/05/2026","late":"appeared"}
+                ]
+                """);
+        Files.writeString(temp.resolve("empty.json"), "[]");
+        var file = Files.writeString(temp.resolve("infer-json.etl"), """
+                PIPELINE InferJson
+                SOURCE orders FROM JSON "infer.json" SCHEMA INFER OVERRIDE (posted DATE FORMAT "dd/MM/yyyy")
+                SOURCE no_rows FROM JSON "empty.json" SCHEMA (id INTEGER)
+                OUTPUT orders TO CSV "inferred.csv"
+                OUTPUT no_rows TO CSV "empty.csv"
+                """);
+        var explain = cli("explain", file, null);
+        assertSuccess(explain);
+        for (String type : List.of("wide, type=LONG", "id, type=INTEGER", "qty, type=DECIMAL(21,3)",
+                "nil, type=STRING", "flag, type=BOOLEAN", "stamp, type=TIMESTAMP", "posted, type=DATE", "mixed, type=STRING")) {
+            assertTrue(explain.log().contains(type), explain.log());
+        }
+        var emptyInference = Files.writeString(temp.resolve("empty-infer.etl"),
+                Files.readString(file).replace("SCHEMA (id INTEGER)", "SCHEMA INFER"));
+        var failed = cli("validate", emptyInference, null);
+        assertEquals(2, failed.code(), failed.log());
+        assertTrue(failed.log().contains("no fields to infer"), failed.log());
+        var header = List.of("code", "flag", "id", "late", "mixed", "nil", "posted", "qty", "stamp", "wide");
+        for (String backend : BACKENDS) {
+            assertSuccess(cli("run", file, backend));
+            assertCsv(temp.resolve("inferred.csv"), header, List.of(7),
+                    List.of(row("001", "true", "1", null, "10", null, "2026-04-30", "0.01", "2026-04-30T12:15:00.000000", "1"),
+                            row("002", null, "2", "appeared", "010", null, "2026-05-01", "123456789012345678.123", null, "2147483648")));
+            assertEquals("id\n", Files.readString(temp.resolve("empty.csv")));
+        }
+    }
+
+    @Test
+    void appliesJsonErrorPoliciesAndKeepsRejectedScalarValues() throws Exception {
+        Files.writeString(temp.resolve("quality.json"), """
+                [
+                    {"id":1,"amount":1.25,"active":true},
+                    {"id":2,"amount":9.99999e3,"active":1},
+                    {"id":3,"amount":"bad","active":true},
+                    {"id":4,"amount":1.001,"active":false},
+                    {"id":5,"active":null}
+                ]
+                """);
+        var program = """
+                PIPELINE JsonQuality
+                SOURCE orders FROM JSON "quality.json" SCHEMA (id INTEGER, amount DECIMAL(4,2), active BOOLEAN) %s
+                """;
+        var reject = Files.writeString(temp.resolve("reject-json.etl"), program.formatted("ON ERROR REJECT TO bad MAX ERRORS 60 PERCENT") + """
+                TRANSFORM quality AS QUALITY orders
+                OUTPUT orders TO CSV "accepted.csv"
+                OUTPUT bad TO CSV "rejected.csv"
+                OUTPUT quality TO CSV "quality.csv"
+                """);
+        var skip = Files.writeString(temp.resolve("skip-json.etl"), program.formatted("ON ERROR SKIP MAX ERRORS 3")
+                + "OUTPUT orders TO CSV \"accepted.csv\"\n");
+        var failedCases = List.of(row("", "numeric overflow"), row("ON ERROR SKIP MAX ERRORS 59 PERCENT", "exceeded MAX ERRORS"));
+        var expected = List.of(row("1", "1.25", "true"), row("5", null, null));
+        for (String backend : BACKENDS) {
+            assertSuccess(cli("run", reject, backend));
+            assertCsv(temp.resolve("accepted.csv"), List.of("id", "amount", "active"), List.of(), expected);
+            try (var parser = CSVFormat.DEFAULT.builder().setHeader().setSkipHeaderRecord(true).get()
+                    .parse(Files.newBufferedReader(temp.resolve("rejected.csv")))) {
+                var invalid = new HashMap<String, List<String>>();
+                for (var record : parser) {
+                    invalid.put(record.get("id"), row(record.get("amount"), record.get("active"), record.get("_etl_item"),
+                            record.get("_etl_category"), record.get("_etl_source"), record.get("_etl_stage")));
+                    assertTrue(record.get("_etl_reason").contains("quality.json record " + record.get("id")));
+                }
+                assertEquals(Map.of("2", row("9.99999e3", "1", "amount", "NUMERIC_OVERFLOW", "orders", "orders"),
+                        "3", row("bad", "true", "amount", "INVALID_CONVERSION", "orders", "orders"),
+                        "4", row("1.001", "false", "amount", "PRECISION_LOSS", "orders", "orders")), invalid);
+            }
+            assertTrue(Files.readString(temp.resolve("quality.csv")).contains("\"5\",\"2\",\"3\",\"0\",\"3\""));
+            assertSuccess(cli("run", skip, backend));
+            assertCsv(temp.resolve("accepted.csv"), List.of("id", "amount", "active"), List.of(), expected);
+            for (var scenario : failedCases) {
+                var prior = Files.readString(temp.resolve("accepted.csv"));
+                var failure = Files.writeString(temp.resolve("fail-json.etl"), program.formatted(scenario.getFirst()) + """
+                        TRANSFORM no_rows AS LIMIT orders 0
+                        OUTPUT no_rows TO CSV "accepted.csv"
+                        """);
+                var result = cli("run", failure, backend);
+                assertEquals(1, result.code(), result.log());
+                assertTrue(result.log().contains(scenario.get(1)), result.log());
+                assertEquals(prior, Files.readString(temp.resolve("accepted.csv")));
+            }
+        }
+    }
+
+    @Test
+    void treatsJsonStructuralErrorsAsFatalAndProtectsInputsAndOutputs() throws Exception {
+        var input = temp.resolve("structural.json");
+        var output = temp.resolve("destination.csv");
+        var program = """
+                PIPELINE BadJson
+                SOURCE orders FROM JSON "structural.json" SCHEMA (id INTEGER) ON ERROR REJECT TO bad
+                TRANSFORM no_rows AS LIMIT orders 0
+                OUTPUT no_rows TO CSV "destination.csv"
+                """;
+        var file = Files.writeString(temp.resolve("bad-json.etl"), program);
+        var scenarios = List.of(
+                row("[{\"id\":1},{\"id\":null,\"id\":2}]", "Duplicate property 'id'"),
+                row("[{\"id\":1},{\"extra\":{\"nested\":true}}]", "Nested value for property 'extra'"),
+                row("[{\"id\":1},{\"id\":[] }]", "Nested value for property 'id'"),
+                row("[{\"id\":1},{\"id\":", "Invalid JSON"));
+        for (String backend : BACKENDS) {
+            for (var scenario : scenarios) {
+                Files.writeString(input, scenario.getFirst());
+                Files.writeString(output, "id\n99\n");
+                var result = cli("run", file, backend);
+                assertEquals(1, result.code(), result.log());
+                assertTrue(result.log().contains(scenario.get(1)), result.log());
+                assertEquals("id\n99\n", Files.readString(output));
+            }
+        }
+        var infer = Files.writeString(temp.resolve("bad-infer.etl"), program.replace("SCHEMA (id INTEGER)", "SCHEMA INFER"));
+        for (String invalid : List.of("{}", "[1]", "[] []", "[{\"id\":\"\\uD800\"}]")) {
+            Files.writeString(input, invalid);
+            var result = cli("validate", infer, null);
+            assertEquals(2, result.code(), result.log());
+            assertTrue(result.log().contains("Invalid JSON"), result.log());
+        }
+        Files.write(input, new byte[]{'[', '{', '"', (byte) 0xC3, 'x', '"', ':', '1', '}', ']'});
+        var invalidEncoding = cli("validate", infer, null);
+        assertEquals(2, invalidEncoding.code(), invalidEncoding.log());
+        assertTrue(invalidEncoding.log().contains("Invalid JSON"), invalidEncoding.log());
+        Files.writeString(input, "[{\"id\":1}]");
+        var conflict = Files.writeString(temp.resolve("same-file.etl"), program.replace("destination.csv", "structural.json"));
+        var collided = cli("compile", conflict, "hop");
+        assertEquals(1, collided.code(), collided.log());
+        assertTrue(collided.log().contains("would replace an input"), collided.log());
+        assertEquals("[{\"id\":1}]", Files.readString(input));
+    }
+
+    @Test
+    void loadsJsonToPostgresAndPreservesTheTargetOnUpstreamFailure() throws Exception {
+        String schema = "etl_test_" + UUID.randomUUID().toString().replace("-", "");
+        try (var connection = postgresConnection(); var sql = connection.createStatement()) {
+            sql.execute("CREATE SCHEMA " + schema);
+            try {
+                String target = schema + ".orders";
+                var file = Files.writeString(temp.resolve("json-postgres.etl"), """
+                        PIPELINE JsonPostgres
+                        SOURCE orders FROM JSON "database.json" SCHEMA (id INTEGER, amount DECIMAL(12,2), paid BOOLEAN)
+                            ON ERROR SKIP MAX ERRORS 0
+                        OUTPUT orders TO POSTGRESQL "%s" MODE UPSERT KEY (record_id)
+                            MAP (id TO record_id, amount TO amount, paid TO paid)
+                            CREATE IF NOT EXISTS BATCH SIZE 1
+                        """.formatted(target));
+                var input = temp.resolve("database.json");
+                for (String backend : BACKENDS) {
+                    Files.writeString(input, "[{\"id\":1,\"amount\":23.50,\"paid\":true},{\"id\":2,\"amount\":null}]");
+                    assertSuccess(cli("run", file, backend));
+                    assertDatabaseInts(sql, "SELECT record_id FROM " + target + " ORDER BY record_id", 1, 2);
+                    assertEquals("23.50:true", sqlString(sql, "SELECT amount::text || ':' || paid::text FROM " + target + " WHERE record_id = 1"));
+                    Files.writeString(input, "[{\"id\":1,\"amount\":42},{\"id\":3,\"amount\":false}]");
+                    var failure = cli("run", file, backend);
+                    assertEquals(1, failure.code(), failure.log());
+                    assertTrue(failure.log().contains("exceeded MAX ERRORS"), failure.log());
+                    assertDatabaseInts(sql, "SELECT record_id FROM " + target + " ORDER BY record_id", 1, 2);
+                    assertEquals("23.50", sqlString(sql, "SELECT amount::text FROM " + target + " WHERE record_id = 1"));
+                    assertNoLoadStages(sql);
+                }
+            } finally {
+                sql.execute("DROP SCHEMA " + schema + " CASCADE");
+            }
+        }
     }
 
     @Test

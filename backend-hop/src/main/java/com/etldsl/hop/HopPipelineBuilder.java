@@ -2,6 +2,7 @@ package com.etldsl.hop;
 
 import com.etldsl.backend.CsvRecords;
 import com.etldsl.backend.ExecutionContext;
+import com.etldsl.backend.JsonInput;
 import com.etldsl.backend.PgSettings;
 import com.etldsl.backend.RowConversions;
 import com.etldsl.ir.CsvOptions;
@@ -65,6 +66,7 @@ final class HopPipelineBuilder {
             switch (output.endpoint().format()) {
                 case CSV -> csvOutput(input, output);
                 case POSTGRESQL -> tableOutput(input, output);
+                case JSON -> jsonOutput(input, output);
             }
         }
         pipeline.lookupReferencesAfterLoading();
@@ -78,7 +80,7 @@ final class HopPipelineBuilder {
             case Plan.Rejected rejected -> classifiedView((Plan.Recoverable) datasets.get(rejected.owner()), rejected);
             case Plan.Quality quality -> quality(quality);
             case Plan.Profile profile -> profile(profile);
-            case Plan.Source source -> source(source);
+            case Plan.Source source -> source.endpoint().format() == Plan.Format.JSON ? classifiedView(source, source) : source(source);
             case Plan.Filter filter -> filter(filter);
             case Plan.Validate validation -> validate(validation);
             case Plan.Projection projection -> projection(projection);
@@ -186,6 +188,7 @@ final class HopPipelineBuilder {
     private Classified classify(Plan.Recoverable stage) {
         return switch (stage) {
             case Plan.Source source -> {
+                if (source.endpoint().format() == Plan.Format.JSON) yield jsonInput(source);
                 boolean includeRaw = !source.endpoint().csv().nullValues().isEmpty();
                 var fields = physical(source.schema());
                 var from = new ArrayList<>(source.schema().names());
@@ -199,8 +202,7 @@ final class HopPipelineBuilder {
                 var columns = IntStream.range(0, fields.size()).mapToObj(index -> {
                     var field = source.schema().fields().get(index);
                     var operand = includeRaw ? CsvRecords.normalizedColumn(index) : fields.get(index);
-                    return new ConversionColumn(operand, new RowConversions.Spec(field.name(), Type.STRING,
-                            field.type(), false, source.formats().get(field.name()), source.name() + "." + field.name()));
+                    return new ConversionColumn(operand, RowConversions.sourceSpec(source, field));
                 }).toList();
                 yield classifyConversions(source.name(), raw, fields, columns);
             }
@@ -376,7 +378,7 @@ final class HopPipelineBuilder {
         var meta = new UserDefinedJavaClassMeta();
         meta.setDefault();
         var header = source.schema().names().stream().map(HopExpressions::string).collect(Collectors.joining(", "));
-        var path = HopExpressions.string(context.csvPath(source.endpoint()).toString());
+        var path = HopExpressions.string(context.filePath(source.endpoint()).toString());
         var code = """
                 private com.etldsl.backend.CsvRecords records;
 
@@ -420,6 +422,52 @@ final class HopPipelineBuilder {
         if (includeRaw) fields.addAll(names(fields.size(), CsvRecords::normalizedColumn));
         meta.setFieldInfo(fields.stream().map(name -> javaField(name, Type.STRING)).toList());
         return add("CSV " + source.name(), meta);
+    }
+
+    private Classified jsonInput(Plan.Source source) {
+        var original = physical(source.schema());
+        var valid = names(original.size(), JsonInput::convertedColumn);
+        var fields = new ArrayList<UserDefinedJavaClassMeta.FieldInfo>();
+        original.forEach(name -> fields.add(javaField(name, Type.STRING)));
+        for (int i = 0; i < valid.size(); i++) {
+            fields.add(javaField(valid.get(i), source.schema().fields().get(i).type()));
+        }
+        ROW_ERROR.forEach(name -> fields.add(javaField(name, Type.STRING)));
+        var specs = source.schema().fields().stream().map(field -> conversionSpec(RowConversions.sourceSpec(source, field)))
+                .collect(Collectors.joining(", "));
+        var code = """
+                private com.etldsl.backend.JsonInput records;
+                public boolean processRow() throws HopException {
+                    try {
+                        if (records == null) {
+                            if (!"Y".equalsIgnoreCase(System.getProperty("HOP_EMPTY_STRING_DIFFERS_FROM_NULL"))) {
+                                throw new HopException("Start Hop with -DHOP_EMPTY_STRING_DIFFERS_FROM_NULL=Y.");
+                            }
+                            records = new com.etldsl.backend.JsonInput(java.nio.file.Paths.get(%s),
+                                new com.etldsl.backend.RowConversions.Spec[]{%s}, %s);
+                        }
+                        if (!records.hasNext()) {
+                            setOutputDone();
+                            return false;
+                        }
+                        incrementLinesInput();
+                        putRow(data.outputRowMeta, records.next());
+                        return true;
+                    } catch (Exception failure) {
+                        throw new HopException(failure.getMessage(), failure);
+                    }
+                }
+                public void dispose() {
+                    try {
+                        if (records != null) records.close();
+                    } catch (java.io.IOException failure) {
+                        logError("Closing JSON input failed.", failure);
+                    } finally {
+                        super.dispose();
+                    }
+                }
+                """.formatted(HopExpressions.string(context.filePath(source.endpoint()).toString()), specs, !source.errors().recovers());
+        return new Classified(javaClass("JSON " + source.name(), "ReadJson", code, fields), original, valid);
     }
 
     private String csvOptions(CsvOptions options) {
@@ -939,11 +987,21 @@ final class HopPipelineBuilder {
         }).toList();
         var formatted = calculate("CSV formatting " + output.dataset(), expressions, input);
         var selected = select("CSV columns " + output.dataset(), formatted, fields, output.schema().names());
-        String path = context.csvPath(output.endpoint()).toString();
+        String path = context.filePath(output.endpoint()).toString();
         var header = output.schema().names().stream().map(HopExpressions::string).collect(Collectors.joining(", "));
         var stage = "new com.etldsl.backend.StagedCsv(" + HopExpressions.string(path) + ", "
                 + csvOptions(output.endpoint().csv()) + ", java.util.Arrays.asList(new String[]{" + header + "}))";
         stageOutput("CSV destination '" + path + "'", stage, "", selected);
+    }
+
+    private void jsonOutput(TransformMeta input, Plan.Output output) {
+        var path = context.filePath(output.endpoint()).toString();
+        var names = output.schema().names().stream().map(HopExpressions::string).collect(Collectors.joining(", "));
+        var types = output.schema().fields().stream().map(field -> javaType(field.type())).collect(Collectors.joining(", "));
+        var stage = "new com.etldsl.backend.StagedJson(" + HopExpressions.string(path) + ", new String[]{" + names
+                + "}, new com.etldsl.types.Type[]{" + types + "})";
+        stageOutput("JSON destination '" + path + "'", stage, "",
+                select("JSON columns " + output.dataset(), input, physical(output.schema()), output.schema().names()));
     }
 
     private void tableOutput(TransformMeta input, Plan.Output output) {

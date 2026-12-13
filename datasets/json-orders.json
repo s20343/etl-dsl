@@ -1,0 +1,6 @@
+[
+  {"id": 101, "name": "Alex", "amount": 150.50, "paid": true, "posted": "2026-04-30"},
+  {"name": "Żaneta", "id": 102, "amount": null, "paid": false, "posted": "2026-05-01"},
+  {"id": 103, "name": "", "amount": 250.75},
+  {"id": 104, "name": "   ", "amount": 1e2, "paid": null}
+]

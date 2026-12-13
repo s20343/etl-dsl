@@ -120,7 +120,7 @@ public final class EtlCompiler {
             }
             if (!output.mapping().isEmpty()) {
                 if (endpoint.format() != Plan.Format.POSTGRESQL) {
-                    throw error(output.position(), "OUTPUT MAP applies to PostgreSQL destinations. Use SELECT to name CSV columns.");
+                    throw error(output.position(), "OUTPUT MAP applies to PostgreSQL destinations. Use SELECT to name file output columns.");
                 }
                 var fields = new LinkedHashMap<String, Field>();
                 var selections = new ArrayList<Plan.Selection>();
@@ -217,7 +217,7 @@ public final class EtlCompiler {
             } else if (location.isBlank() || location.chars().anyMatch(c -> c < 32)
                     || location.contains("{") || location.contains("}") || location.contains("*")
                     || location.contains("?") || location.contains("[") || location.contains("]")) {
-                throw error(ast.position(), "CSV location must be a nonempty local path without glob characters.");
+                throw error(ast.position(), ast.format() + " location must be a nonempty local path without glob characters.");
             }
             Plan.PgConnection connection = null;
             if (ast.connection() != null) {
@@ -266,16 +266,16 @@ public final class EtlCompiler {
             for (var field : source.fields()) {
                 addField(fields, field.name(), field.type(), field.position());
                 if (field.format() != null) {
-                    if (source.endpoint().format() != Ast.Format.CSV) {
-                        throw error(field.format().position(), "Use FORMAT on a CSV column or in a CAST of text.");
+                    if (source.endpoint().format() == Ast.Format.POSTGRESQL) {
+                        throw error(field.format().position(), "Use FORMAT on a CSV or JSON column or in a CAST of text.");
                     }
                     formats.put(field.name(), parseFormat(field.type(), field.format()));
                 }
             }
             var endpoint = endpoint(source.endpoint(), true);
             var errors = errorPolicy(source.errors());
-            if (errors.recovers() && endpoint.format() != Plan.Format.CSV) {
-                throw error(source.errors().position(), "SOURCE ON ERROR SKIP or REJECT requires a CSV source.");
+            if (errors.recovers() && endpoint.format() == Plan.Format.POSTGRESQL) {
+                throw error(source.errors().position(), "SOURCE ON ERROR SKIP or REJECT requires a CSV source or a JSON source.");
             }
             if (!source.infer()) return new Plan.Source(source.name(), schema(fields), endpoint, formats, errors, source.position());
             if (endpoint.format() == Plan.Format.CSV && !endpoint.csv().header()) {

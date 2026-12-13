@@ -1,0 +1,8 @@
+PIPELINE JsonReject
+SOURCE orders FROM JSON "../datasets/json-orders.json"
+    SCHEMA (id INTEGER, name STRING(5), amount DECIMAL(12,2), paid BOOLEAN, posted DATE)
+    ON ERROR REJECT TO rejected MAX ERRORS 25 PERCENT
+TRANSFORM quality AS QUALITY orders
+OUTPUT orders TO CSV "../output/json-accepted.csv"
+OUTPUT rejected TO CSV "../output/json-rejected.csv"
+OUTPUT quality TO CSV "../output/json-quality.csv"

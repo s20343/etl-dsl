@@ -3,11 +3,9 @@ package com.etldsl.backend;
 import com.etldsl.ir.CsvOptions;
 import com.etldsl.types.Schema;
 import com.etldsl.types.Type;
-import com.etldsl.types.TypeValues;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
-import java.math.BigDecimal;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.HashSet;
@@ -18,13 +16,6 @@ import java.util.regex.Pattern;
 /** Infers column types with a streaming pass over the CSV, independent of the execution engine. */
 final class CsvSchema {
     private static final Pattern IDENTIFIER = Pattern.compile("[A-Za-z_][A-Za-z_0-9]*");
-    private static final Pattern NUMBER = Pattern.compile("[+-]?(?:0|[1-9][0-9]*)(?:\\.[0-9]+)?");
-    private static final Pattern DATE = Pattern.compile(TypeValues.DATE_TEXT);
-    private static final Pattern TIMESTAMP = Pattern.compile(TypeValues.TIMESTAMP_TEXT);
-    private static final BigDecimal MIN_INT = BigDecimal.valueOf(Integer.MIN_VALUE);
-    private static final BigDecimal MAX_INT = BigDecimal.valueOf(Integer.MAX_VALUE);
-    private static final BigDecimal MIN_LONG = BigDecimal.valueOf(Long.MIN_VALUE);
-    private static final BigDecimal MAX_LONG = BigDecimal.valueOf(Long.MAX_VALUE);
 
     private CsvSchema() {}
 
@@ -41,81 +32,16 @@ final class CsvSchema {
                     throw new IOException("Duplicate CSV column '" + name + "' in " + path + ".");
                 }
             }
-            var columns = names.stream().map(name -> new Column(overrides.get(name))).toList();
+            var columns = names.stream().map(name -> new InferredColumn(overrides.get(name))).toList();
             while (rows.hasNext()) {
                 var row = rows.next();
-                for (int i = 0; i < columns.size(); i++) columns.get(i).observe(row[i]);
+                for (int i = 0; i < columns.size(); i++) columns.get(i).observeCsv(row[i]);
             }
             var fields = new ArrayList<Schema.Field>();
             for (int i = 0; i < names.size(); i++) fields.add(new Schema.Field(names.get(i), columns.get(i).type()));
             return new Schema(fields);
         } catch (IllegalArgumentException | UncheckedIOException failure) {
             throw new IOException("Invalid CSV " + path + ". " + failure.getMessage(), failure);
-        }
-    }
-
-    private enum Kind { EMPTY, NUMBER, BOOLEAN, DATE, TIMESTAMP, TEXT }
-
-    private static final class Column {
-        private final Type override;
-        private Kind kind = Kind.EMPTY;
-        private boolean decimal;
-        private boolean fitsInt = true;
-        private boolean fitsLong = true;
-        private int wholeDigits;
-        private int scale;
-
-        Column(Type override) {
-            this.override = override;
-        }
-
-        void observe(String text) {
-            if (override != null || kind == Kind.TEXT || text == null) return;
-            var observed = classify(text);
-            if (kind != Kind.EMPTY && kind != observed) {
-                kind = Kind.TEXT;
-                return;
-            }
-            kind = observed;
-            if (kind == Kind.NUMBER) {
-                var number = new BigDecimal(text);
-                decimal |= number.scale() > 0;
-                fitsInt &= number.compareTo(MIN_INT) >= 0 && number.compareTo(MAX_INT) <= 0;
-                fitsLong &= number.compareTo(MIN_LONG) >= 0 && number.compareTo(MAX_LONG) <= 0;
-                wholeDigits = Math.max(wholeDigits, number.signum() == 0 ? 0 : number.precision() - number.scale());
-                scale = Math.max(scale, number.scale());
-                if (wholeDigits + scale > Type.MAX_PRECISION) kind = Kind.TEXT;
-            }
-        }
-
-        Type type() {
-            if (override != null) return override;
-            return switch (kind) {
-                case BOOLEAN -> Type.BOOLEAN;
-                case DATE -> Type.DATE;
-                case TIMESTAMP -> Type.TIMESTAMP;
-                case NUMBER -> !decimal && fitsInt ? Type.INTEGER : !decimal && fitsLong ? Type.LONG
-                        : Type.decimal(Math.max(1, wholeDigits + scale), scale);
-                case EMPTY, TEXT -> Type.STRING;
-            };
-        }
-
-        private Kind classify(String text) {
-            if (text.length() <= Type.MAX_PRECISION + 3 && NUMBER.matcher(text).matches()) return Kind.NUMBER;
-            if (text.equalsIgnoreCase("true") || text.equalsIgnoreCase("false")) return Kind.BOOLEAN;
-            try {
-                if (DATE.matcher(text).matches()) {
-                    TypeValues.date(text, "Inferred date");
-                    return Kind.DATE;
-                }
-                if (TIMESTAMP.matcher(text).matches()) {
-                    TypeValues.timestamp(text, "Inferred timestamp");
-                    return Kind.TIMESTAMP;
-                }
-            } catch (IllegalArgumentException invalidDate) {
-                return Kind.TEXT;
-            }
-            return Kind.TEXT;
         }
     }
 }

@@ -1,0 +1,5 @@
+PIPELINE JsonOrders
+PARAM input_file STRING DEFAULT "../datasets/json-orders.json"
+SOURCE orders FROM JSON $input_file SCHEMA INFER OVERRIDE (amount DECIMAL(12,2))
+TRANSFORM ordered AS SORT orders BY id
+OUTPUT ordered TO CSV "../output/json-orders.csv"
