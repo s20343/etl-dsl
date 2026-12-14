@@ -10,7 +10,7 @@ connectionDecl: CONNECTION identifier POSTGRESQL connectionProperty+ ';'?;
 connectionProperty: (HOST | PORT | DATABASE | USER | PASSWORD) ENV TEXT;
 source: SOURCE identifier FROM endpoint SCHEMA
     ('(' field (',' field)* ')' | INFER (OVERRIDE '(' field (',' field)* ')')?) errorPolicy? ';'?;
-endpoint: (CSV | JSON | POSTGRESQL) (QUERY TEXT | TEXT | parameterRef) csvOption* (CONNECTION identifier)?;
+endpoint: (CSV | JSON | POSTGRESQL) (QUERY TEXT | DIRECTORY? (TEXT | parameterRef)) csvOption* (CONNECTION identifier)?;
 csvOption: DELIMITER TEXT | HEADER (TRUE | FALSE) | ENCODING TEXT | NULL VALUES '(' TEXT (',' TEXT)* ')';
 field: identifier type textFormat?;
 textFormat: FORMAT TEXT;
@@ -92,7 +92,7 @@ identifier: ID | DATE | TIMESTAMP | FORMAT | TRUNCATE | INFER | OVERRIDE
     | VALIDATE | RULE | CHECK | MESSAGE | REQUIRED | UNIQUE | ERROR | SKIP_KW | REJECT
     | QUALITY | CATEGORY | ERRORS | PERCENT | PROFILE | MODE | APPEND | OVERWRITE | UPSERT | KEY | CREATE | IF | EXISTS
     | BATCH | SIZE | DELIMITER | HEADER | ENCODING | VALUES | PARAM | DEFAULT
-    | CONNECTION | HOST | PORT | DATABASE | USER | PASSWORD | ENV | JSON | QUERY
+    | CONNECTION | HOST | PORT | DATABASE | USER | PASSWORD | ENV | JSON | QUERY | DIRECTORY
     | YEAR | MONTH | DAY | HOUR | MINUTE | SECOND | DATE_ADD | DATE_SUB | DATE_DIFF
     | TIMESTAMP_ADD | TIMESTAMP_SUB | TIMESTAMP_DIFF;
 
@@ -112,6 +112,7 @@ SCHEMA: 'SCHEMA';
 CSV: 'CSV';
 JSON: 'JSON';
 QUERY: 'QUERY';
+DIRECTORY: 'DIRECTORY';
 POSTGRESQL: 'POSTGRESQL';
 DELIMITER: 'DELIMITER';
 HEADER: 'HEADER';

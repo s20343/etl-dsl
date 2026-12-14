@@ -1,0 +1,11 @@
+PIPELINE MultipleFiles
+PARAM csv_pattern STRING DEFAULT "../output/multi-input/csv/*.csv"
+PARAM json_directory STRING DEFAULT "../output/multi-input/json"
+
+SOURCE sales FROM CSV $csv_pattern SCHEMA INFER OVERRIDE (amount DECIMAL(12,2))
+SOURCE orders FROM JSON DIRECTORY $json_directory SCHEMA INFER OVERRIDE (amount DECIMAL(12,2))
+
+TRANSFORM sorted_sales AS SORT sales BY order_id
+TRANSFORM sorted_orders AS SORT orders BY id
+OUTPUT sorted_sales TO CSV "../output/multi-sales.csv"
+OUTPUT sorted_orders TO JSON "../output/multi-orders.json"

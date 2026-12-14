@@ -21,8 +21,6 @@ public final class JsonInput implements Iterator<Object[]>, AutoCloseable {
         this.failOnConversion = failOnConversion;
     }
 
-    public static String convertedColumn(int index) { return "$json_value_" + index; }
-
     @Override public boolean hasNext() {
         if (pending != null) return true;
         try {

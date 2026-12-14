@@ -207,11 +207,15 @@ public final class EtlCompiler {
             if (ast.query() && (!source || ast.format() != Ast.Format.POSTGRESQL)) {
                 throw error(ast.position(), "QUERY requires a PostgreSQL source.");
             }
+            if (ast.directory() && (!source || ast.format() == Ast.Format.POSTGRESQL)) {
+                throw error(ast.position(), "DIRECTORY requires a CSV or JSON source.");
+            }
             var value = (Plan.Literal) expression(ast.location(), null);
             if (!value.type().isString() || value.value() == null) {
                 throw error(ast.location().position(), "A connector location requires a non-NULL STRING.");
             }
             var location = (String) value.value();
+            var selection = Plan.FileSelection.SINGLE;
             if (ast.query()) {
                 try {
                     PostgresQuery.validate(location);
@@ -223,10 +227,9 @@ public final class EtlCompiler {
                     throw error(ast.position(), "PostgreSQL location must be table or schema.table.");
                 }
                 if (!location.contains(".")) location = "public." + location;
-            } else if (location.isBlank() || location.chars().anyMatch(c -> c < 32)
-                    || location.contains("{") || location.contains("}") || location.contains("*")
-                    || location.contains("?") || location.contains("[") || location.contains("]")) {
-                throw error(ast.position(), ast.format() + " location must be a nonempty local path without glob characters.");
+            } else {
+                selection = fileSelection(ast, source, location);
+                if (selection == Plan.FileSelection.GLOB) location = location.replace('\\', '/');
             }
             Plan.PgConnection connection = null;
             if (ast.connection() != null) {
@@ -236,7 +239,31 @@ public final class EtlCompiler {
                 connection = connections.get(ast.connection().toLowerCase(java.util.Locale.ROOT));
                 if (connection == null) throw error(ast.position(), "Unknown PostgreSQL connection '" + ast.connection() + "'.");
             }
-            return new Plan.Endpoint(Plan.Format.valueOf(ast.format().name()), location, csvOptions(ast, source), connection, ast.query());
+            return new Plan.Endpoint(Plan.Format.valueOf(ast.format().name()), location, csvOptions(ast, source),
+                    connection, ast.query(), selection);
+        }
+
+        private Plan.FileSelection fileSelection(Ast.Endpoint ast, boolean source, String location) {
+            if (location.isBlank() || location.chars().anyMatch(c -> c < 32)
+                    || location.contains("{") || location.contains("}") || location.contains("?")
+                    || location.contains("[") || location.contains("]")) {
+                throw error(ast.position(), "Use a nonempty local file path. Patterns support only '*'.");
+            }
+            boolean wildcard = location.contains("*");
+            if (!ast.directory() && !wildcard) return Plan.FileSelection.SINGLE;
+            if (!source || ast.directory() && wildcard) {
+                throw error(ast.position(), "Wildcards apply only to CSV or JSON source paths without DIRECTORY.");
+            }
+            var path = location.replace('\\', '/');
+            if (path.startsWith("//") || path.contains("://")) {
+                throw error(ast.position(), "Multiple-file sources require a local directory.");
+            }
+            if (ast.directory()) return Plan.FileSelection.DIRECTORY;
+            int slash = path.lastIndexOf('/');
+            if (path.indexOf('*') < slash || path.contains("**") || path.substring(slash + 1).contains(":")) {
+                throw error(ast.position(), "Use '*' in the file name only. Recursive '**' is unsupported.");
+            }
+            return Plan.FileSelection.GLOB;
         }
 
         private CsvOptions csvOptions(Ast.Endpoint endpoint, boolean source) {

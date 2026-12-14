@@ -14,6 +14,43 @@ import org.junit.jupiter.api.Test;
 
 class EtlCompilerTest {
     @Test
+    void compilesLocalFileSelectionsAndParameterizedPatterns() {
+        var plan = compiler.compile("""
+                PIPELINE MultipleFiles
+                PARAM pattern STRING DEFAULT "missing/*.csv"
+                PARAM folder STRING DEFAULT "orders"
+                SOURCE sales FROM CSV $pattern DELIMITER ";" SCHEMA INFER OVERRIDE (amount DECIMAL(12,2))
+                SOURCE orders FROM JSON DIRECTORY $folder SCHEMA (id INTEGER)
+                SOURCE labels FROM CSV "labels.csv" SCHEMA (id INTEGER)
+                OUTPUT sales TO CSV "prepared.csv"
+                OUTPUT orders TO JSON "prepared.json"
+                """, (endpoint, overrides) -> {
+            assertEquals(Plan.FileSelection.GLOB, endpoint.fileSelection());
+            assertEquals("sales/sales-2026-*.csv", endpoint.location());
+            assertEquals(";", endpoint.csv().delimiter());
+            return new Schema(List.of(new Schema.Field("amount", overrides.get("amount"))));
+        }, Map.of("pattern", "sales/sales-2026-*.csv"));
+        var directory = ((Plan.Source) plan.datasets().get(1)).endpoint();
+        assertEquals(Plan.FileSelection.DIRECTORY, directory.fileSelection());
+        assertEquals("orders", directory.location());
+        assertEquals(Plan.FileSelection.SINGLE, ((Plan.Source) plan.datasets().get(2)).endpoint().fileSelection());
+        assertEquals(Plan.FileSelection.SINGLE, plan.outputs().getFirst().endpoint().fileSelection());
+    }
+
+    @Test
+    void rejectsUnsupportedFileSelectionSyntax() {
+        for (var pattern : List.of("**/*.csv", "sales*/sales.csv", "sales/**.csv", "sales/file?.csv",
+                "sales/{one,two}.csv", "sales/[ab].csv", "https://example.test/*.csv", "//server/share/*.csv")) {
+            assertInvalid("SOURCE many FROM CSV \"" + pattern + "\" SCHEMA (id INTEGER)\n", "file");
+        }
+        assertInvalid("SOURCE many FROM JSON DIRECTORY \"sales*\" SCHEMA (id INTEGER)\n", "without DIRECTORY");
+        assertInvalid("SOURCE many FROM POSTGRESQL DIRECTORY \"sales\" SCHEMA (id INTEGER)\n", "CSV or JSON source");
+        assertInvalid("OUTPUT input TO CSV DIRECTORY \"sales\"\n", "CSV or JSON source");
+        assertInvalid("OUTPUT input TO JSON \"sales/*.json\"\n", "Wildcards apply only");
+        assertInvalid("SOURCE many FROM CSV \"sales/*.csv\" HEADER FALSE SCHEMA INFER\n", "requires an explicit SCHEMA");
+    }
+
+    @Test
     void compilesPostgresQueriesAndKeepsTableSourcesCompatible() {
         var plan = compiler.compile("""
                 PIPELINE PgQueries
@@ -87,9 +124,9 @@ class EtlCompilerTest {
                 OUTPUT file TO CSV "out.csv"
                 """, "CSV options apply only to CSV endpoints");
         assertInvalid("""
-                SOURCE file FROM JSON "items-*.json" SCHEMA (id INTEGER)
+                SOURCE file FROM JSON "items-?.json" SCHEMA (id INTEGER)
                 OUTPUT file TO CSV "out.csv"
-                """, "JSON location must be a nonempty local path");
+                """, "Patterns support only '*'");
     }
 
     @Test

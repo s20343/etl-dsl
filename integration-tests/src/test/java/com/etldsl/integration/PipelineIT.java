@@ -3,7 +3,10 @@ package com.etldsl.integration;
 import static org.junit.jupiter.api.Assertions.*;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
+import com.etldsl.backend.ExecutionContext;
 import com.etldsl.backend.StagedJson;
+import com.etldsl.ir.CsvOptions;
+import com.etldsl.ir.Plan;
 import com.etldsl.types.Schema;
 import com.etldsl.types.Type;
 import com.google.gson.JsonParser;
@@ -1893,6 +1896,194 @@ class PipelineIT {
     }
 
     @Test
+    void combinesParameterizedCsvFilesAndLoadsInferredValues() throws Exception {
+        String schema = "etl_files_" + UUID.randomUUID().toString().replace("-", "");
+        try (var connection = postgresConnection(); var sql = connection.createStatement()) {
+            sql.execute("CREATE SCHEMA " + schema);
+            try {
+                var sales = Files.createDirectory(temp.resolve("sales"));
+                var encoding = Charset.forName("windows-1250");
+                var header = "id;name;amount;posted\n";
+                var later = Files.writeString(sales.resolve("sales-02.csv"), header
+                        + "2147483648;NULL;12345.6789;1/5/2026\n3;\"NULL\";3.40;2/5/2026\n", encoding);
+                var first = Files.writeString(sales.resolve("sales-01.csv"), header
+                        + "1;\"Żaneta; line\n\"\"quoted\"\"\";1.2;30/4/2026\n", encoding);
+                Files.createLink(sales.resolve("sales-03-copy.csv"), first);
+                Files.writeString(sales.resolve("ignore.csv"), "incompatible");
+                Files.writeString(sales.resolve("sales-04.json"), "incompatible");
+                Files.createDirectory(sales.resolve("sales-05.csv"));
+                Files.writeString(sales.resolve("sales-05.csv/sales-06.csv"), "incompatible");
+
+                var context = new ExecutionContext(temp, temp.resolve("artifacts"), Map.of());
+                var selection = new Plan.Endpoint(Plan.Format.CSV, "sales/sales-*.csv", CsvOptions.DEFAULT, null, false,
+                        Plan.FileSelection.GLOB);
+                assertEquals(List.of(first.toString(), later.toString()), context.inputPaths(selection));
+                var file = Files.writeString(temp.resolve("sales.etl"), """
+                        PIPELINE MultipleCsv
+                        PARAM pattern STRING DEFAULT "missing/*.csv"
+                        SOURCE sales FROM CSV $pattern DELIMITER ";" ENCODING "windows-1250" NULL VALUES ("NULL")
+                            SCHEMA INFER OVERRIDE (posted DATE FORMAT "d/M/yyyy")
+                        TRANSFORM ordered AS SORT sales BY id
+                        OUTPUT ordered TO JSON "combined.json"
+                        OUTPUT ordered TO POSTGRESQL "%s.loaded" MODE UPSERT KEY (id) CREATE IF NOT EXISTS BATCH SIZE 2
+                        """.formatted(schema));
+                var parameter = "pattern=sales/sales-*.csv";
+                var explain = cli("explain", file, null, "--param", parameter);
+                assertSuccess(explain);
+                assertTrue(explain.log().contains("type=LONG") && explain.log().contains("type=DECIMAL(9,4)"), explain.log());
+                var fields = List.of("id", "name", "amount", "posted");
+                var expected = List.of(
+                        jsonRow(fields, BigDecimal.ONE, "Żaneta; line\n\"quoted\"", new BigDecimal("1.2000"), "2026-04-30"),
+                        jsonRow(fields, BigDecimal.valueOf(3), "NULL", new BigDecimal("3.4000"), "2026-05-02"),
+                        jsonRow(fields, new BigDecimal("2147483648"), null, new BigDecimal("12345.6789"), "2026-05-01"));
+                for (String backend : BACKENDS) {
+                    assertSuccess(cli("run", file, backend, "--param", parameter));
+                    assertEquals(expected, jsonRows(temp.resolve("combined.json")));
+                    assertEquals("1,3,2147483648", sqlString(sql, "SELECT string_agg(id::text, ',' ORDER BY id) FROM " + schema + ".loaded"));
+                    assertEquals("12345.6789", sqlString(sql, "SELECT amount::text FROM " + schema + ".loaded WHERE id = 2147483648"));
+                    assertNull(sqlString(sql, "SELECT name FROM " + schema + ".loaded WHERE id = 2147483648"));
+                }
+            } finally {
+                sql.execute("DROP SCHEMA " + schema + " CASCADE");
+            }
+        }
+    }
+
+    @Test
+    void combinesJsonDirectoryAndWildcardInputsWithEmptyArraysAndMissingFields() throws Exception {
+        var records = Files.createDirectory(temp.resolve("orders"));
+        Files.writeString(records.resolve("01.json"), """
+                [{"id":1,"amount":1.20,"note":"","paid":true},{"id":3,"amount":0.001,"note":"Żaneta","paid":false}]
+                """);
+        Files.writeString(records.resolve("02.json"), "[]");
+        Files.writeString(records.resolve("03.json"), """
+                [{"id":2147483648,"amount":123456789012345.6789,"extra":"kept by inference"}]
+                """);
+        Files.writeString(records.resolve("ignore.csv"), "incompatible");
+        var file = Files.writeString(temp.resolve("multi-json.etl"), """
+                PIPELINE MultipleJson
+                PARAM directory STRING DEFAULT "missing"
+                SOURCE inferred FROM JSON DIRECTORY $directory SCHEMA INFER
+                SOURCE explicit_rows FROM JSON "orders/*.json"
+                    SCHEMA (id LONG, note STRING, paid BOOLEAN, amount DECIMAL(19,4))
+                TRANSFORM selected AS SELECT inferred COLUMNS id, note, paid, amount
+                TRANSFORM first_output AS SORT selected BY id
+                TRANSFORM second_output AS SORT explicit_rows BY id
+                OUTPUT first_output TO CSV "inferred.csv"
+                OUTPUT second_output TO CSV "explicit.csv"
+                """);
+        var columns = List.of("id", "note", "paid", "amount");
+        var expected = List.of(row("1", "", "true", "1.2000"), row("3", "Żaneta", "false", "0.0010"),
+                row("2147483648", null, null, "123456789012345.6789"));
+        for (String backend : BACKENDS) {
+            assertSuccess(cli("run", file, backend, "--param", "directory=orders"));
+            assertCsv(temp.resolve("inferred.csv"), columns, List.of(), expected);
+            assertCsv(temp.resolve("explicit.csv"), columns, List.of(), expected);
+            assertArrayEquals(Files.readAllBytes(temp.resolve("inferred.csv")), Files.readAllBytes(temp.resolve("explicit.csv")));
+        }
+    }
+
+    @Test
+    void appliesCombinedMultiFilePoliciesAndPreservesRejectedValuesAndLocations() throws Exception {
+        var parts = Files.createDirectory(temp.resolve("parts"));
+        Files.writeString(parts.resolve("01.csv"), "1;2.50;NULL\n2;1.00;\"\"\n3;0.25;\"NULL\"\n");
+        Files.writeString(parts.resolve("02.csv"), "4;1.001;NULL\n");
+        Files.writeString(parts.resolve("03.csv"), "");
+        var source = """
+                PIPELINE FileQuality
+                SOURCE sales FROM CSV DIRECTORY "parts" HEADER FALSE DELIMITER ";" NULL VALUES ("NULL")
+                    SCHEMA (id INTEGER, amount DECIMAL(8,2), label STRING) %s
+                """;
+        var reject = Files.writeString(temp.resolve("multi-reject.etl"), source.formatted("ON ERROR REJECT TO rejected MAX ERRORS 25 PERCENT") + """
+                TRANSFORM quality AS QUALITY sales
+                OUTPUT sales TO CSV "accepted.csv"
+                OUTPUT rejected TO JSON "rejected.json"
+                OUTPUT quality TO JSON "quality.json"
+                """);
+        var skip = Files.writeString(temp.resolve("multi-skip.etl"), source.formatted("ON ERROR SKIP MAX ERRORS 1") + """
+                OUTPUT sales TO CSV "accepted.csv"
+                """);
+        var expected = List.of(row("1", "2.50", null), row("2", "1.00", ""), row("3", "0.25", "NULL"));
+        for (String backend : BACKENDS) {
+            assertSuccess(cli("run", reject, backend));
+            assertCsv(temp.resolve("accepted.csv"), List.of("id", "amount", "label"), List.of(), expected);
+            var bad = jsonRows(temp.resolve("rejected.json")).getFirst();
+            assertEquals("4", bad.get("id"));
+            assertEquals("1.001", bad.get("amount"));
+            assertEquals("NULL", bad.get("label"));
+            assertEquals("PRECISION_LOSS", bad.get("_etl_category"));
+            assertEquals("sales", bad.get("_etl_source"));
+            assertTrue(((String) bad.get("_etl_reason")).contains("02.csv record 1"), bad.toString());
+            var quality = jsonRows(temp.resolve("quality.json")).getFirst();
+            assertEquals(BigDecimal.valueOf(4), quality.get("total_records"));
+            assertEquals(BigDecimal.ONE, quality.get("rejected_records"));
+            assertEquals(new BigDecimal("25.000000"), quality.get("error_percent"));
+            assertSuccess(cli("run", skip, backend));
+            assertCsv(temp.resolve("accepted.csv"), List.of("id", "amount", "label"), List.of(), expected);
+            var prior = Files.readString(temp.resolve("accepted.csv"));
+            for (var failure : List.of(row("", "02.csv record 1"),
+                    row("ON ERROR SKIP MAX ERRORS 24 PERCENT", "1 invalid of 4"))) {
+                var file = Files.writeString(temp.resolve("multi-fail.etl"), source.formatted(failure.getFirst()) + """
+                        TRANSFORM hidden AS LIMIT sales 0
+                        OUTPUT hidden TO CSV "accepted.csv"
+                        """);
+                assertRunFailure(Map.of(), file, backend, failure.get(1));
+                assertEquals(prior, Files.readString(temp.resolve("accepted.csv")));
+            }
+        }
+    }
+
+    @Test
+    void rejectsEmptySelectionsIncompatibleHeadersAndLaterFatalFileErrors() throws Exception {
+        var records = Files.createDirectory(temp.resolve("records"));
+        var first = records.resolve("01.csv");
+        var second = records.resolve("02.csv");
+        var file = temp.resolve("multi-invalid.etl");
+        var source = """
+                PIPELINE InvalidFiles
+                SOURCE input FROM %s %s
+                TRANSFORM hidden AS LIMIT input 0
+                OUTPUT hidden TO CSV "prior.csv"
+                OUTPUT hidden TO JSON "prior.json"
+                """;
+        for (var empty : List.of("CSV DIRECTORY \"records\"", "JSON \"records/*.json\"")) {
+            Files.writeString(file, source.formatted(empty, "SCHEMA INFER"));
+            var result = cli("validate", file, null);
+            assertEquals(2, result.code(), result.log());
+            assertTrue(result.log().contains("No matching regular files"), result.log());
+        }
+        Files.writeString(first, "id\n1\n");
+        Files.writeString(second, "different\n2\n");
+        Files.writeString(file, source.formatted("CSV \"records/*.csv\"", "SCHEMA INFER"));
+        var incompatible = cli("validate", file, null);
+        assertEquals(2, incompatible.code(), incompatible.log());
+        assertTrue(incompatible.log().contains("02.csv") && incompatible.log().contains("must be [id], got [different]"),
+                incompatible.log());
+        Files.writeString(file, source.formatted("CSV \"records/*.csv\"", "SCHEMA (id INTEGER)")
+                .replace("\"prior.csv\"", "\"records/generated.csv\""));
+        var collision = cli("compile", file, "hop");
+        assertEquals(1, collision.code(), collision.log());
+        assertTrue(collision.log().contains("output matches an input selection"), collision.log());
+        assertFalse(Files.exists(records.resolve("generated.csv")));
+
+        Files.writeString(second, "id\n2,extra\n");
+        Files.writeString(records.resolve("01.json"), "[{\"id\":1}]");
+        Files.writeString(records.resolve("02.json"), "[{\"id\":2,\"extra\":{\"nested\":true}}]");
+        var csv = Files.writeString(temp.resolve("prior.csv"), "id\n99\n");
+        var json = Files.writeString(temp.resolve("prior.json"), "[{\"id\":99}]");
+        for (String backend : BACKENDS) {
+            for (var scenario : List.of(row("CSV \"records/*.csv\"", "02.csv", "has 2 columns"),
+                    row("JSON \"records/*.json\"", "02.json", "Nested value for property 'extra'"))) {
+                Files.writeString(file, source.formatted(scenario.getFirst(), "SCHEMA (id INTEGER) ON ERROR SKIP"));
+                var log = assertRunFailure(Map.of(), file, backend, scenario.get(2));
+                assertTrue(log.contains(scenario.get(1)), log);
+                assertEquals("id\n99\n", Files.readString(csv));
+                assertEquals("[{\"id\":99}]", Files.readString(json));
+            }
+        }
+    }
+
+    @Test
     void manipulatesBusinessRowsAndFiltersCaseOnBothRuntimes() throws Exception {
         var file = example("data-manipulation.etl");
         var guarded = Files.copy(ROOT.resolve("examples/guarded-conversions.etl"),
@@ -2240,13 +2431,13 @@ class PipelineIT {
                 assertDatabaseInts(sql, "SELECT id FROM " + schema + ".guard", 7);
                 for (var backend : BACKENDS) {
                     Files.writeString(file, queryProgram(writerQuery, "SCHEMA INFER", outputs));
-                    assertQueryRunFailure(Map.of(), file, backend, "SQLSTATE 25006");
+                    assertRunFailure(Map.of(), file, backend, "SQLSTATE 25006");
                     Files.writeString(file, queryProgram("SELECT 1 + AS id", "SCHEMA (id INTEGER)", outputs));
-                    assertQueryRunFailure(Map.of(), file, backend, "SQLSTATE 42601");
+                    assertRunFailure(Map.of(), file, backend, "SQLSTATE 42601");
                     Files.writeString(file, "PIPELINE QueryChecks\n" + queryConnection()
                             + "SOURCE input FROM POSTGRESQL QUERY " + queryLiteral("SELECT id FROM " + schema + ".guard")
                             + " CONNECTION reader SCHEMA (id INTEGER)\n" + outputs);
-                    var log = assertQueryRunFailure(queryEnvironment(reader, password), file, backend, "SQLSTATE 42501");
+                    var log = assertRunFailure(queryEnvironment(reader, password), file, backend, "SQLSTATE 42501");
                     assertFalse(log.contains(password), log);
                     assertDatabaseInts(sql, "SELECT id FROM " + schema + ".guard", 7);
                     assertDatabaseInts(sql, "SELECT id FROM " + schema + ".destination", 99);
@@ -2260,11 +2451,11 @@ class PipelineIT {
         }
     }
 
-    private String assertQueryRunFailure(Map<String, String> environment, Path file, String backend, String state)
+    private String assertRunFailure(Map<String, String> environment, Path file, String backend, String diagnostic)
             throws Exception {
         var result = cli(environment, "run", file, backend);
         assertEquals(1, result.code(), result.log());
-        assertTrue(result.log().contains(state), result.log());
+        assertTrue(result.log().contains(diagnostic), result.log());
         return result.log();
     }
 

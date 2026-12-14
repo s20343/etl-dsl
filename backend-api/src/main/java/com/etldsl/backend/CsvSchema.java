@@ -9,6 +9,7 @@ import java.io.UncheckedIOException;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.HashSet;
+import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.regex.Pattern;
@@ -19,29 +20,39 @@ final class CsvSchema {
 
     private CsvSchema() {}
 
-    static Schema infer(Path path, Map<String, Type> overrides, CsvOptions options) throws IOException {
-        try (var rows = new CsvRecords(path, null, options)) {
-            var names = rows.header();
-            if (names.isEmpty()) throw new IOException("CSV has no header: " + path);
-            var seen = new HashSet<String>();
-            for (String name : names) {
-                if (!IDENTIFIER.matcher(name).matches()) {
-                    throw new IOException("Invalid CSV column name '" + name + "' in " + path + ".");
+    static Schema infer(List<Path> paths, Map<String, Type> overrides, CsvOptions options) throws IOException {
+        List<String> names = null;
+        List<InferredColumn> columns = List.of();
+        for (var path : paths) {
+            try (var rows = new CsvRecords(path, names, options)) {
+                if (names == null) {
+                    names = rows.header();
+                    validateHeader(path, names);
+                    columns = names.stream().map(name -> new InferredColumn(overrides.get(name))).toList();
                 }
-                if (!seen.add(name.toLowerCase(Locale.ROOT))) {
-                    throw new IOException("Duplicate CSV column '" + name + "' in " + path + ".");
+                while (rows.hasNext()) {
+                    var row = rows.next();
+                    for (int i = 0; i < columns.size(); i++) columns.get(i).observeCsv(row[i]);
                 }
+            } catch (IllegalArgumentException | UncheckedIOException failure) {
+                throw new IOException("Invalid CSV " + path + ". " + failure.getMessage(), failure);
             }
-            var columns = names.stream().map(name -> new InferredColumn(overrides.get(name))).toList();
-            while (rows.hasNext()) {
-                var row = rows.next();
-                for (int i = 0; i < columns.size(); i++) columns.get(i).observeCsv(row[i]);
+        }
+        var fields = new ArrayList<Schema.Field>();
+        for (int i = 0; i < columns.size(); i++) fields.add(new Schema.Field(names.get(i), columns.get(i).type()));
+        return new Schema(fields);
+    }
+
+    private static void validateHeader(Path path, List<String> names) throws IOException {
+        if (names.isEmpty()) throw new IOException("CSV has no header: " + path);
+        var seen = new HashSet<String>();
+        for (String name : names) {
+            if (!IDENTIFIER.matcher(name).matches()) {
+                throw new IOException("Invalid CSV column name '" + name + "' in " + path + ".");
             }
-            var fields = new ArrayList<Schema.Field>();
-            for (int i = 0; i < names.size(); i++) fields.add(new Schema.Field(names.get(i), columns.get(i).type()));
-            return new Schema(fields);
-        } catch (IllegalArgumentException | UncheckedIOException failure) {
-            throw new IOException("Invalid CSV " + path + ". " + failure.getMessage(), failure);
+            if (!seen.add(name.toLowerCase(Locale.ROOT))) {
+                throw new IOException("Duplicate CSV column '" + name + "' in " + path + ".");
+            }
         }
     }
 }

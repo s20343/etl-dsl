@@ -19,7 +19,7 @@ public final class Ast {
         Position position();
     }
     public record Endpoint(Format format, Expr location, List<CsvOption> csvOptions, String connection,
-                           boolean query, Position position) {}
+                           boolean query, boolean directory, Position position) {}
     public record CsvOption(String name, List<String> arguments, Position position) {}
     public record FormatClause(String text, Position position) {}
     public record Field(String name, Type type, FormatClause format, Position position) {}

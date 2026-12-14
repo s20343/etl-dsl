@@ -6,7 +6,7 @@ import com.etldsl.backend.Backend;
 import com.etldsl.backend.CsvRecords;
 import com.etldsl.backend.DestinationStage;
 import com.etldsl.backend.ExecutionContext;
-import com.etldsl.backend.JsonInput;
+import com.etldsl.backend.FileRows;
 import com.etldsl.backend.PgRead;
 import com.etldsl.backend.PgSettings;
 import com.etldsl.backend.PgLoad;
@@ -99,12 +99,13 @@ public final class SparkBackend implements Backend {
                     datasets.put(report.name(), quality(report, policies.get(report.owner()), rows, counts));
                     continue;
                 }
-                boolean json = dataset instanceof Plan.Source source && source.endpoint().format() == Plan.Format.JSON;
-                if (dataset instanceof Plan.Recoverable stage && (stage.errors().recovers() || json)) {
+                boolean fileClassified = dataset instanceof Plan.Source source
+                        && (source.endpoint().format() == Plan.Format.JSON || source.endpoint().multipleFiles());
+                if (dataset instanceof Plan.Recoverable stage && (stage.errors().recovers() || fileClassified)) {
                     Dataset<Row> input = stage instanceof Plan.Source source
-                            ? (json ? jsonRows(source, spark, context) : csvRows(source, spark, context))
+                            ? (fileClassified ? fileRows(source, spark, context) : csvRows(source, spark, context))
                             : datasets.get(stage.inputs().getFirst());
-                    if (!json) materialize(input);
+                    if (!fileClassified) materialize(input);
                     var classified = classify(stage, input);
                     materialize(classified.rows());
                     var threshold = stage.errors().threshold();
@@ -343,24 +344,26 @@ public final class SparkBackend implements Backend {
         return source.errors().recovers() && !source.endpoint().csv().nullValues().isEmpty();
     }
 
-    private Dataset<Row> jsonRows(Plan.Source source, SparkSession spark, ExecutionContext context) {
+    private Dataset<Row> fileRows(Plan.Source source, SparkSession spark, ExecutionContext context) {
         var fields = new ArrayList<>(source.schema().fields().stream()
                 .map(field -> DataTypes.createStructField(field.name(), DataTypes.StringType, true)).toList());
         for (int i = 0; i < source.schema().fields().size(); i++) {
             var target = source.schema().fields().get(i).type();
-            fields.add(DataTypes.createStructField(JsonInput.convertedColumn(i), convertedType(target), true));
+            fields.add(DataTypes.createStructField(FileRows.convertedColumn(i), convertedType(target), true));
         }
-        ERROR_FIELDS.forEach(field -> fields.add(DataTypes.createStructField(jsonError(field), DataTypes.StringType, true)));
+        ERROR_FIELDS.forEach(field -> fields.add(DataTypes.createStructField(fileError(field), DataTypes.StringType, true)));
         var specs = source.schema().fields().stream().map(field -> RowConversions.sourceSpec(source, field))
                 .toArray(RowConversions.Spec[]::new);
         boolean failOnConversion = !source.errors().recovers();
-        var paths = JavaSparkContext.fromSparkContext(spark.sparkContext())
-                .parallelize(List.of(context.filePath(source.endpoint()).toString()), 1);
-        var rows = paths.mapPartitions(pathsInPartition -> readJsonRows(pathsInPartition.next(), specs, failOnConversion));
+        boolean multiple = source.endpoint().multipleFiles();
+        var csv = source.endpoint().format() == Plan.Format.CSV ? source.endpoint().csv() : null;
+        var selections = JavaSparkContext.fromSparkContext(spark.sparkContext())
+                .parallelize(List.of(context.inputPaths(source.endpoint())), 1);
+        var rows = selections.mapPartitions(partition -> readFileRows(partition.next(), multiple, specs, csv, failOnConversion));
         return spark.createDataFrame(rows, DataTypes.createStructType(fields));
     }
 
-    private static String jsonError(String field) { return "$json_error_" + field; }
+    private static String fileError(String field) { return "$file_error_" + field; }
 
     private record Classified(Dataset<Row> rows, Column[] valid) {}
     private record ConversionColumn(String name, Column value, RowConversions.Spec spec) {}
@@ -371,11 +374,11 @@ public final class SparkBackend implements Backend {
                     Arrays.stream(input.columns()).map(org.apache.spark.sql.functions::col).toArray(Column[]::new));
             case Plan.Source source -> {
                 var indexes = java.util.stream.IntStream.range(0, source.schema().fields().size());
-                if (source.endpoint().format() == Plan.Format.JSON) {
-                    var diagnostics = ERROR_FIELDS.stream().map(field -> col(jsonError(field)).alias(field)).toArray(Column[]::new);
+                if (source.endpoint().format() == Plan.Format.JSON || source.endpoint().multipleFiles()) {
+                    var diagnostics = ERROR_FIELDS.stream().map(field -> col(fileError(field)).alias(field)).toArray(Column[]::new);
                     var valid = indexes.mapToObj(index -> {
                         var field = source.schema().fields().get(index);
-                        return col(JsonInput.convertedColumn(index)).cast(type(field.type())).alias(field.name());
+                        return col(FileRows.convertedColumn(index)).cast(type(field.type())).alias(field.name());
                     }).toArray(Column[]::new);
                     yield new Classified(input.withColumn(ERROR, struct(diagnostics)), valid);
                 }
@@ -485,9 +488,10 @@ public final class SparkBackend implements Backend {
         };
     }
 
-    private static Iterator<Row> readJsonRows(String path, RowConversions.Spec[] specs, boolean failOnConversion)
-            throws IOException {
-        var records = new JsonInput(Path.of(path), specs, failOnConversion);
+    private static Iterator<Row> readFileRows(List<String> paths, boolean multiple, RowConversions.Spec[] specs,
+                                              CsvOptions csv, boolean failOnConversion) {
+        var records = csv == null ? FileRows.json(paths, multiple, specs, failOnConversion)
+                : FileRows.csv(paths, specs, csv, failOnConversion);
         TaskContext.get().addTaskCompletionListener((TaskCompletionListener) context -> {
             try {
                 records.close();

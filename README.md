@@ -237,6 +237,49 @@ To run outside the CLI, compile `examples/json-orders.etl` with `--backend hop` 
 
 The final `mvn clean verify` on 12 December 2026 passed all 96 tests with `ETL_VERIFY_PG=1` and PostgreSQL 17.7 enabled. Standalone Hop 2.20.0 matched Spark's output and preserved the existing CSV after a structural failure.
 
+## Reading multiple CSV or JSON files
+
+Use `*` in the file name to select several files, or use `DIRECTORY` to read every file of the connector's format in one folder. Both forms accept a `STRING` pipeline parameter. Paths are relative to the `.etl` file unless they are absolute.
+
+~~~text
+PARAM input_pattern STRING DEFAULT "sales/sales-2026-*.csv"
+SOURCE sales FROM CSV $input_pattern SCHEMA INFER
+SOURCE orders FROM JSON DIRECTORY "orders" SCHEMA (id INTEGER, amount DECIMAL(12,2))
+SOURCE archive FROM JSON "archive/orders-*.json" SCHEMA INFER
+~~~
+
+- Discovery is non-recursive and visits regular files in lexicographic file-name order. The format extension check is case-insensitive. Literal characters in a wildcard pattern are case-sensitive, and `*` matches zero or more characters in the file name. Recursive `**`, wildcards in directory names, character classes, braces, question marks, and remote locations are unsupported. Use a DSL `SORT` when result order matters.
+- Discovery ignores symbolic links and subdirectories. Use the actual directory path in place of a symlink to the selected directory. Multiple hard links to the same file within one selection are read once. An inaccessible matched regular file, inaccessible directory, empty directory, or pattern with no regular matches fails with the selection in the diagnostic.
+- Every CSV file uses the source's delimiter, encoding, and NULL markers. With headers enabled, each file consumes its own header and requires the same column names, case, and order. With `HEADER FALSE`, widths must match an explicit schema. Header-only CSVs and empty headerless files contribute zero rows. A header-enabled CSV requires a header even when it has no data.
+- Every JSON file is a UTF-8 array of flat objects. Inferred schemas combine property names in alphabetical order, and explicit schemas select fields by name. Missing properties produce NULL. Each `[]` contributes zero rows. If no file has any fields to infer, declare an explicit schema. Duplicate properties within one object, malformed documents, and nested values are fatal.
+- `SCHEMA INFER` scans all selected files with the existing lossless inference rules. Numeric ranges and decimal precision reflect the whole selection. `SCHEMA INFER OVERRIDE (...)` sets types for named columns. Where inference cannot represent mixed values as one scalar type without loss, it retains their text. The existing checked conversions apply to explicit and overridden types.
+- `ON ERROR FAIL` is the default. `SKIP` and `REJECT` apply to recoverable conversion errors, and `MAX ERRORS` and `QUALITY` count records across the complete source. Conversion diagnostics include the input file and its record number. Rejected rows keep their existing metadata columns and original decoded values. Header, width, structure, decoding, and file-access errors are fatal.
+
+One CLI invocation uses the same discovered file list for inference and extraction. For explicit schemas, use `validate --check-destinations` to check discovery and output paths. A later invocation discovers the folder again. A standalone Hop export records the absolute paths selected at compilation and uses those paths on each run. Recompile to include newly added files. A removed selected file fails execution, and a modified selected file is read using the compiled schema. Keep input files stable during a run. File outputs that match an input pattern or directory selection are rejected, including paths that do not exist yet. An upstream failure or exceeded error threshold preserves dependent destination contents.
+
+To try [the multiple-file example](examples/multiple-files.etl), prepare two CSV parts and three JSON parts using the existing example datasets.
+
+~~~powershell
+New-Item -ItemType Directory -Force output/multi-input/csv, output/multi-input/json
+$orders = Get-Content datasets/orders.csv
+$orders[0,1,2] | Set-Content -Encoding utf8 output/multi-input/csv/01.csv
+$orders[0,3,4,5] | Set-Content -Encoding utf8 output/multi-input/csv/02.csv
+Copy-Item datasets/json-orders.json output/multi-input/json/01.json
+Set-Content -Encoding utf8 output/multi-input/json/02.json '[{"id":105,"name":"Maya","amount":3.10,"paid":true}]'
+Set-Content -Encoding utf8 output/multi-input/json/03.json '[]'
+
+.\etl.ps1 validate examples/multiple-files.etl --check-destinations
+.\etl.ps1 run examples/multiple-files.etl --backend hop
+.\etl.ps1 run examples/multiple-files.etl --backend spark
+Get-Content output/multi-sales.csv
+Get-Content -Raw output/multi-orders.json
+.\etl.ps1 compile examples/multiple-files.etl --backend hop --artifacts output/hop-files
+~~~
+
+Both backends write five sorted records to each output, with order IDs `101` through `105`. In the JSON output, ID `102` has a NULL amount, ID `103` has an empty name, ID `104` has a three-space name, and ID `105` has amount `3.10`. For standalone Hop 2.20.0, use `MultipleFiles.hpl` and the `etl-local` run configuration. Supply the exported `csv-runtime/*` jars and `-DHOP_EMPTY_STRING_DIFFERS_FROM_NULL=Y` as described under native execution.
+
+On 13 December 2026, `mvn clean verify` with `ETL_VERIFY_PG=1` and PostgreSQL 17.7 passed all 113 tests. This includes 35 compiler tests, two backend smoke tests, and 76 integration tests, with zero failures, errors, or skips. Standalone Hop 2.20.0 read both formats from the exported file list and preserved both existing outputs when the second selected JSON file contained a nested value. See [the Milestone 6 completion record](PROGRESS.md#milestone-6-completion).
+
 ## Writing flat JSON files
 
 ```text

@@ -289,12 +289,40 @@ The PostgreSQL trace in `.tooling/query4a-metadata-trace.log` confirms that infe
 
 Final `mvn clean verify` with `ETL_VERIFY_PG=1` and PostgreSQL 17.7 passed on 13 December 2026 at 13:35 CET. Maven took 25 minutes 52 seconds. All 107 tests passed, including 33 compiler tests, two backend smoke tests, and 72 integration tests, with zero failures, errors, or skips. The Maven log is `.tooling/query4a-final.log`. The disposable PostgreSQL instance shut down cleanly after verification. This completes SRC-06 and Milestone 6 Batch 4A.
 
+## Milestone 6 Batch 4B multiple-file and directory inputs
+
+The file discovery and compiler changes are in place for SRC-07. The plan distinguishes literal paths, file-name patterns, and explicit directories. One selection per invocation supplies schema inference and execution, with stable file-name order, hard-link deduplication, and checks for file outputs inside their own input selection.
+
+The shared sequential reader now opens one CSV or JSON file at a time for Hop and Spark. It preserves the existing record classification fields and includes the path and per-file record number in conversion errors. Hop exports embed the selected absolute paths. The implementation built successfully in `.tooling/files4b-build.log`.
+
+On 13 December 2026, the focused PostgreSQL-enabled `mvn verify` passed 35 compiler tests, two backend smoke tests, and ten integration tests in 8 minutes 10 seconds, with zero failures, errors, or skips. The selected tests covered CSV and JSON extraction, checked conversions, quality policies, destination safety, and the existing parameter and connector regressions. The log is `.tooling/files4b-focused.log`.
+
+Standalone Hop 2.20.0 read both formats in the example, preserving exact decimals, NULLs, empty text, and spaces. Invalid files added after export were ignored. A malformed record in the second selected JSON file produced a file-specific error and left the existing CSV and JSON outputs unchanged. The log is `.tooling/files4b-native.log`.
+
+Final `mvn clean verify` started at 14:16 CET on 13 December 2026 using `.tooling/verify-files4b.ps1 full` with `ETL_VERIFY_PG=1` and PostgreSQL 17.7. It finished at 15:09 CET in 53 minutes 5 seconds. All 113 tests passed, including 35 compiler tests, two backend smoke tests, and 76 integration tests, with zero failures, errors, or skips. All seven reactor modules succeeded. The log and matching Surefire and Failsafe reports cover the current implementation, so the existing result was reused. The disposable server shut down after verification. The Maven and database logs are `.tooling/files4b-final.log` and `.tooling/files4b-postgres.log`. This completes SRC-07 and Batch 4B.
+
+## Milestone 6 completion
+
+All seven planned tasks are complete and covered by the final PostgreSQL-enabled regression suite.
+
+| Task | Implemented capability |
+| --- | --- |
+| SRC-01 | Configurable CSV delimiters, headers, and encoding |
+| SRC-02 | Configurable CSV NULL markers |
+| SRC-03 | Reusable pipeline parameters |
+| SRC-04 | Named PostgreSQL connections |
+| SRC-05 | JSON sources and destinations |
+| SRC-06 | PostgreSQL query-based sources |
+| SRC-07 | Multiple-file and directory inputs |
+
+SRC-08, SRC-09, SRC-10, and SRC-11 remain deferred. Excel, REST APIs, Parquet, additional database engines, and remote storage remain deferred. Recursive discovery, compressed-file extraction, file watching, incremental processing, nested JSON, and JSON Lines also remain deferred.
+
 ## Supported operations
 
 | Operation | Apache Hop | Apache Spark |
 | --- | --- | --- |
-| CSV input and output | Streaming CSV input and a native staged sink | Streaming CSV input into DataFrames and staged text output |
-| JSON input and output | Native streaming source and staged sink | Streaming source into DataFrames and staged sink |
+| CSV input and output | Streaming single-file or multi-file input and a native staged sink | Streaming single-file or multi-file input into DataFrames and staged text output |
+| JSON input and output | Native streaming single-file or multi-file source and staged sink | Streaming single-file or multi-file source into DataFrames and staged sink |
 | PostgreSQL input and loading | Native table or streaming query input and shared transactional JDBC sink | Table or streaming query input into DataFrames and shared transactional JDBC sink |
 | Filter and logical/comparison expressions | Java Filter and User Defined Java Expression | DataFrame filter and column expressions |
 | Select, map, rename, arithmetic, and cast | Select Values and User Defined Java Expression | DataFrame projections and column expressions |

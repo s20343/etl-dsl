@@ -59,8 +59,8 @@ public final class Etl implements Runnable {
 
         @Spec CommandLine.Model.CommandSpec command;
 
-        Plan plan() throws IOException {
-            return new EtlCompiler().compile(Files.readString(file), context(Path.of("output/hop"))::inferSchema, parameters());
+        Plan plan(ExecutionContext context) throws IOException {
+            return new EtlCompiler().compile(Files.readString(file), context::inferSchema, parameters());
         }
 
         private Map<String, String> parameters() {
@@ -96,9 +96,9 @@ public final class Etl implements Runnable {
         boolean checkDestinations;
 
         @Override public Integer call() throws Exception {
-            var plan = plan();
+            var context = context(Path.of("output/hop"));
+            var plan = plan(context);
             if (checkDestinations) {
-                var context = context(Path.of("output/hop"));
                 context.checkFiles(plan, false);
                 context.preparePostgres(plan, true);
             }
@@ -111,7 +111,7 @@ public final class Etl implements Runnable {
     @Command(name = "explain", mixinStandardHelpOptions = true, description = "Print the framework-independent plan.")
     static final class Explain extends SourceCommand {
         @Override public Integer call() throws IOException {
-            var plan = plan();
+            var plan = plan(context(Path.of("output/hop")));
             var out = command.commandLine().getOut();
             out.println("PIPELINE " + plan.name());
             for (var dataset : plan.datasets()) {
@@ -187,8 +187,8 @@ public final class Etl implements Runnable {
                 throw new CommandLine.ParameterException(command.commandLine(),
                         "Spark supports run, but does not emit a native pipeline file. Use --backend hop for compile.");
             }
-            var plan = plan();
-            var artifact = compiler.compile(plan, context());
+            var context = context();
+            var artifact = compiler.compile(plan(context), context);
             command.commandLine().getOut().println(artifact);
             return 0;
         }
@@ -197,9 +197,10 @@ public final class Etl implements Runnable {
     @Command(name = "run", mixinStandardHelpOptions = true, description = "Execute the pipeline using Hop or Spark.")
     static final class Run extends BackendCommand {
         @Override public Integer call() throws Exception {
-            var plan = plan();
+            var context = context();
+            var plan = plan(context);
             var backend = backend();
-            backend.run(plan, context());
+            backend.run(plan, context);
             command.commandLine().getOut().printf("Executed %s with %s (%d outputs).%n",
                     plan.name(), backend.name(), plan.outputs().size());
             return 0;

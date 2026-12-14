@@ -27,6 +27,7 @@ public final class CsvRecords implements Iterator<String[]>, AutoCloseable {
     private final Iterator<CSVRecord> rows;
     private final RecordText text;
     private CSVRecord pending;
+    private long recordNumber;
 
     public CsvRecords(Path path, List<String> expectedHeader) throws IOException {
         this(path, expectedHeader, CsvOptions.DEFAULT);
@@ -69,6 +70,8 @@ public final class CsvRecords implements Iterator<String[]>, AutoCloseable {
         return header;
     }
 
+    long recordNumber() { return recordNumber; }
+
     @Override public boolean hasNext() {
         try {
             return pending != null || rows.hasNext();
@@ -94,6 +97,7 @@ public final class CsvRecords implements Iterator<String[]>, AutoCloseable {
         try {
             var row = pending == null ? rows.next() : pending;
             pending = null;
+            recordNumber = row.getRecordNumber();
             if (row.size() != header.size()) {
                 throw new IOException("CSV record " + row.getRecordNumber() + " has " + row.size()
                         + " columns; expected " + header.size() + ".");

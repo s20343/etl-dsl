@@ -16,10 +16,15 @@ public record Plan(String name, List<Dataset> datasets, List<Output> outputs) {
     }
 
     public enum Format { CSV, JSON, POSTGRESQL }
+    public enum FileSelection { SINGLE, GLOB, DIRECTORY }
     public record PgConnection(String name, String host, String port, String database, String user, String password)
             implements java.io.Serializable {}
 
-    public record Endpoint(Format format, String location, CsvOptions csv, PgConnection connection, boolean query) {
+    public record Endpoint(Format format, String location, CsvOptions csv, PgConnection connection, boolean query,
+                           FileSelection fileSelection) {
+        public Endpoint(Format format, String location, CsvOptions csv, PgConnection connection, boolean query) {
+            this(format, location, csv, connection, query, FileSelection.SINGLE);
+        }
         public Endpoint(Format format, String location, CsvOptions csv, PgConnection connection) {
             this(format, location, csv, connection, false);
         }
@@ -31,8 +36,11 @@ public record Plan(String name, List<Dataset> datasets, List<Output> outputs) {
             this(format, location, csv, null);
         }
 
+        public boolean multipleFiles() { return fileSelection != FileSelection.SINGLE; }
+
         @Override public String toString() {
             return "Endpoint[format=" + format + (query ? ", query" : ", location=" + location)
+                    + (multipleFiles() ? ", selection=" + fileSelection : "")
                     + (csv.equals(CsvOptions.DEFAULT) ? "" : ", csv=" + csv)
                     + (connection == null ? "" : ", connection=" + connection.name()) + "]";
         }
