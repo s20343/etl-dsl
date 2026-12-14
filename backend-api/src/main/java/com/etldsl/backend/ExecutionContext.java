@@ -77,10 +77,21 @@ public final class ExecutionContext {
         }
     }
 
-    /** Unused declarations still get type-checked, but only requested outputs are executed. */
+    /** A preview plan already contains only the selected branch and carries no destinations. */
     public static List<Plan.Dataset> requiredDatasets(Plan plan) {
+        if (plan.outputs().isEmpty()) return plan.datasets();
         var required = new HashSet<String>();
         plan.outputs().forEach(output -> required.add(output.dataset()));
+        return upstream(plan, required);
+    }
+
+    public static Plan forPreview(Plan plan, Plan.Dataset selected) {
+        var required = new HashSet<String>();
+        required.add(selected.name());
+        return new Plan(plan.name(), upstream(plan, required), List.of());
+    }
+
+    private static List<Plan.Dataset> upstream(Plan plan, HashSet<String> required) {
         var ordered = new ArrayList<Plan.Dataset>();
         for (var dataset : plan.datasets().reversed()) {
             if (required.contains(dataset.name())) {

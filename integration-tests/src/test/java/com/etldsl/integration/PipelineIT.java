@@ -3,6 +3,7 @@ package com.etldsl.integration;
 import static org.junit.jupiter.api.Assertions.*;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
+import com.etldsl.backend.CredentialRedactor;
 import com.etldsl.backend.ExecutionContext;
 import com.etldsl.backend.StagedJson;
 import com.etldsl.ir.CsvOptions;
@@ -44,6 +45,433 @@ class PipelineIT {
     private static final List<List<String>> REVENUE_ROWS = List.of(List.of("Germany", "300", "1"), List.of("Poland", "450", "3"));
 
     @TempDir Path temp;
+
+    @Test
+    void reportsMeasuredRowsAndCommittedDestinationsOnBothBackends() throws Exception {
+        String schema = "etl_summary_" + UUID.randomUUID().toString().replace("-", "");
+        try (var connection = postgresConnection(); var sql = connection.createStatement()) {
+            sql.execute("CREATE SCHEMA " + schema);
+            try {
+                sql.execute("CREATE TABLE " + schema + ".appended (id integer)");
+                sql.execute("CREATE TABLE " + schema + ".replaced (id integer)");
+                sql.execute("CREATE TABLE " + schema + ".upserted (id integer PRIMARY KEY)");
+                sql.execute("INSERT INTO " + schema + ".replaced VALUES (99)");
+                sql.execute("INSERT INTO " + schema + ".upserted VALUES (1), (99)");
+                Files.writeString(temp.resolve("summary-input.csv"), "id\n1\n2\nbad\n");
+                Files.writeString(temp.resolve("summary-ref.json"), "[{\"key_id\":1},{\"key_id\":1},{\"key_id\":2}]");
+                var file = Files.writeString(temp.resolve("summary.etl"), """
+                        PIPELINE SummaryMetrics
+                        SOURCE items FROM CSV "summary-input.csv" SCHEMA (id INTEGER) ON ERROR REJECT TO rejected
+                        SOURCE reference FROM JSON "summary-ref.json" SCHEMA (key_id INTEGER)
+                        TRANSFORM chosen AS VALIDATE items RULE more CHECK id > 1 ON ERROR SKIP
+                        TRANSFORM joined AS JOIN items WITH reference ON items.id = reference.key_id
+                        TRANSFORM no_rows AS LIMIT chosen 0
+                        OUTPUT joined TO CSV "published.csv"
+                        OUTPUT no_rows TO JSON "published.json"
+                        OUTPUT items TO POSTGRESQL "%s.appended" MODE APPEND
+                        OUTPUT chosen TO POSTGRESQL "%s.replaced" MODE OVERWRITE
+                        OUTPUT items TO POSTGRESQL "%s.upserted" MODE UPSERT KEY (id)
+                        """.formatted(schema, schema, schema));
+                for (String backend : BACKENDS) {
+                    sql.execute("TRUNCATE " + schema + ".appended");
+                    var run = cli("run", file, backend);
+                    assertSuccess(run);
+                    var log = executionSummary(run.log());
+                    assertTrue(log.contains("Status: SUCCESS") && log.contains("Backend: " + backend), log);
+                    assertTrue(log.contains("  items: 3 records") && log.contains("  reference: 3 records"), log);
+                    assertTrue(log.contains("  items: 2 accepted, 1 rejected, 0 skipped"), log);
+                    assertTrue(log.contains("  chosen: 1 accepted, 0 rejected, 1 skipped"), log);
+                    assertTrue(log.contains("CSV 'published.csv': PUBLISHED (3 records staged)"), log);
+                    assertTrue(log.contains("JSON 'published.json': PUBLISHED (0 records staged)"), log);
+                    assertTrue(log.contains(".appended' (APPEND): COMMITTED (2 records staged)"), log);
+                    assertTrue(log.contains(".replaced' (OVERWRITE): COMMITTED (1 records staged)"), log);
+                    assertTrue(log.contains(".upserted' (UPSERT): COMMITTED (2 records staged)"), log);
+                    assertCsv(temp.resolve("published.csv"), List.of("id", "key_id"), List.of(),
+                            List.of(row("1", "1"), row("1", "1"), row("2", "2")));
+                    assertEquals("[]", Files.readString(temp.resolve("published.json")));
+                    assertDatabaseInts(sql, "SELECT id FROM " + schema + ".appended ORDER BY id", 1, 2);
+                    assertDatabaseInts(sql, "SELECT id FROM " + schema + ".replaced", 2);
+                    assertDatabaseInts(sql, "SELECT id FROM " + schema + ".upserted ORDER BY id", 1, 2, 99);
+                }
+            } finally {
+                sql.execute("DROP SCHEMA " + schema + " CASCADE");
+            }
+        }
+    }
+
+    @Test
+    void reportsFailedAndIndependentPublicationOutcomesAccurately() throws Exception {
+        String schema = "etl_summary_" + UUID.randomUUID().toString().replace("-", "");
+        try (var connection = postgresConnection(); var sql = connection.createStatement()) {
+            sql.execute("CREATE SCHEMA " + schema);
+            try {
+                sql.execute("CREATE TABLE " + schema + ".guard (id integer CHECK (id < 0))");
+                sql.execute("INSERT INTO " + schema + ".guard VALUES (-99)");
+                var input = Files.writeString(temp.resolve("failure-input.csv"), "id\n1\n");
+                var program = """
+                        PIPELINE SummaryFailure
+                        SOURCE items FROM CSV "failure-input.csv" SCHEMA (id INTEGER) %s
+                        OUTPUT items TO CSV "prior.csv"
+                        OUTPUT items TO POSTGRESQL "%s.guard" MODE OVERWRITE
+                        OUTPUT items TO JSON "prior.json"
+                        """;
+                var file = temp.resolve("summary-failure.etl");
+                var csv = temp.resolve("prior.csv");
+                var json = temp.resolve("prior.json");
+                for (String backend : BACKENDS) {
+                    Files.writeString(input, "id\n1\n");
+                    Files.writeString(csv, "old\n");
+                    Files.writeString(json, "[{\"id\":99}]");
+                    Files.writeString(file, program.formatted("", schema));
+                    var error = cli("run", file, backend);
+                    assertEquals(1, error.code(), error.log());
+                    assertTrue(error.log().contains("SQLSTATE 23514"), error.log());
+                    var log = executionSummary(error.log());
+                    assertTrue(log.contains("Status: FAILED") && log.contains(".guard' (OVERWRITE): FAILED (1 records staged)"), log);
+                    assertDatabaseInts(sql, "SELECT id FROM " + schema + ".guard", -99);
+                    assertPublicationMatches(log, "CSV 'prior.csv'", !Files.readString(csv).equals("old\n"));
+                    assertPublicationMatches(log, "JSON 'prior.json'", !Files.readString(json).equals("[{\"id\":99}]"));
+                    if (backend.equals("spark")) {
+                        assertTrue(log.contains("CSV 'prior.csv': PUBLISHED") && log.contains("JSON 'prior.json': NOT_RUN"), log);
+                    }
+
+                    Files.writeString(input, "id\n1\nbad\n");
+                    for (String policy : List.of("", "ON ERROR SKIP MAX ERRORS 0")) {
+                        Files.writeString(file, program.formatted(policy, schema));
+                        var priorCsv = Files.readString(csv);
+                        var priorJson = Files.readString(json);
+                        var failure = cli("run", file, backend);
+                        assertEquals(1, failure.code(), failure.log());
+                        assertTrue(failure.log().contains(policy.isEmpty() ? "Invalid text for INTEGER" : "exceeded MAX ERRORS"), failure.log());
+                        var cancelled = executionSummary(failure.log());
+                        assertTrue(cancelled.contains("Status: FAILED") && !cancelled.contains(": PUBLISHED")
+                                && !cancelled.contains(": COMMITTED"), cancelled);
+                        assertEquals(priorCsv, Files.readString(csv));
+                        assertEquals(priorJson, Files.readString(json));
+                        assertDatabaseInts(sql, "SELECT id FROM " + schema + ".guard", -99);
+                    }
+                }
+            } finally {
+                sql.execute("DROP SCHEMA " + schema + " CASCADE");
+            }
+        }
+    }
+
+    private String executionSummary(String output) {
+        int start = output.indexOf("Execution summary");
+        assertTrue(start >= 0, output);
+        return output.substring(start);
+    }
+
+    private void assertPublicationMatches(String summary, String label, boolean published) {
+        if (published) assertTrue(summary.contains(label + ": PUBLISHED (1 records staged)"), summary);
+        else assertTrue(summary.contains(label + ": NOT_RUN") || summary.contains(label + ": NOT_PUBLISHED"), summary);
+    }
+
+    @Test
+    void previewsTypedBranchesAndQualityWithoutPublishing() throws Exception {
+        var parts = Files.createDirectory(temp.resolve("parts"));
+        var header = "id,code,note,amount,stamp,active\n";
+        Files.writeString(parts.resolve("a.csv"), header
+                + "1,1,Żaneta,123456789012345.123456,2026-04-30T12:15:00.123456,true\n"
+                + "2,1,\"\",1.000001,,false\n");
+        Files.writeString(parts.resolve("b.csv"), header
+                + "3,2,\"   \",2.50,,true\n4,8,,3.00,,true\n5,2,bad,invalid,,true\n");
+        Files.writeString(temp.resolve("ref.json"), """
+                [{"ref_code":1,"description":"low","priority":1},{"ref_code":1,"description":"high","priority":2},
+                 {"ref_code":2,"description":"other","priority":1}]
+                """);
+        var dsl = """
+                PIPELINE PreviewBranches
+                PARAM path STRING DEFAULT "missing/*.csv"
+                CONNECTION absent POSTGRESQL HOST ENV "NO_PREVIEW_HOST" PORT ENV "NO_PREVIEW_PORT"
+                    DATABASE ENV "NO_PREVIEW_DB" USER ENV "NO_PREVIEW_USER" PASSWORD ENV "NO_PREVIEW_PASSWORD"
+                SOURCE items FROM CSV $path SCHEMA (id INTEGER, code INTEGER, note STRING, amount DECIMAL(24,6),
+                    stamp TIMESTAMP, active BOOLEAN) ON ERROR REJECT TO rejected MAX ERRORS 1
+                SOURCE reference FROM JSON "ref.json" SCHEMA (ref_code INTEGER, description STRING, priority INTEGER)
+                TRANSFORM ordered AS SORT items BY id
+                TRANSFORM kept AS FILTER items WHERE active IS NOT NULL
+                TRANSFORM chosen AS LOOKUP kept WITH reference ON (code TO ref_code)
+                    RETURN description AS selected_label ON DUPLICATE FIRST BY priority DESC
+                TRANSFORM joined AS JOIN chosen WITH reference ON chosen.code = reference.ref_code
+                TRANSFORM grouped AS GROUP joined BY selected_label AGGREGATE COUNT(id) AS hits, SUM(amount) AS total
+                TRANSFORM ranked AS SORT grouped BY hits DESC
+                TRANSFORM top AS LIMIT ranked 1
+                TRANSFORM empty_rows AS FILTER items WHERE id < 0
+                TRANSFORM counts AS QUALITY items
+                TRANSFORM detail AS PROFILE items COLUMNS note
+                TRANSFORM unrelated AS VALIDATE items RULE fail CHECK FALSE
+                OUTPUT unrelated TO CSV "destination.csv"
+                OUTPUT unrelated TO JSON "destination.json"
+                OUTPUT unrelated TO POSTGRESQL "unused" CONNECTION absent CREATE IF NOT EXISTS
+                """;
+        var program = Files.writeString(temp.resolve("preview.etl"), dsl);
+        var bad = Files.writeString(temp.resolve("threshold-preview.etl"), dsl.replace("MAX ERRORS 1", "MAX ERRORS 0"));
+        var csv = Files.writeString(temp.resolve("destination.csv"), "existing\n");
+        var json = Files.writeString(temp.resolve("destination.json"), "[]");
+        for (String backend : BACKENDS) {
+            var sample = cli("preview", program, backend, "--param", "path=parts/*.csv", "--dataset", "ordered", "--limit", "4");
+            assertSuccess(sample);
+            assertTrue(sample.log().contains("\"Żaneta\"") && sample.log().contains("123456789012345.123456"), sample.log());
+            assertTrue(sample.log().contains("2026-04-30T12:15:00.123456") && sample.log().contains("\"   \""), sample.log());
+            assertTrue(sample.log().contains("\"\"") && sample.log().contains("NULL") && sample.log().contains("false"), sample.log());
+            var ranked = cli("preview", program, backend, "--param", "path=parts/*.csv", "--dataset", "top", "--limit", "1");
+            assertSuccess(ranked);
+            assertTrue(ranked.log().contains("\"high\"") && ranked.log().contains("246913578024692.246914"), ranked.log());
+            assertTrue(ranked.log().contains("Displayed 1 row(s), limit 1"), ranked.log());
+            for (var check : List.of(row("rejected", "\"invalid\""), row("reference", "\"low\""), row("counts", "80.000000"),
+                    row("detail", "non_null_count"), row("empty_rows", "No rows."))) {
+                var result = cli("preview", program, backend, "--param", "path=parts/*.csv", "--dataset", check.getFirst());
+                assertSuccess(result);
+                assertTrue(result.log().contains(check.get(1)), result.log());
+            }
+            var failure = cli("preview", bad, backend, "--param", "path=parts/*.csv", "--dataset", "top", "--limit", "1");
+            assertEquals(1, failure.code(), failure.log());
+            assertTrue(failure.log().contains("exceeded MAX ERRORS 0") && !failure.log().contains("Preview of"), failure.log());
+        }
+        var invalid = cli("preview", program, "hop", "--param", "path=parts/*.csv", "--dataset", "items", "--limit", "0");
+        assertEquals(2, invalid.code(), invalid.log());
+        assertTrue(invalid.log().contains("positive integer"), invalid.log());
+        var unknown = cli("preview", program, "spark", "--param", "path=parts/*.csv", "--dataset", "missing");
+        assertEquals(2, unknown.code(), unknown.log());
+        assertTrue(unknown.log().contains("Unknown dataset 'missing'"), unknown.log());
+        assertEquals("existing\n", Files.readString(csv));
+        assertEquals("[]", Files.readString(json));
+        assertFalse(Files.exists(temp.resolve("artifacts")));
+        assertNoJsonStages();
+    }
+
+    @Test
+    void previewsPostgresQueriesAndSchemasWithoutCreatingOrChangingTables() throws Exception {
+        String schema = "etl_preview_" + UUID.randomUUID().toString().replace("-", "");
+        var environment = queryEnvironment(System.getenv().getOrDefault("ETL_PG_USER", "etl"),
+                System.getenv().getOrDefault("ETL_PG_PASSWORD", ""));
+        try (var connection = postgresConnection(); var sql = connection.createStatement()) {
+            sql.execute("CREATE SCHEMA " + schema);
+            try {
+                sql.execute("CREATE TABLE " + schema + ".existing (id integer)");
+                sql.execute("INSERT INTO " + schema + ".existing VALUES (99)");
+                var program = Files.writeString(temp.resolve("postgres-preview.etl"), """
+                        PIPELINE PreviewPostgres
+                        """ + queryConnection() + """
+                        SOURCE input FROM POSTGRESQL QUERY "SELECT id, current_setting('transaction_read_only')::varchar(3) AS mode FROM %s.existing"
+                            CONNECTION reader SCHEMA INFER
+                        TRANSFORM keys_only AS SELECT input COLUMNS id
+                        OUTPUT keys_only TO POSTGRESQL "%s.existing" MODE OVERWRITE
+                        OUTPUT keys_only TO POSTGRESQL "%s.proposed" CREATE IF NOT EXISTS
+                        """.formatted(schema, schema, schema));
+                var inspect = cli(environment, "schema", program, null, "--dataset", "input");
+                assertSuccess(inspect);
+                assertTrue(inspect.log().contains("mode  STRING(3)"), inspect.log());
+                for (String backend : BACKENDS) {
+                    var result = cli(environment, "preview", program, backend, "--dataset", "input");
+                    assertSuccess(result);
+                    assertTrue(result.log().contains("99") && result.log().contains("\"on\""), result.log());
+                    assertDatabaseInts(sql, "SELECT id FROM " + schema + ".existing", 99);
+                    assertNull(sqlString(sql, "SELECT to_regclass('" + schema + ".proposed')::text"));
+                }
+            } finally {
+                sql.execute("DROP SCHEMA " + schema + " CASCADE");
+            }
+        }
+    }
+
+    @Test
+    void inspectsCompiledSchemasWithoutAccessingDestinations() throws Exception {
+        Files.writeString(temp.resolve("items.csv"), "id,label,amount,posted\n2147483648,hello,123.456,2026-04-30\n");
+        var program = Files.writeString(temp.resolve("schemas.etl"), """
+                PIPELINE InspectSchemas
+                PARAM path STRING DEFAULT "missing.csv"
+                CONNECTION absent POSTGRESQL HOST ENV "NO_SCHEMA_HOST" PORT ENV "NO_SCHEMA_PORT"
+                    DATABASE ENV "NO_SCHEMA_DB" USER ENV "NO_SCHEMA_USER" PASSWORD ENV "NO_SCHEMA_PASSWORD"
+                SOURCE items FROM CSV $path SCHEMA INFER OVERRIDE (label STRING(12)) ON ERROR REJECT TO rejected
+                SOURCE explicit_rows FROM POSTGRESQL "not_needed" CONNECTION absent
+                    SCHEMA (id INTEGER, active BOOLEAN, moment TIMESTAMP)
+                TRANSFORM selected AS SELECT items COLUMNS posted, label, amount, id
+                TRANSFORM counts AS QUALITY items
+                OUTPUT selected TO CSV "destination.csv"
+                OUTPUT counts TO JSON "destination.json"
+                OUTPUT explicit_rows TO POSTGRESQL "unused" CONNECTION absent CREATE IF NOT EXISTS
+                """);
+        var csv = Files.writeString(temp.resolve("destination.csv"), "existing\n");
+        var all = cli("schema", program, null, "--param", "path=items.csv");
+        assertSuccess(all);
+        var schemas = all.log().replace("\r\n", "\n");
+        assertTrue(schemas.contains("items\n  id  LONG\n  label  STRING(12)\n  amount  DECIMAL(6,3)\n  posted  DATE"),
+                all.log());
+        assertTrue(schemas.contains("selected\n  posted  DATE\n  label  STRING(12)\n  amount  DECIMAL(6,3)\n  id  LONG"), all.log());
+        assertTrue(schemas.contains("explicit_rows\n  id  INTEGER\n  active  BOOLEAN\n  moment  TIMESTAMP"), all.log());
+        assertTrue(all.log().contains("  _etl_reason  STRING") && all.log().contains("  rejected_records  LONG"), all.log());
+        var one = cli("schema", program, "spark", "--param", "path=items.csv", "--dataset", "selected");
+        assertSuccess(one);
+        assertFalse(one.log().contains("explicit_rows"), one.log());
+        assertTrue(one.log().replace("\r\n", "\n").contains("selected\n  posted  DATE"), one.log());
+        var missing = cli("schema", program, null, "--param", "path=items.csv", "--dataset", "missing");
+        assertEquals(2, missing.code(), missing.log());
+        assertTrue(missing.log().contains("Unknown dataset 'missing'") && missing.log().contains("Available datasets:"), missing.log());
+        assertEquals("existing\n", Files.readString(csv));
+        assertFalse(Files.exists(temp.resolve("destination.json")));
+    }
+
+    @Test
+    void masksAuthenticationFieldsInDiagnosticText() {
+        var credentials = new CredentialRedactor();
+        credentials.include("known + secret");
+        var actual = credentials.redact("jdbc:postgresql://user:other@localhost/data?sslpassword=private&port=1"
+                + " passwd='also private' value=known+%2B+secret");
+        assertEquals("jdbc:postgresql://[redacted]@localhost/data?sslpassword=[redacted]&port=1"
+                + " passwd=[redacted] value=[redacted]", actual);
+    }
+
+    @Test
+    void protectsPostgresCredentialsDuringValidationExecutionAndExport() throws Exception {
+        String schema = "etl_ux_" + UUID.randomUUID().toString().replace("-", "");
+        String reader = schema + "_read";
+        String readSecret = "Read probe +" + UUID.randomUUID();
+        String wrong = "Wrong probe +" + UUID.randomUUID();
+        String writeSecret = System.getenv().getOrDefault("ETL_PG_PASSWORD", "");
+        try (var connection = postgresConnection(); var sql = connection.createStatement()) {
+            sql.execute("CREATE SCHEMA " + schema);
+            try {
+                sql.execute("CREATE ROLE " + reader + " LOGIN PASSWORD '" + readSecret + "'");
+                sql.execute("CREATE TABLE " + schema + ".source (id integer)");
+                sql.execute("CREATE TABLE " + schema + ".target (id integer)");
+                sql.execute("INSERT INTO " + schema + ".source VALUES (7)");
+                sql.execute("INSERT INTO " + schema + ".target VALUES (99)");
+                sql.execute("GRANT USAGE ON SCHEMA " + schema + " TO " + reader);
+                sql.execute("GRANT SELECT ON " + schema + ".source TO " + reader);
+                var environment = new HashMap<>(queryEnvironment(reader, readSecret));
+                environment.put("AUTH_READ_PIN", readSecret);
+                environment.put("AUTH_WRITE_PIN", writeSecret);
+                environment.put("WRITE_USER", System.getenv().getOrDefault("ETL_PG_USER", "etl"));
+                var program = """
+                        PIPELINE CredentialSafety
+                        PARAM marker STRING DEFAULT "test-display"
+                        CONNECTION reader POSTGRESQL HOST ENV "QUERY_HOST" PORT ENV "QUERY_PORT"
+                            DATABASE ENV "QUERY_DB" USER ENV "QUERY_USER" PASSWORD ENV "AUTH_READ_PIN"
+                        CONNECTION writer POSTGRESQL HOST ENV "QUERY_HOST" PORT ENV "QUERY_PORT"
+                            DATABASE ENV "QUERY_DB" USER ENV "WRITE_USER" PASSWORD ENV "AUTH_WRITE_PIN"
+                        SOURCE input FROM POSTGRESQL "%s.source" CONNECTION reader SCHEMA (id INTEGER)
+                        TRANSFORM visible AS SELECT input COLUMNS id, $marker AS label
+                        OUTPUT input TO POSTGRESQL "%s.target" CONNECTION writer MODE OVERWRITE
+                        """.formatted(schema, schema);
+                var named = Files.writeString(temp.resolve("credentials.etl"), program);
+                var fallback = Files.writeString(temp.resolve("default-credentials.etl"), program.replace(" CONNECTION reader", ""));
+                var explain = cli(environment, "explain", named, null, "--param", "marker=" + readSecret);
+                assertSuccess(explain);
+                assertTrue(explain.log().contains("[redacted]"), explain.log());
+                assertNoPassword(explain.log(), readSecret);
+                var rejectedExport = cli(environment, "compile", named, "hop", "--param", "marker=" + writeSecret);
+                assertEquals(2, rejectedExport.code(), rejectedExport.log());
+                assertTrue(rejectedExport.log().contains("Use a connection environment reference"), rejectedExport.log());
+                assertNoPassword(rejectedExport.log(), writeSecret);
+                assertSuccess(cli(environment, "compile", named, "hop"));
+                var metadata = temp.resolve("artifacts/metadata");
+                try (var artifacts = Files.walk(metadata)) {
+                    var entries = artifacts.filter(Files::isRegularFile).toList();
+                    var text = new StringBuilder(Files.readString(temp.resolve("artifacts/CredentialSafety.hpl")));
+                    for (var entry : entries) text.append(Files.readString(entry));
+                    assertTrue(text.toString().contains("${AUTH_READ_PIN}"));
+                    assertTrue(text.toString().contains("${AUTH_WRITE_PIN}"));
+                    assertNoPassword(text.toString(), readSecret);
+                    assertNoPassword(text.toString(), writeSecret);
+                }
+                for (String backend : BACKENDS) {
+                    var success = cli(environment, "run", named, backend);
+                    assertSuccess(success);
+                    assertNoPassword(success.log(), readSecret);
+                    assertNoPassword(success.log(), writeSecret);
+                    assertDatabaseInts(sql, "SELECT id FROM " + schema + ".target", 7);
+                    var invalid = new HashMap<>(environment);
+                    invalid.put("AUTH_READ_PIN", wrong);
+                    var failed = cli(invalid, "run", named, backend, "--debug");
+                    assertEquals(1, failed.code(), failed.log());
+                    assertTrue(failed.log().contains("SQLSTATE 28P01") && failed.log().contains("Technical details"), failed.log());
+                    assertNoPassword(failed.log(), wrong);
+                    assertNoPassword(failed.log(), writeSecret);
+                    assertDatabaseInts(sql, "SELECT id FROM " + schema + ".target", 7);
+                }
+                var invalidDefault = new HashMap<>(environment);
+                invalidDefault.put("ETL_PG_PASSWORD", wrong);
+                var defaultFailure = cli(invalidDefault, "run", fallback, "hop");
+                assertEquals(1, defaultFailure.code(), defaultFailure.log());
+                assertTrue(defaultFailure.log().contains("SQLSTATE 28P01"), defaultFailure.log());
+                assertFalse(defaultFailure.log().contains("Technical details"), defaultFailure.log());
+                assertNoPassword(defaultFailure.log(), wrong);
+                var unset = new HashMap<>(environment);
+                unset.put("AUTH_READ_PIN", "");
+                var missing = cli(unset, "validate", named, null, "--check-destinations");
+                assertEquals(1, missing.code(), missing.log());
+                assertTrue(missing.log().contains("Configuration error") && missing.log().contains("AUTH_READ_PIN"), missing.log());
+                assertDatabaseInts(sql, "SELECT id FROM " + schema + ".target", 7);
+            } finally {
+                sql.execute("DROP SCHEMA " + schema + " CASCADE");
+                sql.execute("DROP ROLE IF EXISTS " + reader);
+            }
+        }
+    }
+
+    @Test
+    void checksBackendCapabilitiesWithoutStartingExecutionOrChangingDestinations() throws Exception {
+        var file = Files.writeString(temp.resolve("capabilities.etl"), """
+                PIPELINE CapabilityCheck
+                SOURCE input FROM CSV "input.csv" SCHEMA (id INTEGER)
+                OUTPUT input TO CSV "destination.csv"
+                """);
+        var destination = Files.writeString(temp.resolve("destination.csv"), "id\n99\n");
+        for (String backend : BACKENDS) {
+            assertSuccess(cli("validate", file, backend));
+            var explanation = cli("explain", file, backend);
+            assertSuccess(explanation);
+            assertTrue(explanation.log().contains("PIPELINE CapabilityCheck"), explanation.log());
+        }
+        var unsupported = cli("compile", file, "spark");
+        assertEquals(2, unsupported.code(), unsupported.log());
+        assertTrue(unsupported.log().contains("Backend compatibility error"), unsupported.log());
+        assertTrue(unsupported.log().contains("Backend 'spark' does not support native pipeline export"), unsupported.log());
+        assertTrue(unsupported.log().contains("Use --backend hop"), unsupported.log());
+        assertFalse(Files.exists(temp.resolve("artifacts/CapabilityCheck.hpl")));
+        var unavailable = cli("validate", file, null, "--backend", "hop");
+        assertEquals(2, unavailable.code(), unavailable.log());
+        assertTrue(unavailable.log().contains("is unavailable"), unavailable.log());
+        assertSuccess(cli("compile", file, "hop"));
+        assertTrue(Files.isRegularFile(temp.resolve("artifacts/CapabilityCheck.hpl")));
+        assertEquals("id\n99\n", Files.readString(destination));
+    }
+
+    @Test
+    void presentsConsistentCliDiagnosticsWithAnOptionalTrace() throws Exception {
+        var file = temp.resolve("diagnostics.etl");
+        var program = """
+                PIPELINE Diagnostics
+                SOURCE customers FROM CSV "customers.csv" SCHEMA (id INTEGER, name STRING, amount DECIMAL(8,2))
+                TRANSFORM selected AS FILTER customers WHERE salary > 1000
+                OUTPUT selected TO CSV "selected.csv"
+                """;
+        Files.writeString(file, program);
+        for (String command : List.of("validate", "explain", "compile", "run")) {
+            var result = cli(command, file, command.equals("compile") || command.equals("run") ? "hop" : null);
+            assertEquals(2, result.code(), result.log());
+            assertTrue(result.log().contains("Semantic error at line 3, column 46"), result.log());
+            assertTrue(result.log().contains("Unknown column 'salary' in 'customers'."), result.log());
+            assertTrue(result.log().contains("Available columns: id, name, amount"), result.log());
+            assertTrue(result.log().contains("Suggestion: Check the column name"), result.log());
+            assertFalse(result.log().contains("Technical details"), result.log());
+        }
+        var debug = cli("validate", file, null, "--debug");
+        assertEquals(2, debug.code(), debug.log());
+        assertTrue(debug.log().contains("Technical details") && debug.log().contains("CompilationException"), debug.log());
+        Files.writeString(file, program.replace("FILTER customers", "FILTER missing"));
+        assertTrue(cli("validate", file, null).log().contains("Available datasets: customers"));
+        Files.writeString(file, program.replace("FILTER customers WHERE salary > 1000", "FILTER customers WHERE"));
+        var syntax = cli("validate", file, null);
+        assertEquals(2, syntax.code(), syntax.log());
+        assertTrue(syntax.log().contains("Syntax error at line "), syntax.log());
+        var options = cli("validate", file, null, "--bad-option");
+        assertEquals(2, options.code(), options.log());
+        assertTrue(options.log().contains("Configuration error"), options.log());
+        assertFalse(Files.exists(temp.resolve("selected.csv")));
+    }
 
     @Test
     void revenueCsvMatchesExpectedOnBothRuntimes() throws Exception {
@@ -3469,7 +3897,12 @@ class PipelineIT {
         }
         args.addAll(List.of("-cp", String.join(File.pathSeparator, classpath), "com.etldsl.cli.Etl",
                 operation, source.toString()));
-        if (backend != null) args.addAll(List.of("--backend", backend, "--artifacts", temp.resolve("artifacts").toString()));
+        if (backend != null) {
+            args.addAll(List.of("--backend", backend));
+            if (operation.equals("compile") || operation.equals("run")) {
+                args.addAll(List.of("--artifacts", temp.resolve("artifacts").toString()));
+            }
+        }
         args.addAll(List.of(options));
         var log = Files.createTempFile(temp, "cli-", ".log");
         var child = new ProcessBuilder(args).directory(temp.toFile()).redirectErrorStream(true).redirectOutput(log.toFile());

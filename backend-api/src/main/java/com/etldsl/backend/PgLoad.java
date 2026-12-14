@@ -60,8 +60,11 @@ public final class PgLoad extends DestinationStage {
             }
             var parameters = String.join(", ", Collections.nCopies(output.schema().fields().size(), "?"));
             stageInsert = connection.prepareStatement("INSERT INTO " + STAGE + " (" + columns + ") VALUES (" + parameters + ")");
-        } catch (SQLException | RuntimeException failure) {
+        } catch (SQLException failure) {
             try { connection.close(); } catch (SQLException cleanup) { failure.addSuppressed(cleanup); }
+            throw settings.sqlFailure(null, failure);
+        } catch (RuntimeException failure) {
+            try { connection.close(); } catch (SQLException cleanup) { failure.addSuppressed(settings.sqlFailure(null, cleanup)); }
             throw failure;
         }
     }
@@ -113,6 +116,14 @@ public final class PgLoad extends DestinationStage {
     }
 
     @Override public void add(Object[] row) throws SQLException {
+        try {
+            stage(row);
+        } catch (SQLException failure) {
+            throw destinationFailure(failure);
+        }
+    }
+
+    private void stage(Object[] row) throws SQLException {
         for (int i = 0; i < row.length; i++) {
             var field = output.schema().fields().get(i);
             var value = row[i];
@@ -173,12 +184,12 @@ public final class PgLoad extends DestinationStage {
     }
 
     @Override public void publish() throws SQLException {
-        flush();
-        if (stagedRows > 0 && output.mode() == Plan.LoadMode.UPSERT) checkDuplicateKeys();
         String canonical = output.endpoint().location();
         String target = PgSettings.quotedTable(canonical);
         boolean overwrite = output.mode() == Plan.LoadMode.OVERWRITE;
         try {
+            flush();
+            if (stagedRows > 0 && output.mode() == Plan.LoadMode.UPSERT) checkDuplicateKeys();
             if (stagedRows > 0 || overwrite || mapping.missing()) applyToTarget(canonical, target, overwrite);
             connection.commit();
             committed = true;
@@ -241,7 +252,7 @@ public final class PgLoad extends DestinationStage {
 
     private SQLException destinationFailure(SQLException failure) {
         var state = failure.getSQLState();
-        if (state == null) return failure;
+        if (state == null) return settings.sqlFailure(null, failure);
         String reason = switch (state) {
             case "23502" -> "NOT NULL violation";
             case "23503" -> "foreign-key violation";
@@ -251,7 +262,7 @@ public final class PgLoad extends DestinationStage {
             default -> "database error";
         };
         // PostgreSQL's diagnostic includes the constraint or column when the server knows it.
-        return new SQLException(reason + " (SQLSTATE " + state + "): " + failure.getMessage(), state, failure);
+        return settings.sqlFailure(reason, failure);
     }
 
     private void checkKeyOnlyResult(java.sql.Statement statement, String target) throws SQLException {
@@ -266,6 +277,8 @@ public final class PgLoad extends DestinationStage {
     @Override public void close() throws SQLException {
         try (connection; stageInsert) {
             if (!committed) connection.rollback();
+        } catch (SQLException failure) {
+            throw settings.sqlFailure(null, failure);
         }
     }
 }

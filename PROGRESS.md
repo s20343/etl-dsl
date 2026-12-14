@@ -317,6 +317,36 @@ All seven planned tasks are complete and covered by the final PostgreSQL-enabled
 
 SRC-08, SRC-09, SRC-10, and SRC-11 remain deferred. Excel, REST APIs, Parquet, additional database engines, and remote storage remain deferred. Recursive discovery, compressed-file extraction, file watching, incremental processing, nested JSON, and JSON Lines also remain deferred.
 
+## Milestone 7 Batch 1 validation and security
+
+The UX-01 focused reactor passed on 14 December 2026. Its CLI test verified syntax and semantic positions, available datasets and columns, guidance, configuration exit codes, and an opt-in technical trace. See `.tooling/ux1-focused.log` and `.tooling/ux1-focused.exit`.
+
+The UX-06 focused reactor passed on 14 December 2026. Both backends accepted the same compiled plan in `validate` and `explain`. Spark native export was rejected before execution or artifact creation, Hop export succeeded, and the test distinguished missing backend libraries from unsupported capabilities. See `.tooling/ux6-focused.log` and `.tooling/ux6-focused.exit`.
+
+The UX-08 focused reactor passed on 14 December 2026 with PostgreSQL 17.7 and SCRAM authentication. All 46 tests passed, including 35 compiler tests, two backend smoke tests, and nine selected integration tests. It covered redaction in explanation, diagnostics, debug traces, and Hop artifacts, and it verified missing or incorrect credentials and destination preservation. Parameter, quality, query, named-connection, and transaction regressions also passed. See `.tooling/ux8-focused.log` and `.tooling/ux8-focused.exit`.
+
+Standalone Hop 2.20.0 authenticated using the exported named environment references and loaded IDs 101 and 102 through UPSERT. Removing the target password caused execution to fail and preserved both rows. The artifacts and logs contained no password values. See `.tooling/ux8-native.log`.
+
+Final regression started on 14 December 2026 at 13:47:44 CET in independent PowerShell process 30508. The command `.\.tooling\verify-ux7.ps1 full` ran offline `mvn clean verify` with `ETL_VERIFY_PG=1` on disposable SCRAM-authenticated PostgreSQL 17.7. Maven finished at 14:33:41 CET in 45 minutes 53 seconds. All 117 tests passed, including 35 compiler tests, two backend smoke tests, and 80 integration tests, with zero failures, errors, or skips. All seven reactor modules succeeded. The launcher shut down PostgreSQL and recorded exit code `0` in `.tooling/ux7-final.exit`. The Maven log is `.tooling/ux7-final.log`, the server log is `.tooling/ux7-final-postgres.log`, and the launcher logs are `.tooling/ux7-final-launcher.log` and `.tooling/ux7-final-launcher.err.log`.
+
+UX-01, UX-06, and UX-08 are complete. This closes Milestone 7 Batch 1.
+
+## Milestone 7 Batch 2 pipeline usability
+
+The revised scope assigns UX-03, UX-02, and UX-04 to Batch 2, native application packaging and pipeline visualization (UX-07 and UX-13) to Batch 3, and comprehensive backend consistency verification (UX-05) to Batch 4. UX-09 uses `validate` and `validate --check-destinations`. UX-10, UX-11, UX-12, and UX-14 are deferred.
+
+The UX-03 checkpoint passed on 14 December 2026. `schema <pipeline> [--dataset <name>]` reports the ordered fields of declared datasets from the compiled plan, including inferred and overridden schemas, rejected rows, and quality reports. The changes are in `Etl.java`, `etl.ps1`, and `PipelineIT.java`. The focused `mvn verify -Dit.test=PipelineIT#inspectsCompiledSchemasWithoutAccessingDestinations` run passed 35 compiler tests, two backend smoke tests, and one integration test. See `.tooling/ux3-focused.log` and `.tooling/ux3-focused.exit`. Preview, execution summaries, and final verification follow.
+
+The UX-02 checkpoint passed on 14 December 2026. `preview <pipeline> --dataset <name> --backend hop|spark [--limit N]` executes the selected branch with its existing quality checks and no destinations. The backend API and `ExecutionContext.java` select the branch. `HopBackend.java`, `HopPipelineBuilder.java`, and `SparkBackend.java` reuse native execution; `Etl.java`, `PreviewTable.java`, and `etl.ps1` expose the command. The focused PostgreSQL-enabled `mvn verify` selected `previewsTypedBranchesAndQualityWithoutPublishing` and `previewsPostgresQueriesAndSchemasWithoutCreatingOrChangingTables`. All 39 tests passed in 3 minutes 21 seconds with zero failures, errors, or skips. See `.tooling/ux2-focused.log` and `.tooling/ux2-focused.exit`. Execution summaries and final verification follow.
+
+The UX-04 checkpoint passed on 14 December 2026. `run <pipeline> --backend hop|spark` reports elapsed backend execution time, measured source and stage rows, quality counts, and each destination's publication outcome. `ExecutionSummary.java`, `DestinationStage.java`, and `Backend.java` define the shared metrics. The Hop builder and both backends record measurements during existing execution and publication. `RunSummary.java` and `Etl.java` render the CLI summary. The focused PostgreSQL-enabled `mvn verify` in `.tooling/verify-ux-b2.ps1 focused` passed 35 compiler tests, two backend smoke tests, and seven selected integration tests in 6 minutes 15 seconds, with zero failures, errors, or skips. The selection covers the new summary cases plus query, diagnostics, JSON, and destination-safety regressions. See `.tooling/ux4-focused.log` and `.tooling/ux4-focused.exit`.
+
+The PowerShell preview command displayed two CSV source records on each backend in `.tooling/ux2-launcher-preview.log`. Standalone Hop 2.20.0 ran the exported named-connection pipeline on SCRAM-authenticated PostgreSQL, UPSERTed IDs 101 and 102, and preserved both rows when its target password was missing. The native artifacts and logs contained no password values. See `.tooling/ux-b2-native.log`.
+
+Final regression started on 14 December 2026 at 20:09:52 CET in independent PowerShell process 17052. The command `.\.tooling\verify-ux-b2.ps1 full` ran offline `mvn clean verify` with `ETL_VERIFY_PG=1` on disposable SCRAM-authenticated PostgreSQL 17.7. The resumed session found that run active and reused it. Maven finished at 21:00:50 CET in 50 minutes 50 seconds. All seven reactor modules succeeded. The fresh reports cover the current implementation and confirm 122 passing tests, including 35 compiler tests, two backend smoke tests, and 85 integration tests, with zero failures, errors, or skips. The launcher shut down PostgreSQL and recorded exit code `0`. See `.tooling/ux-b2-final.log`, `.tooling/ux-b2-final.exit`, and `.tooling/ux-b2-final-postgres.log`. Launcher output is in `.tooling/ux-b2-final-launcher.log` and `.tooling/ux-b2-final-launcher.err.log`.
+
+UX-02, UX-03, and UX-04 are complete. This closes Milestone 7 Batch 2.
+
 ## Supported operations
 
 | Operation | Apache Hop | Apache Spark |

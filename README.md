@@ -25,6 +25,67 @@ Both revenue runs write `output/revenue.csv`. Each successful run replaces the f
 python integration-tests/compare_csv.py datasets/expected-revenue.csv output/revenue.csv --numeric total_revenue --numeric total_orders
 ```
 
+## Diagnosing a pipeline
+
+`validate`, `explain`, `compile`, and `run` use the same diagnostic headings. DSL errors show the line and column when the compiler has that location. An unknown column also lists the columns available on the affected dataset.
+
+~~~text
+Semantic error at line 3, column 46
+
+Unknown column 'salary' in 'customers'.
+Available columns: id, name, amount
+
+Suggestion: Check the column name or use an available column.
+~~~
+
+Use `--debug` on a command to include the technical trace. Normal output retains the failure message and useful details such as record locations, rule names, threshold counts, or PostgreSQL SQLSTATE. Exit code `2` covers invalid DSL, command arguments, or backend capabilities. Exit code `1` covers live configuration, I/O, and execution failures.
+
+`validate --backend hop|spark` and `explain --backend hop|spark` check the typed plan against the selected backend. Omitting `--backend` keeps these commands framework-independent. Both backends support the current DSL operations. Native pipeline export is available with Hop. An unavailable backend library is reported as a configuration problem. Backend validation does not start execution or publish data. Inferred schemas still access their sources, and `validate --check-destinations` checks live configurations.
+
+~~~powershell
+.\etl.ps1 validate examples/invalid-type.etl
+.\etl.ps1 validate examples/parameterized-report.etl --param minimum_amount=bad --debug
+.\etl.ps1 validate examples/revenue.etl --backend hop
+.\etl.ps1 explain examples/revenue.etl --backend spark
+.\etl.ps1 compile examples/revenue.etl --backend spark
+~~~
+
+The first two commands return `2` with a source position. The second includes technical details. Hop validation and Spark explanation succeed. The last command returns `2` with a backend compatibility diagnostic and guidance to use Hop for export.
+
+On 14 December 2026, `mvn clean verify` with `ETL_VERIFY_PG=1` and SCRAM-authenticated PostgreSQL 17.7 passed 117 tests. This includes 35 compiler tests, two backend smoke tests, and 80 integration tests, with zero failures, errors, or skips. Standalone Hop 2.20.0 resolved the named credentials at runtime and preserved an existing destination when its password was missing. See [the Batch 1 verification record](PROGRESS.md#milestone-7-batch-1-validation-and-security).
+
+## Inspect schemas and preview data
+
+~~~powershell
+.\etl.ps1 schema examples/revenue.etl
+.\etl.ps1 schema examples/revenue.etl --dataset summary
+.\etl.ps1 preview examples/revenue.etl --dataset summary --limit 5 --backend hop
+.\etl.ps1 preview examples/revenue.etl --dataset summary --limit 5 --backend spark
+~~~
+
+`schema` shows compiled datasets and their ordered columns with DSL types. Use `--dataset` to show one dataset. Inferred and overridden schemas, rejected rows, quality reports, and profiles use the same schema the compiler passes to the backends. Compiling can read source metadata or infer types from source data. Use `validate --check-destinations` for live destination validation.
+
+`preview` requires a dataset and a backend. `--limit` accepts a positive integer and defaults to 10. The table displays NULL as `NULL`, empty text as `""`, and spaces inside quotes. It preserves decimal places and timestamp microseconds. The revenue preview shows Germany with revenue 300 and one order, and Poland with revenue 450 and three orders. Use a DSL `SORT` when the displayed order matters.
+
+Preview executes the selected dataset and its upstream dependencies, including applicable quality checks and thresholds. The limit caps the table after those operations. Preview publishes no file or PostgreSQL destination and resolves no destination credentials. It can still read live sources for compilation and extraction. Use `validate` or `run` for checks across the full pipeline. Both inspection commands accept the existing `--param` and `--param-null` options.
+
+## Read an execution summary
+
+~~~powershell
+.\etl.ps1 run examples/revenue.etl --backend hop
+.\etl.ps1 run examples/revenue.etl --backend spark
+~~~
+
+Both runs report `SUCCESS`, five order records, and two staged CSV records with status `PUBLISHED`. Each summary identifies the pipeline and backend, gives overall status, and measures elapsed time from backend preflight through execution and cleanup. Compilation and console rendering are outside this timing.
+
+Source counts include records examined by recoverable row classification. Quality counts are per stage and show how many records that stage accepted, rejected, or skipped. Spark reports counts from materialized stages that finished. Hop reports counts from one execution of each measured stream after a successful run. After an unsuccessful Hop run, the summary retains the destination outcomes and omits source and stage counts because branches may have stopped early.
+
+Each destination reports its own outcome. `PUBLISHED` follows a successful atomic CSV or JSON move, and `COMMITTED` follows a successful PostgreSQL commit. The count of records staged describes the rows accepted by the writer before publication. For PostgreSQL APPEND, OVERWRITE, and UPSERT, it does not split inserted and updated rows. `FAILED` identifies a destination error, `NOT_PUBLISHED` identifies an abandoned stage, and `NOT_RUN` identifies an unopened destination. A failure at a later destination preserves any publication or commit that already succeeded.
+
+The CLI uses existing redaction for summaries and diagnostics. Standalone Hop exports continue to use Hop's native logs.
+
+On 14 December 2026, `mvn clean verify` with `ETL_VERIFY_PG=1` and SCRAM-authenticated PostgreSQL 17.7 passed 122 tests. This includes 35 compiler tests, two backend smoke tests, and 85 integration tests, with zero failures, errors, or skips. Standalone Hop 2.20.0 also ran a native PostgreSQL export and preserved its destination when a credential was unavailable. See the [Batch 2 verification record and revised Milestone 7 scope](PROGRESS.md#milestone-7-batch-2-pipeline-usability).
+
 ## PostgreSQL
 
 Docker Desktop and Compose run PostgreSQL locally. Copy the example development settings to `.env` and load them into the PowerShell session for the CLI.
@@ -45,6 +106,20 @@ mvn verify
 The example writes to `public.sales_report` and reads it back into `public.sales_report_copy`. Use either backend for either command. Both engines append to existing tables, and repeated runs append additional rows. Compose initializes the two tables on first start. The PostgreSQL integration test uses a temporary schema and checks both read/write paths and append behavior independently.
 
 Connection properties come from `ETL_PG_HOST`, `ETL_PG_PORT`, `ETL_PG_DATABASE`, `ETL_PG_USER`, and `ETL_PG_PASSWORD`. The defaults are `127.0.0.1`, `5433`, `etl`, and `etl` for the first four values. PostgreSQL execution requires a password value. PostgreSQL sources with explicit schemas must have columns compatible with the declared types. Supported SQL types include `text`, `varchar(n)`, `smallint`, `integer`, `bigint`, `numeric(p,s)`, `boolean`, `date`, and `timestamp without time zone`.
+
+Set passwords in the launch environment. Named connections use the variable named by `PASSWORD ENV`, and the CLI masks resolved passwords in plans, console messages, and debug traces. PostgreSQL driver messages omit detailed server payloads while retaining SQLSTATE. Hop artifacts store connection environment references, which standalone Hop resolves from its runtime environment. Native compilation rejects a parameter value that exactly matches a configured password. Keep secret literals out of DSL files and command arguments, where shells or other tools may capture them. Operating-system administrators, external appenders, PostgreSQL server logs, and side effects of user-defined SQL functions are outside the CLI's console redaction boundary. [pgJDBC connection properties](https://jdbc.postgresql.org/documentation/use/#connection-parameters) · [Spark 4.0 redaction settings](https://spark.apache.org/docs/4.0.4/configuration.html)
+
+To check an authentication failure on a disposable password-authenticated server, run the following after loading the development environment. The command should return `2` with SQLSTATE `28P01` during query schema inference. Both the normal diagnostic and technical trace omit the password value.
+
+~~~powershell
+$savedPassword = $env:ETL_PG_PASSWORD
+try {
+    $env:ETL_PG_PASSWORD = 'temporary-invalid-password-for-verification'
+    .\etl.ps1 validate examples/postgres-query.etl --debug
+} finally {
+    $env:ETL_PG_PASSWORD = $savedPassword
+}
+~~~
 
 ## Reusing a pipeline with parameters
 
@@ -115,7 +190,7 @@ docker compose exec -T postgres psql -U $env:ETL_PG_USER -d $env:ORDER_ARCHIVE_D
 
 The archive database contains order IDs `101` and `102` once each. For standalone Hop, compile the example with the same override and use `NamedPostgresArchive.hpl` with the `etl-local` run configuration and the same environment variables.
 
-The PostgreSQL-enabled Maven suite creates and drops isolated databases for named-connection testing and a temporary restricted role for query permissions testing. Run it on a disposable server with a verification role that has `CREATEDB` and `CREATEROLE`.
+The PostgreSQL-enabled Maven suite creates and drops isolated databases and temporary roles. Run it on a disposable server with password authentication and a verification role that has `CREATEDB` and `CREATEROLE`. The credential tests check rejected passwords with SCRAM authentication.
 
 The final 12 December 2026 verification passed all 90 tests with PostgreSQL 17.7 enabled. Standalone Hop loaded the named target and preserved its rows when a credential was unavailable.
 

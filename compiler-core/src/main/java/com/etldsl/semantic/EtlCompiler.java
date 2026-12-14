@@ -35,7 +35,10 @@ public final class EtlCompiler {
 
     /** A null override explicitly binds a typed NULL. All other values are literal text. */
     public Plan compile(String source, SourceSchemaResolver schemas, Map<String, String> overrides) {
-        var program = new AstParser().parse(source);
+        return compile(new AstParser().parse(source), schemas, overrides);
+    }
+
+    public Plan compile(Ast.Program program, SourceSchemaResolver schemas, Map<String, String> overrides) {
         return new Analysis(schemas, PipelineParameters.bind(program, overrides)).compile(program);
     }
 
@@ -199,7 +202,11 @@ public final class EtlCompiler {
 
         private Plan.Dataset dataset(String name, Position position) {
             var result = datasets.get(name);
-            if (result == null) throw error(position, "Unknown dataset '" + name + "'. Declare it before use.");
+            if (result == null) {
+                var available = datasets.isEmpty() ? "" : "\nAvailable datasets: " + String.join(", ", datasets.keySet());
+                throw new CompilationException("Semantic", position, "Unknown dataset '" + name + "'." + available,
+                        "Check the name and declare the dataset before using it.");
+            }
             return result;
         }
 
@@ -1056,7 +1063,11 @@ public final class EtlCompiler {
 
         private Field find(Plan.Dataset dataset, String name, Position position) {
             var field = dataset.schema().field(name);
-            if (field == null) throw error(position, "Unknown column '" + name + "' in '" + dataset.name() + "'.");
+            if (field == null) {
+                throw new CompilationException("Semantic", position, "Unknown column '" + name + "' in '" + dataset.name()
+                        + "'.\nAvailable columns: " + String.join(", ", dataset.schema().names()),
+                        "Check the column name or use an available column.");
+            }
             return field;
         }
 

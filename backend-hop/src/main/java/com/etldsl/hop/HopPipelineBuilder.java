@@ -13,6 +13,7 @@ import com.etldsl.types.TypeValues;
 
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.function.IntFunction;
@@ -49,8 +50,10 @@ final class HopPipelineBuilder {
     private final ExecutionContext context;
     private final Map<String, Plan.Dataset> datasets;
     private final Map<String, Classified> classifications = new HashMap<>();
+    private final Map<String, Measurement> measurements = new LinkedHashMap<>();
     private final PipelineMeta pipeline = new PipelineMeta();
     private int stepNumber;
+    private int destinationIndex;
 
     HopPipelineBuilder(Plan plan, ExecutionContext context) {
         this.plan = plan;
@@ -73,10 +76,26 @@ final class HopPipelineBuilder {
         return pipeline;
     }
 
+    record PreviewGraph(PipelineMeta pipeline, String sink) {}
+
+    PreviewGraph buildPreview(Plan.Dataset selected) {
+        pipeline.setName(plan.name());
+        var input = dataset(selected.name());
+        var sink = javaClass("Preview " + selected.name(), "PreviewSink", """
+                public boolean processRow() throws HopException {
+                    if (getRow() != null) return true;
+                    setOutputDone();
+                    return false;
+                }
+                """, List.of(), input);
+        pipeline.lookupReferencesAfterLoading();
+        return new PreviewGraph(pipeline, sink.getName());
+    }
+
     private TransformMeta dataset(String name) {
         var dataset = datasets.get(name);
         if (dataset instanceof Plan.Recoverable stage && stage.errors().recovers()) return classifiedView(stage, stage);
-        return switch (dataset) {
+        var transform = switch (dataset) {
             case Plan.Rejected rejected -> classifiedView((Plan.Recoverable) datasets.get(rejected.owner()), rejected);
             case Plan.Quality quality -> quality(quality);
             case Plan.Profile profile -> profile(profile);
@@ -94,7 +113,13 @@ final class HopPipelineBuilder {
             case Plan.Lookup lookup -> lookup(lookup);
             case Plan.Group group -> group(group);
         };
+        measurements.putIfAbsent(name, new Measurement(dataset, transform, null));
+        return transform;
     }
+
+    record Measurement(Plan.Dataset dataset, TransformMeta transform, String reasonColumn) {}
+
+    List<Measurement> measurements() { return List.copyOf(measurements.values()); }
 
     private record Classified(TransformMeta rows, List<String> original, List<String> valid) {}
     private record ConversionColumn(String value, RowConversions.Spec spec) {}
@@ -127,6 +152,9 @@ final class HopPipelineBuilder {
         var classified = classifications.get(stage.name());
         if (classified == null) {
             classified = classify(stage);
+            if (stage.errors().recovers()) {
+                measurements.putIfAbsent(stage.name(), new Measurement(stage, classified.rows(), ROW_ERROR.getLast()));
+            }
             var threshold = stage.errors().threshold();
             if (threshold != null) {
                 var meta = new GroupByMeta();
@@ -1047,6 +1075,7 @@ final class HopPipelineBuilder {
     private void stageOutput(String label, String constructor, String helpers, TransformMeta input) {
         var code = """
                 private com.etldsl.backend.DestinationStage staged;
+                private com.etldsl.backend.ExecutionSummary.Destination metric;
                 private boolean ready;
                 %s
                 public boolean processRow() throws HopException {
@@ -1056,6 +1085,12 @@ final class HopPipelineBuilder {
                             if (getPipeline().isStopped()) {
                                 setOutputDone();
                                 return false;
+                            }
+                            com.etldsl.backend.ExecutionSummary summary = (com.etldsl.backend.ExecutionSummary)
+                                getPipeline().getExtensionDataMap().get(%s);
+                            if (summary != null) {
+                                metric = summary.destination(%d);
+                                metric.started();
                             }
                             staged = %s;
                             getPipeline().addExecutionFinishedListener(new org.apache.hop.pipeline.IExecutionFinishedListener() {
@@ -1070,16 +1105,19 @@ final class HopPipelineBuilder {
                             return false;
                         }
                         staged.add(java.util.Arrays.copyOf(row, getInputRowMeta().size()));
+                        if (metric != null) metric.added();
                         return true;
                     } catch (Exception failure) {
+                        if (metric != null) metric.failed();
                         throw outputFailure(failure);
                     }
                 }
 
                 private void publishIfSuccessful(org.apache.hop.pipeline.engine.IPipelineEngine engine) throws HopException {
                     try {
-                        staged.complete(ready && engine.getErrors() == 0 && !engine.isStopped());
+                        staged.complete(ready && engine.getErrors() == 0 && !engine.isStopped(), metric);
                     } catch (Exception failure) {
+                        if (metric != null) metric.failed();
                         HopException reported = outputFailure(failure);
                         logError(reported.getMessage(), reported);
                         setErrors(1);
@@ -1090,7 +1128,8 @@ final class HopPipelineBuilder {
                 private HopException outputFailure(Exception failure) {
                     return new HopException(%s + ": " + failure.getMessage(), failure);
                 }
-                """.formatted(helpers, constructor, HopExpressions.string(label));
+                """.formatted(helpers, HopExpressions.string(HopBackend.EXECUTION_SUMMARY), destinationIndex++,
+                constructor, HopExpressions.string(label));
         javaClass("Stage " + label, "StageDestination", code, List.of(), input);
     }
 

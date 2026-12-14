@@ -17,17 +17,17 @@ public final class PgRead implements AutoCloseable {
     private final Statement statement;
     private final ResultSet rows;
     private final Type[] types;
-    private final PgSettings querySettings;
-    private final String queryLabel;
+    private final PgSettings settings;
+    private final String label;
 
     private PgRead(Connection connection, Statement statement, ResultSet rows, Type[] types,
-                   PgSettings querySettings, String queryLabel) {
+                   PgSettings settings, String label) {
         this.connection = connection;
         this.statement = statement;
         this.rows = rows;
         this.types = types;
-        this.querySettings = querySettings;
-        this.queryLabel = queryLabel;
+        this.settings = settings;
+        this.label = label;
     }
 
     public static PgRead open(PgSettings settings, String table, String[] names, Type[] types) throws SQLException {
@@ -61,12 +61,12 @@ public final class PgRead implements AutoCloseable {
             settings.checkInput(connection, source);
             var statement = connection.createStatement();
             statement.setFetchSize(512);
-            return new PgRead(connection, statement, statement.executeQuery(PgSettings.readQuery(source)), types.clone(), null, null);
+            return new PgRead(connection, statement, statement.executeQuery(PgSettings.readQuery(source)), types.clone(), settings, label);
         } catch (SQLException failure) {
             try { connection.close(); } catch (SQLException cleanup) { failure.addSuppressed(cleanup); }
-            throw query ? settings.queryFailure(label, failure) : failure;
+            throw settings.sqlFailure(label, failure);
         } catch (RuntimeException failure) {
-            try { connection.close(); } catch (SQLException cleanup) { failure.addSuppressed(cleanup); }
+            try { connection.close(); } catch (SQLException cleanup) { failure.addSuppressed(settings.sqlFailure(label, cleanup)); }
             throw failure;
         }
     }
@@ -84,7 +84,7 @@ public final class PgRead implements AutoCloseable {
         try {
             return readRow();
         } catch (SQLException failure) {
-            throw querySettings == null ? failure : querySettings.queryFailure(queryLabel, failure);
+            throw settings.sqlFailure(label, failure);
         }
     }
 
@@ -112,7 +112,7 @@ public final class PgRead implements AutoCloseable {
         try (connection; statement; rows) {
             // Close the cursor, statement and read-only transaction in that order.
         } catch (SQLException failure) {
-            throw querySettings == null ? failure : querySettings.queryFailure(queryLabel, failure);
+            throw settings.sqlFailure(label, failure);
         }
     }
 }

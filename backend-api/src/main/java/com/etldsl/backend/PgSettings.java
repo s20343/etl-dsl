@@ -21,13 +21,19 @@ import java.util.Set;
 import java.util.stream.Collectors;
 
 public final class PgSettings {
+    public static final class ConfigurationException extends IllegalArgumentException {
+        ConfigurationException(String message) { super(message); }
+    }
+
     private static final Set<String> SYSTEM_COLUMNS = Set.of("ctid", "tableoid", "xmin", "cmin", "xmax", "cmax");
     private final Map<String, String> variables;
     private final Plan.PgConnection reference;
+    private final CredentialRedactor credentials = new CredentialRedactor();
 
     private PgSettings(Map<String, String> variables, Plan.PgConnection reference) {
         this.variables = Map.copyOf(variables);
         this.reference = reference;
+        credentials.include(variables.get("ETL_PG_PASSWORD"));
     }
 
     public static PgSettings fromEnvironment(Map<String, String> environment) {
@@ -64,8 +70,8 @@ public final class PgSettings {
         return value;
     }
 
-    private static IllegalArgumentException invalid(Plan.PgConnection reference, String property, String name, String reason) {
-        return new IllegalArgumentException("PostgreSQL connection '" + reference.name() + "' " + property
+    private static ConfigurationException invalid(Plan.PgConnection reference, String property, String name, String reason) {
+        return new ConfigurationException("PostgreSQL connection '" + reference.name() + "' " + property
                 + " ENV '" + name + "' is invalid. " + reason + ".");
     }
 
@@ -88,19 +94,21 @@ public final class PgSettings {
         var database = variables.get("ETL_PG_DATABASE");
         if (!host.matches("[A-Za-z0-9.-]+") || !validPort(port)
                 || !database.matches("[A-Za-z0-9_-]+")) {
-            throw new IllegalArgumentException("Invalid PostgreSQL host, port or database environment variable.");
+            throw new ConfigurationException("Check ETL_PG_HOST, ETL_PG_PORT and ETL_PG_DATABASE. "
+                    + "Use a hostname or IPv4 address, a port from 1 to 65535, and a database name.");
         }
         return "jdbc:postgresql://" + host + ":" + port + "/" + database;
     }
 
     public Properties jdbcProperties() {
         var password = variables.get("ETL_PG_PASSWORD");
-        if (password.isEmpty()) throw new IllegalArgumentException("Set ETL_PG_PASSWORD for PostgreSQL execution.");
+        if (password.isEmpty()) throw new ConfigurationException("Set ETL_PG_PASSWORD for PostgreSQL execution.");
         var properties = new Properties();
         properties.setProperty("user", variables.get("ETL_PG_USER"));
         properties.setProperty("password", password);
         properties.setProperty("driver", "org.postgresql.Driver");
         properties.setProperty("stringtype", "unspecified");
+        properties.setProperty("logServerErrorDetail", "false");
         return properties;
     }
 
@@ -152,7 +160,8 @@ public final class PgSettings {
         try (var connection = connect("PostgreSQL source '" + table + "'" + connectionLabel(reference))) {
             return infer(columns(connection, table), table, overrides);
         } catch (SQLException failure) {
-            throw new IOException("Reading PostgreSQL schema for " + table + " failed. " + failure.getMessage(), failure);
+            throw new IOException("Reading PostgreSQL schema for " + table + " failed. "
+                    + sqlFailure(null, failure).getMessage());
         }
     }
 
@@ -162,7 +171,7 @@ public final class PgSettings {
             PgRead.beginQueryTransaction(connection);
             return infer(queryColumns(connection, sql), label, overrides);
         } catch (SQLException failure) {
-            throw new IOException(queryFailure(label, failure).getMessage());
+            throw new IOException(sqlFailure(label, failure).getMessage());
         }
     }
 
@@ -257,7 +266,7 @@ public final class PgSettings {
                             try {
                                 settings.checkQuery(connection, input);
                             } catch (SQLException failure) {
-                                throw settings.queryFailure(sourceLabel(input), failure);
+                                throw settings.sqlFailure(sourceLabel(input), failure);
                             }
                         } else settings.checkInput(connection, input);
                     }
@@ -269,6 +278,8 @@ public final class PgSettings {
                         outputs.set(i, settings.prepareOutput(connection, output, datasets, i + 1));
                     }
                 }
+            } catch (SQLException failure) {
+                throw settings.sqlFailure(null, failure);
             }
         }
         return new Plan(plan.name(), datasets, outputs);
@@ -282,37 +293,33 @@ public final class PgSettings {
 
     Connection connectQuery() throws SQLException {
         var properties = jdbcProperties();
-        properties.setProperty("logServerErrorDetail", "false");
         properties.setProperty("preferQueryMode", "extended");
+        return connect("PostgreSQL query" + connectionLabel(reference), properties);
+    }
+
+    SQLException sqlFailure(String label, SQLException failure) {
+        String state = failure.getSQLState();
+        String detail = java.util.Objects.toString(failure.getMessage(), "Database operation failed.");
+        if (state != null && !detail.contains("SQLSTATE " + state)) detail += " (SQLSTATE " + state + ")";
+        var safe = new SQLException(credentials.redact(label == null ? detail : label + ": " + detail), state);
+        safe.setStackTrace(failure.getStackTrace());
+        return safe;
+    }
+
+    Connection connect(String label) throws SQLException {
+        return connect(label, jdbcProperties());
+    }
+
+    private Connection connect(String label, Properties properties) throws SQLException {
         try {
             return DriverManager.getConnection(jdbcUrl(), properties);
         } catch (SQLException failure) {
             var state = failure.getSQLState();
-            throw new SQLException("PostgreSQL query connection" + connectionLabel(reference) + " failed"
-                    + (state == null ? "." : " (SQLSTATE " + state + ")."), state);
-        }
-    }
-
-    SQLException queryFailure(String label, SQLException failure) {
-        String state = failure.getSQLState();
-        String password = variables.get("ETL_PG_PASSWORD");
-        String detail = java.util.Objects.toString(failure.getMessage(), "Query failed.");
-        if (!password.isEmpty()) detail = detail.replace(password, "[redacted]");
-        return new SQLException(label + (state == null ? "" : " (SQLSTATE " + state + ")") + ": " + detail, state);
-    }
-
-    Connection connect(String label) throws SQLException {
-        try {
-            return DriverManager.getConnection(jdbcUrl(), jdbcProperties());
-        } catch (SQLException failure) {
-            if (reference != null) {
-                // JDBC and server diagnostic text can contain connection properties.
-                throw new SQLException(label + ": connection failed (SQLSTATE " + failure.getSQLState() + ").",
-                        failure.getSQLState());
-            }
-            throw new SQLException(label + ": connection failed. " + failure.getMessage(), failure.getSQLState(), failure);
-        } catch (IllegalArgumentException failure) {
-            throw new SQLException(label + ": connection failed. " + failure.getMessage(), failure);
+            var action = state != null && state.startsWith("28")
+                    ? "Check the PostgreSQL user and the password environment variable."
+                    : "Check the configured PostgreSQL host, port, database, and server availability.";
+            throw new SQLException(credentials.redact(label + ": connection failed"
+                    + (state == null ? "." : " (SQLSTATE " + state + ").") + " " + action), state);
         }
     }
 

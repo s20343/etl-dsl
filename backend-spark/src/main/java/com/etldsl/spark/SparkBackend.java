@@ -6,6 +6,7 @@ import com.etldsl.backend.Backend;
 import com.etldsl.backend.CsvRecords;
 import com.etldsl.backend.DestinationStage;
 import com.etldsl.backend.ExecutionContext;
+import com.etldsl.backend.ExecutionSummary;
 import com.etldsl.backend.FileRows;
 import com.etldsl.backend.PgRead;
 import com.etldsl.backend.PgSettings;
@@ -44,6 +45,7 @@ import org.apache.spark.TaskContext;
 import org.apache.spark.api.java.JavaSparkContext;
 import org.apache.spark.sql.Column;
 import org.apache.spark.sql.Dataset;
+import org.apache.spark.sql.Observation;
 import org.apache.spark.sql.Row;
 import org.apache.spark.sql.RowFactory;
 import org.apache.spark.sql.SparkSession;
@@ -66,10 +68,32 @@ public final class SparkBackend implements Backend {
 
     @Override
     public void run(Plan plan, ExecutionContext context) throws Exception {
+        run(plan, context, null);
+    }
+
+    @Override public void run(Plan plan, ExecutionContext context, ExecutionSummary summary) throws Exception {
+        execute(plan, context, null, 0, summary);
+    }
+
+    @Override public List<Object[]> preview(Plan plan, ExecutionContext context, Plan.Dataset selected, int limit) throws Exception {
+        return execute(ExecutionContext.forPreview(plan, selected), context, selected, limit, null);
+    }
+
+    private List<Object[]> execute(Plan plan, ExecutionContext context, Plan.Dataset preview, int limit,
+                                   ExecutionSummary summary) throws Exception {
         context.checkFiles(plan, true);
         var prepared = context.preparePostgres(plan);
+        var credentialNames = java.util.stream.Stream.concat(
+                ExecutionContext.requiredDatasets(prepared).stream().filter(Plan.Source.class::isInstance)
+                        .map(Plan.Source.class::cast).map(Plan.Source::endpoint),
+                prepared.outputs().stream().map(Plan.Output::endpoint))
+                .map(Plan.Endpoint::connection).filter(java.util.Objects::nonNull)
+                .map(connection -> java.util.regex.Pattern.quote(connection.password())).distinct().toList();
         var builder = SparkSession.builder().appName(plan.name()).master("local[2]")
                 .config("spark.ui.enabled", "false")
+                .config("spark.redaction.regex", "(?i)secret|password|token|access[.]?key|credential"
+                        + (credentialNames.isEmpty() ? "" : "|" + String.join("|", credentialNames)))
+                .config("spark.sql.redaction.options.regex", "(?i)url|password")
                 .config("spark.driver.host", "127.0.0.1")
                 .config("spark.driver.bindAddress", "127.0.0.1")
                 .config("spark.sql.ansi.enabled", "true")
@@ -107,14 +131,19 @@ public final class SparkBackend implements Backend {
                             : datasets.get(stage.inputs().getFirst());
                     if (!fileClassified) materialize(input);
                     var classified = classify(stage, input);
-                    materialize(classified.rows());
                     var threshold = stage.errors().threshold();
-                    if (threshold != null) {
+                    if (threshold != null || summary != null && stage.errors().recovers()) {
+                        // The aggregate both fills the classification cache and provides the threshold and report counts.
+                        classified.rows().persist(StorageLevel.MEMORY_AND_DISK());
                         var counts = qualityCounts(classified.rows()).persist(StorageLevel.MEMORY_AND_DISK());
                         var totals = counts.first();
-                        QualityMetrics.check(stage.name(), totals.getLong(1), totals.getLong(0),
+                        if (summary != null) summary.classified(stage, totals.getLong(0), totals.getLong(1));
+                        if (threshold != null) QualityMetrics.check(stage.name(), totals.getLong(1), totals.getLong(0),
                                 threshold.limit().toPlainString(), threshold.percent());
                         qualityCounts.put(stage.name(), counts);
+                    } else {
+                        long total = materialize(classified.rows());
+                        if (summary != null && total >= 0) summary.counted(stage, total);
                     }
                     qualityInputs.put(stage.name(), classified.rows());
                     policies.put(stage.name(), stage.errors());
@@ -150,25 +179,44 @@ public final class SparkBackend implements Backend {
                         || dataset instanceof Plan.Lookup || dataset instanceof Plan.Deduplicate
                         || dataset instanceof Plan.Projection p && p.selections().stream()
                                 .anyMatch(selection -> !(selection.expression() instanceof Plan.Column))) {
-                    materialize(translated);
+                    long total = materialize(translated);
+                    if (summary != null && total >= 0) summary.counted(dataset, total);
                 }
                 datasets.put(dataset.name(), translated);
             }
-            for (var output : prepared.outputs()) {
-                var data = outputColumns(datasets.get(output.dataset()), output);
-                switch (output.endpoint().format()) {
-                    case CSV -> writeCsv(data, context.filePath(output.endpoint()), output.endpoint().csv());
-                    case POSTGRESQL -> writePostgres(data, output, context.postgres(output.endpoint()));
-                    case JSON -> writeJson(data, output, context.filePath(output.endpoint()));
+            if (preview != null) {
+                // Materialization and threshold checks above run before this terminal sample.
+                return datasets.get(preview.name()).takeAsList(limit).stream().map(row -> {
+                    var values = new Object[row.size()];
+                    for (int i = 0; i < values.length; i++) values[i] = row.get(i);
+                    return values;
+                }).toList();
+            }
+            for (int index = 0; index < prepared.outputs().size(); index++) {
+                var output = prepared.outputs().get(index);
+                var metric = summary == null ? null : summary.destination(index);
+                if (metric != null) metric.started();
+                try {
+                    var data = outputColumns(datasets.get(output.dataset()), output);
+                    switch (output.endpoint().format()) {
+                        case CSV -> writeCsv(data, context.filePath(output.endpoint()), output.endpoint().csv(), metric);
+                        case POSTGRESQL -> writePostgres(data, output, context.postgres(output.endpoint()), metric);
+                        case JSON -> writeJson(data, output, context.filePath(output.endpoint()), metric);
+                    }
+                } catch (Exception failure) {
+                    if (metric != null) metric.failed();
+                    throw failure;
                 }
             }
         }
+        return List.of();
     }
 
-    private void materialize(Dataset<Row> data) {
+    private long materialize(Dataset<Row> data) {
         if (data.storageLevel().equals(StorageLevel.NONE())) {
-            data.persist(StorageLevel.MEMORY_AND_DISK()).count();
+            return data.persist(StorageLevel.MEMORY_AND_DISK()).count();
         }
+        return -1;
     }
 
     private Dataset<Row> qualityCounts(Dataset<Row> rows) {
@@ -965,28 +1013,33 @@ public final class SparkBackend implements Backend {
         }).toArray(Column[]::new));
     }
 
-    private void writeRows(Dataset<Row> data, DestinationStage stage, int width) throws Exception {
+    private void writeRows(Dataset<Row> data, DestinationStage stage, int width, ExecutionSummary.Destination metric)
+            throws Exception {
         var rows = data.toLocalIterator();
         var values = new Object[width];
         while (rows.hasNext()) {
             var row = rows.next();
             for (int i = 0; i < width; i++) values[i] = row.get(i);
             stage.add(values);
+            if (metric != null) metric.added();
         }
         stage.publish();
+        if (metric != null) metric.published();
     }
 
-    private void writeJson(Dataset<Row> data, Plan.Output output, Path destination) throws IOException {
+    private void writeJson(Dataset<Row> data, Plan.Output output, Path destination, ExecutionSummary.Destination metric)
+            throws IOException {
         try (var stage = new StagedJson(destination, output.schema())) {
-            writeRows(data, stage, output.schema().fields().size());
+            writeRows(data, stage, output.schema().fields().size(), metric);
         } catch (Exception failure) {
             throw new IOException("JSON destination '" + destination + "': " + failure.getMessage(), failure);
         }
     }
 
-    private void writePostgres(Dataset<Row> data, Plan.Output output, PgSettings settings) throws IOException {
+    private void writePostgres(Dataset<Row> data, Plan.Output output, PgSettings settings, ExecutionSummary.Destination metric)
+            throws IOException {
         try (var load = new PgLoad(settings, output)) {
-            writeRows(data, load, output.schema().fields().size());
+            writeRows(data, load, output.schema().fields().size(), metric);
         } catch (Exception failure) {
             throw new IOException(PgSettings.destinationLabel(output) + ": " + failure.getMessage(), failure);
         }
@@ -1004,15 +1057,20 @@ public final class SparkBackend implements Backend {
         };
     }
 
-    private void writeCsv(Dataset<Row> data, Path destination, CsvOptions options) throws IOException {
+    private void writeCsv(Dataset<Row> data, Path destination, CsvOptions options, ExecutionSummary.Destination metric)
+            throws IOException {
         try {
-            stageCsv(data, destination, options);
+            stageCsv(data, destination, options, metric);
+        } catch (InterruptedException stopped) {
+            Thread.currentThread().interrupt();
+            throw new IOException("CSV destination '" + destination + "': interrupted while reading the write count.", stopped);
         } catch (IOException | RuntimeException failure) {
             throw new IOException("CSV destination '" + destination + "': " + failure.getMessage(), failure);
         }
     }
 
-    private void stageCsv(Dataset<Row> data, Path destination, CsvOptions options) throws IOException {
+    private void stageCsv(Dataset<Row> data, Path destination, CsvOptions options, ExecutionSummary.Destination metric)
+            throws IOException, InterruptedException {
         Files.createDirectories(destination.getParent());
         var work = Files.createTempDirectory(destination.getParent(), ".etl-spark-");
         try {
@@ -1024,14 +1082,19 @@ public final class SparkBackend implements Backend {
                 return when(value.isNull(), lit(""))
                         .otherwise(concat(lit("\""), replace(value, lit("\""), lit("\"\"")), lit("\"")));
             }).toArray(Column[]::new);
-            data.select(concat_ws(options.delimiter(), cells)).coalesce(1).write().option("lineSep", "\n").text(parts.toUri().toString());
+            var formatted = data.select(concat_ws(options.delimiter(), cells)).coalesce(1);
+            var observation = metric == null ? null : Observation.apply();
+            if (observation != null) formatted = formatted.observe(observation, count(lit(1)).alias("records"));
+            formatted.write().option("lineSep", "\n").text(parts.toUri().toString());
             try (var files = Files.list(parts)) {
                 var part = files.filter(path -> path.getFileName().toString().startsWith("part-"))
                         .findFirst().orElseThrow(() -> new IOException("Spark produced no CSV rows file."));
                 try (var records = Files.newBufferedReader(part, StandardCharsets.UTF_8);
                      var output = new StagedCsv(destination.toString(), options, Arrays.asList(data.columns()))) {
                     output.copyRecords(records);
+                    if (observation != null) metric.staged(((Number) observation.getAsJava().get("records")).longValue());
                     output.publish();
+                    if (metric != null) metric.published();
                 }
             }
         } finally {

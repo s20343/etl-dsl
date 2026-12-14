@@ -20,7 +20,10 @@ final class PipelineParameters {
             }
         }
         for (var name : overrides.keySet()) {
-            if (!declarations.containsKey(name)) throw error(new Position(1, 1), "Unknown parameter '" + name + "'.");
+            if (!declarations.containsKey(name)) {
+                throw new CompilationException("Configuration", null, "Unknown parameter '" + name + "'.",
+                        "Check the parameter name in --param or --param-null.");
+            }
         }
         var values = new LinkedHashMap<String, Plan.Literal>();
         declarations.forEach((name, parameter) -> {
