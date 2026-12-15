@@ -1085,7 +1085,8 @@ public final class SparkBackend implements Backend {
             var formatted = data.select(concat_ws(options.delimiter(), cells)).coalesce(1);
             var observation = metric == null ? null : Observation.apply();
             if (observation != null) formatted = formatted.observe(observation, count(lit(1)).alias("records"));
-            formatted.write().option("lineSep", "\n").text(parts.toUri().toString());
+            // Hadoop's Path string constructor escapes the path itself, including spaces and percent signs.
+            formatted.write().option("lineSep", "\n").text(parts.toString());
             try (var files = Files.list(parts)) {
                 var part = files.filter(path -> path.getFileName().toString().startsWith("part-"))
                         .findFirst().orElseThrow(() -> new IOException("Spark produced no CSV rows file."));

@@ -1,0 +1,35 @@
+#!/bin/sh
+set -eu
+root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+java=java
+if [ -n "${JAVA_HOME:-}" ]; then
+    java="$JAVA_HOME/bin/java"
+fi
+
+backend=
+expect_backend=false
+for arg do
+    if [ "$arg" = -- ]; then break; fi
+    if [ "$expect_backend" = true ]; then
+        backend=$arg
+        expect_backend=false
+    else
+        case "$arg" in
+            --backend) expect_backend=true ;;
+            --backend=*) backend=${arg#*=} ;;
+        esac
+    fi
+done
+
+classpath="$root/lib/core/*"
+case "$backend" in
+    [sS][pP][aA][rR][kK])
+        classpath="$classpath:$root/lib/shared/*:$root/lib/spark/*"
+        exec "$java" "@$root/config/spark-jvm.options" -cp "$classpath" com.etldsl.cli.Etl "$@"
+        ;;
+    [hH][oO][pP])
+        classpath="$classpath:$root/lib/shared/*:$root/lib/hop/*"
+        exec "$java" -Duser.language=en -Duser.country=US -cp "$classpath" com.etldsl.cli.Etl "$@"
+        ;;
+    *) exec "$java" -cp "$classpath" com.etldsl.cli.Etl "$@" ;;
+esac

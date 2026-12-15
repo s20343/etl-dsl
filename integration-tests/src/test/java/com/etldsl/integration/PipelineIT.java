@@ -47,6 +47,55 @@ class PipelineIT {
     @TempDir Path temp;
 
     @Test
+    void visualizesCompiledBranchesWithoutExecutionOrCredentialDisclosure() throws Exception {
+        String secret = "VisualizationSecret" + UUID.randomUUID().toString().replace("-", "");
+        var file = Files.writeString(temp.resolve("graph.etl"), """
+                PIPELINE GraphExample
+                PARAM marker STRING
+                CONNECTION absent POSTGRESQL HOST ENV "NO_GRAPH_HOST" PORT ENV "NO_GRAPH_PORT"
+                    DATABASE ENV "NO_GRAPH_DB" USER ENV "NO_GRAPH_USER" PASSWORD ENV "GRAPH_AUTH"
+                SOURCE items FROM CSV "missing.csv" SCHEMA (id INTEGER, code INTEGER, amount DECIMAL(12,2))
+                    ON ERROR REJECT TO rejected
+                SOURCE catalog FROM JSON "missing.json" SCHEMA (ref_code INTEGER, label STRING)
+                TRANSFORM same AS UNION ALL items WITH items
+                TRANSFORM chosen AS LOOKUP same WITH catalog ON (code TO ref_code) RETURN label AS description
+                TRANSFORM joined AS LEFT JOIN chosen WITH catalog ON chosen.code = catalog.ref_code
+                TRANSFORM clean AS VALIDATE joined RULE allowed CHECK id > 0 MESSAGE "Invalid <record>"
+                TRANSFORM metrics AS QUALITY items
+                TRANSFORM profile_data AS PROFILE chosen COLUMNS description
+                TRANSFORM projected AS SELECT clean COLUMNS id, amount, $marker AS note
+                OUTPUT projected TO CSV "destination.csv"
+                OUTPUT rejected TO JSON "rejected.json"
+                OUTPUT metrics TO POSTGRESQL "unavailable" CONNECTION absent MODE OVERWRITE
+                """);
+        var prior = Files.writeString(temp.resolve("destination.csv"), "untouched\n");
+        var first = temp.resolve("graph.html");
+        var second = temp.resolve("graph-copy.html");
+        var environment = Map.of("GRAPH_AUTH", secret);
+        var parameter = "marker=<script>alert(1)</script>" + secret;
+        assertSuccess(cli(environment, "visualize", file, null, "--output", first.toString(), "--param", parameter));
+        assertSuccess(cli(environment, "visualize", file, null, "--output", second.toString(), "--param", parameter));
+        assertArrayEquals(Files.readAllBytes(first), Files.readAllBytes(second));
+        var html = Files.readString(first);
+        for (String token : List.of("<svg", "CSV source", "JSON source", "UNION ALL", "LOOKUP", "LEFT JOIN",
+                "VALIDATE", "REJECTED ROWS", "QUALITY", "PROFILE", "POSTGRESQL · OVERWRITE", "DECIMAL(12,2)",
+                "data-from=\"node-0\" data-to=\"node-3\"", "data-from=\"node-2\" data-to=\"node-4\"")) {
+            assertTrue(html.contains(token), token);
+        }
+        assertFalse(html.contains("<script") || html.contains("GRAPH_AUTH") || html.contains(secret) || html.contains("missing.csv"));
+        assertEquals("untouched\n", Files.readString(prior));
+        assertFalse(Files.exists(temp.resolve("rejected.json")));
+        var collision = cli(environment, "visualize", file, null, "--output", prior.toString(), "--param", parameter);
+        assertEquals(1, collision.code(), collision.log());
+        assertTrue(collision.log().contains("would replace a pipeline destination"), collision.log());
+        var invalid = Files.writeString(temp.resolve("invalid-graph.etl"), "PIPELINE Broken\nSOURCE");
+        var failure = cli("visualize", invalid, null, "--output", first.toString());
+        assertEquals(2, failure.code(), failure.log());
+        assertTrue(failure.log().contains("Syntax error"), failure.log());
+        assertArrayEquals(Files.readAllBytes(first), Files.readAllBytes(second));
+    }
+
+    @Test
     void reportsMeasuredRowsAndCommittedDestinationsOnBothBackends() throws Exception {
         String schema = "etl_summary_" + UUID.randomUUID().toString().replace("-", "");
         try (var connection = postgresConnection(); var sql = connection.createStatement()) {
@@ -2802,6 +2851,108 @@ class PipelineIT {
                     assertNull(sqlString(sql, "SELECT label FROM " + schema + ".loaded WHERE order_id = 2"));
                     assertEquals("123456789012345678.123456",
                             sqlString(sql, "SELECT amount::text FROM " + schema + ".loaded WHERE order_id = 1"));
+                }
+            } finally {
+                sql.execute("DROP SCHEMA " + schema + " CASCADE");
+            }
+        }
+    }
+
+    @Test
+    void reconcilesReceiptFilesWithPostgresReferenceAndQualityOnBothBackends() throws Exception {
+        var root = Files.createDirectory(temp.resolve("receipts 100% complete"));
+        var files = Files.createDirectory(root.resolve("incoming"));
+        Files.writeString(files.resolve("01.csv"), """
+                id;account;label;amount;stamp
+                1;10;"";123456789012345678.123456;2026-04-30T12:15:00.999999
+                3;10;Écart;-0.010000;2026-04-30T12:15:01.000001
+                """);
+        Files.writeString(files.resolve("02.csv"), """
+                id;account;label;amount;stamp
+                2;99;NULL;0.000001;2026-04-30T12:15:00.000001
+                """);
+        var schema = "etl_receipts_" + UUID.randomUUID().toString().replace("-", "");
+        var target = schema + ".ledger";
+        try (var connection = postgresConnection(); var sql = connection.createStatement()) {
+            sql.execute("CREATE SCHEMA " + schema);
+            try {
+                sql.execute("CREATE TABLE " + schema + ".accounts (code bigint, segment text)");
+                sql.execute("INSERT INTO " + schema + ".accounts VALUES (10, 'Retail')");
+                sql.execute("CREATE TABLE " + target + " (id integer PRIMARY KEY, label text,"
+                        + " amount numeric(24,6), stamp timestamp, segment text)");
+                var program = Files.writeString(root.resolve("receipts.etl"), """
+                        PIPELINE ReconcileReceipts
+                        PARAM receipts_path STRING DEFAULT "missing/*.csv"
+                        """ + queryConnection() + """
+                        SOURCE receipts FROM CSV $receipts_path DELIMITER ";" NULL VALUES ("NULL")
+                            SCHEMA INFER OVERRIDE (amount DECIMAL(24,6), stamp TIMESTAMP)
+                        SOURCE accounts FROM POSTGRESQL QUERY %s CONNECTION reader SCHEMA INFER
+                        TRANSFORM clean AS VALIDATE receipts
+                            RULE nonnegative CHECK amount >= 0 MESSAGE "Refunds need review"
+                            ON ERROR REJECT TO rejected MAX ERRORS 1
+                        TRANSFORM enriched AS LOOKUP clean WITH accounts ON (account TO code) RETURN segment
+                        TRANSFORM ledger AS SELECT enriched COLUMNS id, label, amount, stamp, segment
+                        TRANSFORM ordered AS SORT ledger BY id
+                        TRANSFORM metrics AS QUALITY clean
+                        TRANSFORM labels AS PROFILE ledger COLUMNS label
+                        OUTPUT ordered TO JSON "ledger.json"
+                        OUTPUT ledger TO CSV "ledger.csv"
+                        OUTPUT ledger TO POSTGRESQL "%s" MODE UPSERT KEY (id) BATCH SIZE 1
+                        OUTPUT rejected TO JSON "rejects.json"
+                        OUTPUT metrics TO JSON "metrics.json"
+                        OUTPUT labels TO JSON "labels.json"
+                        """.formatted(queryLiteral("SELECT code, segment FROM " + schema + ".accounts"), target));
+                var environment = queryEnvironment(System.getenv().getOrDefault("ETL_PG_USER", "etl"),
+                        System.getenv().getOrDefault("ETL_PG_PASSWORD", ""));
+                var columns = List.of("id", "label", "amount", "stamp", "segment");
+                var firstAmount = "123456789012345678.123456";
+                var firstStamp = "2026-04-30T12:15:00.999999";
+                var secondStamp = "2026-04-30T12:15:00.000001";
+                var expected = List.of(
+                        jsonRow(columns, BigDecimal.ONE, "", new BigDecimal(firstAmount), firstStamp, "Retail"),
+                        jsonRow(columns, BigDecimal.valueOf(2), null, new BigDecimal("0.000001"), secondStamp, null));
+                for (String backend : BACKENDS) {
+                    sql.execute("TRUNCATE " + target);
+                    sql.execute("INSERT INTO " + target + " (id, label) VALUES (1, 'stale'), (99, 'untouched')");
+                    var run = cli(environment, "run", program, backend, "--param", "receipts_path=incoming/*.csv");
+                    assertSuccess(run);
+                    assertTrue(run.log().contains("(UPSERT): COMMITTED (2 records staged)"), run.log());
+                    var records = jsonRows(root.resolve("ledger.json"));
+                    assertEquals(expected, records);
+                    assertEquals(columns, new ArrayList<>(records.getFirst().keySet()));
+                    assertCsv(root.resolve("ledger.csv"), columns, List.of(), List.of(
+                            row("1", "", firstAmount, firstStamp, "Retail"),
+                            row("2", null, "0.000001", secondStamp, null)));
+                    var rejects = jsonRows(root.resolve("rejects.json"));
+                    assertEquals(1, rejects.size());
+                    var reject = rejects.getFirst();
+                    assertEquals(BigDecimal.valueOf(3), reject.get("id"));
+                    assertEquals("Écart", reject.get("label"));
+                    assertEquals(new BigDecimal("-0.010000"), reject.get("amount"));
+                    assertEquals("nonnegative", reject.get("_etl_item"));
+                    assertTrue(reject.get("_etl_reason").toString().contains("Refunds need review"), reject.toString());
+                    var metrics = jsonRows(root.resolve("metrics.json")).getFirst();
+                    assertEquals(BigDecimal.valueOf(3), metrics.get("total_records"));
+                    assertEquals(BigDecimal.valueOf(2), metrics.get("accepted_records"));
+                    assertEquals(BigDecimal.ONE, metrics.get("rejected_records"));
+                    var profile = jsonRows(root.resolve("labels.json")).getFirst();
+                    assertEquals(BigDecimal.ONE, profile.get("null_count"));
+                    assertEquals(BigDecimal.ONE, profile.get("empty_string_count"));
+                    try (var stored = sql.executeQuery("SELECT id, label, amount, stamp, segment FROM " + target + " ORDER BY id")) {
+                        for (var record : expected) {
+                            assertTrue(stored.next());
+                            assertEquals(((BigDecimal) record.get("id")).intValueExact(), stored.getInt("id"));
+                            assertEquals(record.get("label"), stored.getString("label"));
+                            assertEquals(record.get("amount"), stored.getBigDecimal("amount"));
+                            assertEquals(java.time.LocalDateTime.parse((String) record.get("stamp")),
+                                    stored.getObject("stamp", java.time.LocalDateTime.class));
+                            assertEquals(record.get("segment"), stored.getString("segment"));
+                        }
+                        assertTrue(stored.next());
+                        assertEquals(99, stored.getInt("id"));
+                        assertEquals("untouched", stored.getString("label"));
+                        assertFalse(stored.next());
+                    }
                 }
             } finally {
                 sql.execute("DROP SCHEMA " + schema + " CASCADE");

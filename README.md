@@ -19,11 +19,51 @@ mvn clean verify
 
 Both revenue runs write `output/revenue.csv`. Each successful run replaces the file. The expected rows are Germany with 300 revenue and 1 order, and Poland with 450 revenue and 3 orders. Use `examples/filter.etl` for the basic filter and `examples/projections.etl` for selection, rename, map, cast, distinct, arithmetic, and AVG. `examples/invalid-type.etl` demonstrates a compile-time error. Exit codes are 0 for success, 2 for invalid DSL or command usage, and 1 for I/O or runtime failure.
 
-`mvn verify` runs the compiler tests, the two native runtime smoke tests, and CLI integration tests. This optional Python 3.13+ command compares a saved CSV with the fixture and distinguishes unquoted NULL fields from quoted empty strings.
+`mvn verify` runs the compiler and CLI unit tests, the two backend smoke tests, and the integration tests. This optional Python 3.13+ command compares a saved CSV with the fixture and distinguishes unquoted NULL fields from quoted empty strings.
 
 ```powershell
 python integration-tests/compare_csv.py datasets/expected-revenue.csv output/revenue.csv --numeric total_revenue --numeric total_orders
 ```
+
+## Install and run the distribution
+
+Use the verified archive at `output/distribution/etl-dsl-0.1.0-SNAPSHOT.zip`. To regenerate it from the source checkout, run `pwsh -NoProfile -File .\package.ps1` with Maven available. `-UseBuiltJars` packages the current Maven build output.
+
+```powershell
+$install = Join-Path $env:TEMP 'ETL DSL'
+Expand-Archive output/distribution/etl-dsl-0.1.0-SNAPSHOT.zip -DestinationPath $install
+& "$install/bin/etl.ps1" validate "$install/examples/revenue.etl"
+& "$install/bin/etl.ps1" preview "$install/examples/revenue.etl" --dataset summary --backend hop
+& "$install/bin/etl.ps1" run "$install/examples/revenue.etl" --backend hop
+& "$install/bin/etl.ps1" run "$install/examples/revenue.etl" --backend spark
+```
+
+End users need Java 21 and a writable installation directory. The launchers support `JAVA_HOME` or Java on `PATH`. The archive contains the CLI, separate Hop and Spark libraries, JVM configuration, sample pipelines and data, and third-party notices. It supports `validate`, `explain`, `schema`, `preview`, `visualize`, `compile`, and `run` with the same arguments as the development launcher. On a POSIX system, invoke `sh bin/etl validate examples/revenue.etl` from the extracted directory. [Packaged usage notes](packaging/README.md) · [Java 21 launcher reference](https://docs.oracle.com/en/java/javase/21/docs/specs/man/java.html)
+
+For PostgreSQL, supply the process environment variables documented below. For native Hop execution or editing, install the matching Hop client separately. The packaged revenue example writes `output/revenue.csv` inside the installation and produces the two country totals shown above. File paths in a pipeline resolve relative to the pipeline file. CLI flags such as `--output` and `--artifacts` resolve relative to the current directory. Packaged execution was verified on Windows, including paths with spaces. The POSIX launcher passed a shell syntax check.
+
+To verify a built archive on Windows, run the smoke test below. It extracts into the system temporary directory and runs the CLI from a separate working directory with a Java-only application PATH. Add `-Postgres` when the test database environment is set to exercise PostgreSQL authentication and exact values.
+
+```powershell
+pwsh -NoProfile -File .\packaging\verify.ps1 -Archive output/distribution/etl-dsl-0.1.0-SNAPSHOT.zip
+```
+
+## Visualize a pipeline
+
+```powershell
+.\etl.ps1 visualize examples/revenue.etl --output output/revenue-pipeline.html
+Invoke-Item output/revenue-pipeline.html
+```
+
+The standalone HTML shows the compiled data flow, including connector and operation types, inputs to JOIN, LOOKUP and UNION, validation and rejected rows, QUALITY and PROFILE, and PostgreSQL loading modes. Expand the dataset sections to see compiled field types and order. The revenue example shows two CSV sources, a filter, a join, a group stage, and one CSV destination. The same compiled plan produces the same graph.
+
+The command accepts typed parameters and optional backend checking. Compilation may inspect source metadata or read samples for inference. Graph generation does not execute transformations or write declared destinations. The graph omits SQL, paths, resolved parameter values and database connection settings. Graph width grows with the number of stages, so wide pipelines can be scrolled horizontally.
+
+## Compare backend results
+
+Milestone 7 is complete. On 15 December 2026, `mvn clean verify` with `ETL_VERIFY_PG=1` against SCRAM-authenticated PostgreSQL 17.7 passed **125 tests** across seven Maven modules. The suite included 35 compiler tests, two backend smoke tests, one CLI unit test, and 87 integration tests. Maven finished in 49 minutes 38 seconds with zero failures, errors, or skips. The independent launcher recorded exit code `0`. [Full verification record](PROGRESS.md#final-postgresql-regression)
+
+Hop and Spark matched independently specified results for typed records, quality metrics, rejects, and transaction outcomes. The verified ZIP matches the application code and runtime dependencies from the final build, including the Spark CSV fix for paths with spaces. Standalone Hop 2.20.0 matched the revenue output from both CLI backends and preserved the published CSV when an invalid integer caused execution to fail. [Backend consistency report](BACKEND-CONSISTENCY.md)
 
 ## Diagnosing a pipeline
 
@@ -84,7 +124,7 @@ Each destination reports its own outcome. `PUBLISHED` follows a successful atomi
 
 The CLI uses existing redaction for summaries and diagnostics. Standalone Hop exports continue to use Hop's native logs.
 
-On 14 December 2026, `mvn clean verify` with `ETL_VERIFY_PG=1` and SCRAM-authenticated PostgreSQL 17.7 passed 122 tests. This includes 35 compiler tests, two backend smoke tests, and 85 integration tests, with zero failures, errors, or skips. Standalone Hop 2.20.0 also ran a native PostgreSQL export and preserved its destination when a credential was unavailable. See the [Batch 2 verification record and revised Milestone 7 scope](PROGRESS.md#milestone-7-batch-2-pipeline-usability).
+The Batch 2 standalone Hop check ran a native PostgreSQL export and preserved its destination when a credential was unavailable. [Batch 2 verification record](PROGRESS.md#milestone-7-batch-2-pipeline-usability)
 
 ## PostgreSQL
 

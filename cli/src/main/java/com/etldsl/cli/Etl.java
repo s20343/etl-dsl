@@ -5,6 +5,7 @@ import com.etldsl.backend.CredentialRedactor;
 import com.etldsl.backend.ExecutionContext;
 import com.etldsl.backend.ExecutionSummary;
 import com.etldsl.ir.Plan;
+import com.etldsl.ir.PipelineGraph;
 import com.etldsl.parser.AstParser;
 import com.etldsl.semantic.EtlCompiler;
 
@@ -26,7 +27,7 @@ import picocli.CommandLine.Spec;
 
 @Command(name = "etl", mixinStandardHelpOptions = true, version = "etl 0.1.0-SNAPSHOT",
         description = "Compile and run schema-aware ETL pipelines.",
-        subcommands = {Etl.Validate.class, Etl.Explain.class, Etl.SchemaCommand.class, Etl.Preview.class,
+        subcommands = {Etl.Validate.class, Etl.Explain.class, Etl.SchemaCommand.class, Etl.Preview.class, Etl.Visualize.class,
                 Etl.Compile.class, Etl.Run.class})
 public final class Etl implements Runnable {
     private final CredentialRedactor credentials = new CredentialRedactor();
@@ -264,6 +265,21 @@ public final class Etl implements Runnable {
             backend.validatePlan(ExecutionContext.forPreview(plan, selected));
             PreviewTable.print(command.commandLine().getOut(), selected,
                     backend.preview(plan, context, selected, limit), limit);
+            return 0;
+        }
+    }
+
+    @Command(name = "visualize", mixinStandardHelpOptions = true, description = "Write a standalone pipeline graph.")
+    static final class Visualize extends SourceCommand {
+        @Option(names = "--output", required = true, paramLabel = "HTML_FILE")
+        Path output;
+
+        @Override public Integer call() throws IOException {
+            var context = context(Path.of("output/hop"));
+            var graph = checkedPlan(context, backend(false));
+            var credentials = ((Etl) command.root().userObject()).credentials;
+            context.publishVisualization(file, graph, output, GraphHtml.render(PipelineGraph.from(graph), credentials::redact));
+            command.commandLine().getOut().println(output.toAbsolutePath().normalize());
             return 0;
         }
     }

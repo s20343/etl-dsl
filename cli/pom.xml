@@ -5,6 +5,7 @@
     <dependencies>
         <dependency><groupId>com.etldsl</groupId><artifactId>backend-api</artifactId><version>${project.version}</version></dependency>
         <dependency><groupId>info.picocli</groupId><artifactId>picocli</artifactId><version>${picocli.version}</version></dependency>
+        <dependency><groupId>org.junit.jupiter</groupId><artifactId>junit-jupiter</artifactId><version>${junit.version}</version><scope>test</scope></dependency>
     </dependencies>
     <build><plugins><plugin>
         <groupId>org.apache.maven.plugins</groupId><artifactId>maven-dependency-plugin</artifactId>

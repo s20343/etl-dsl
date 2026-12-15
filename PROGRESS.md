@@ -333,7 +333,7 @@ UX-01, UX-06, and UX-08 are complete. This closes Milestone 7 Batch 1.
 
 ## Milestone 7 Batch 2 pipeline usability
 
-The revised scope assigns UX-03, UX-02, and UX-04 to Batch 2, native application packaging and pipeline visualization (UX-07 and UX-13) to Batch 3, and comprehensive backend consistency verification (UX-05) to Batch 4. UX-09 uses `validate` and `validate --check-destinations`. UX-10, UX-11, UX-12, and UX-14 are deferred.
+Batch 2 covers UX-03, UX-02, and UX-04. The final planned batch combines application packaging, pipeline visualization, and backend consistency (UX-07, UX-13, and UX-05). UX-09 uses `validate` and `validate --check-destinations`. UX-10, UX-11, UX-12, and UX-14 are deferred.
 
 The UX-03 checkpoint passed on 14 December 2026. `schema <pipeline> [--dataset <name>]` reports the ordered fields of declared datasets from the compiled plan, including inferred and overridden schemas, rejected rows, and quality reports. The changes are in `Etl.java`, `etl.ps1`, and `PipelineIT.java`. The focused `mvn verify -Dit.test=PipelineIT#inspectsCompiledSchemasWithoutAccessingDestinations` run passed 35 compiler tests, two backend smoke tests, and one integration test. See `.tooling/ux3-focused.log` and `.tooling/ux3-focused.exit`. Preview, execution summaries, and final verification follow.
 
@@ -346,6 +346,64 @@ The PowerShell preview command displayed two CSV source records on each backend 
 Final regression started on 14 December 2026 at 20:09:52 CET in independent PowerShell process 17052. The command `.\.tooling\verify-ux-b2.ps1 full` ran offline `mvn clean verify` with `ETL_VERIFY_PG=1` on disposable SCRAM-authenticated PostgreSQL 17.7. The resumed session found that run active and reused it. Maven finished at 21:00:50 CET in 50 minutes 50 seconds. All seven reactor modules succeeded. The fresh reports cover the current implementation and confirm 122 passing tests, including 35 compiler tests, two backend smoke tests, and 85 integration tests, with zero failures, errors, or skips. The launcher shut down PostgreSQL and recorded exit code `0`. See `.tooling/ux-b2-final.log`, `.tooling/ux-b2-final.exit`, and `.tooling/ux-b2-final-postgres.log`. Launcher output is in `.tooling/ux-b2-final-launcher.log` and `.tooling/ux-b2-final-launcher.err.log`.
 
 UX-02, UX-03, and UX-04 are complete. This closes Milestone 7 Batch 2.
+
+## Milestone 7 Batch 3 packaging, visualization, and consistency
+
+The final implementation batch combines UX-13 visualization, UX-07 packaging, and UX-05 backend consistency. UX-09 uses `validate` and `validate --check-destinations`. UX-10, UX-11, UX-12, and UX-14 remain deferred.
+
+### UX-13 visualization checkpoint
+
+The UX-13 focused verification passed on 15 December 2026. `visualize <pipeline> --output <html>` writes a deterministic, standalone SVG graph and compiled schema details. `PipelineGraph.java` projects the typed IR into a reusable model. `GraphHtml.java` renders escaped text with no external assets, `Etl.java` and `etl.ps1` expose the command, and `ExecutionContext.java` guards and atomically publishes the visualization. `GraphHtmlTest.java` and `PipelineIT.java` verify escaping, dependency edges, quality branches, credential omission, deterministic output, invalid DSL, and destination preservation. The focused `mvn verify -Dit.test=PipelineIT#visualizesCompiledBranchesWithoutExecutionOrCredentialDisclosure` run succeeded in 52.741 seconds. See `.tooling/ux13-focused.log` and `.tooling/ux13-focused.exit`.
+
+### UX-07 distribution checkpoint
+
+The archive `output/distribution/etl-dsl-0.1.0-SNAPSHOT.zip` was produced with `pwsh -NoProfile -File .\package.ps1` using the local Maven cache. The build reuses the Maven runtime libraries, shares byte-identical JARs, and keeps separate Hop and Spark classpaths. The archive includes Java 21 launchers in `packaging/bin`, the packaged README, JVM options, selected examples and datasets, and original dependency JARs with their license and notice texts indexed in `LICENSES`. `.gitattributes` keeps the POSIX launcher in LF format.
+
+`pwsh -NoProfile -File .\packaging\verify.ps1 -Archive output/distribution/etl-dsl-0.1.0-SNAPSHOT.zip -Postgres` passed against PostgreSQL 17.7 from an extracted installation and unrelated working directory under the system temp directory. The test excluded Maven from PATH and used paths with spaces. It verified all seven commands, exact results from both engines, a named PostgreSQL connection, a typed parameter, native export, and credential redaction. The original smoke run exposed Spark's double-escaping of spaces in CSV staging. `SparkBackend.java` now passes a native filesystem path to the text writer so Hadoop handles its own escaping. The rebuilt archive passed the same smoke checks. Git Bash accepted the POSIX launcher's syntax. Runtime checks ran on Windows.
+
+The build is recorded in `.tooling/ux07-package-rebuild.log`. The extracted-package check is recorded in `.tooling/ux07-extracted.log`, `.tooling/ux07-extracted-launcher.log`, and `.tooling/ux07-extracted.exit` (0).
+
+The ZIP was checked against the final clean build. All compiled classes and resources in the five application JARs matched, including `SparkBackend.class`. The runtime dependency JARs, launchers, JVM configuration, and packaged README also matched. The ZIP's SHA-256 is `467ae2d98cabaa082b9b93177e335933a1eed25211e10e2acd98a24864d3d5f4`. The recorded smoke results apply to this distribution.
+
+### UX-05 consistency verification
+
+`PipelineIT.java` adds a receipt reconciliation scenario with parameterized CSV input, a named PostgreSQL query, lossless lookup keys, rejected records, quality metrics, profiling, exact CSV and JSON output, and a transactional UPSERT. The fixture uses paths containing spaces and a percent sign. The [consistency report](BACKEND-CONSISTENCY.md) lists the expected results and failure scenarios.
+
+`.\.tooling\verify-ux-b3.ps1 focused` started on 15 December 2026 at 01:37:33 CET in process 21984. The Maven portion passed all 47 tests in 7 minutes 40 seconds. This includes 35 compiler, two backend smoke, one CLI, and nine integration tests with PostgreSQL 17.7 and SCRAM. All seven reactor modules succeeded with zero failures, errors, or skips. See `.tooling/ux05-focused.log` and the saved `.tooling/ux05-focused-tests.xml`.
+
+Standalone Hop 2.20.0 and both CLI engines produced the two expected revenue rows. The initial native harness used an extra newline before the invalid value and classified the blank record as malformed CSV. The focused launcher consequently recorded exit 1 after Maven had succeeded. After correcting that fixture, the failure check reused the successful export and output. All three invocations returned 1 for the invalid INTEGER and preserved the published CSV byte for byte. See `.tooling/ux05-native.log` for success and `.tooling/ux05-native-failure-recheck.log` and `.tooling/ux05-native-failure-recheck.exit` (0) for the corrected failure scenario.
+
+#### Batch file inventory
+
+- Graph and CLI changes are in `compiler-core/src/main/java/com/etldsl/ir/PipelineGraph.java`, `backend-api/src/main/java/com/etldsl/backend/ExecutionContext.java`, `cli/src/main/java/com/etldsl/cli/Etl.java`, `cli/src/main/java/com/etldsl/cli/GraphHtml.java`, `cli/pom.xml`, and `etl.ps1`.
+- Packaging and runtime changes are in `.gitattributes`, `package.ps1`, `packaging/bin/etl`, `packaging/bin/etl.ps1`, `packaging/README.md`, `packaging/verify.ps1`, and `backend-spark/src/main/java/com/etldsl/spark/SparkBackend.java`.
+- Tests and documentation are in `cli/src/test/java/com/etldsl/cli/GraphHtmlTest.java`, `integration-tests/src/test/java/com/etldsl/integration/PipelineIT.java`, `README.md`, `PROGRESS.md`, and `BACKEND-CONSISTENCY.md`.
+
+### Final PostgreSQL regression
+
+The independent launcher `.\.tooling\verify-ux-b3.ps1 full` ran offline `mvn clean verify` with `ETL_VERIFY_PG=1` against a disposable PostgreSQL 17.7 instance using SCRAM. PowerShell process **25300** started on **15 December 2026 at 01:47:36 CET**. Maven finished at **02:37:21 CET**, reporting a build duration of **49 minutes 38 seconds**. The launcher stopped PostgreSQL and recorded exit code **0**.
+
+All seven reactor modules succeeded. Fresh Surefire and Failsafe reports confirm **125 passing tests**, including 35 compiler tests, two backend smoke tests, one CLI unit test, and 87 integration tests. There were **zero failures, errors, or skips**. The integration report includes the visualization case, the receipt reconciliation case with spaces and a percent sign in its CSV paths, live PostgreSQL reads and writes, and rollback and independent destination checks. The clean build contains the Spark staging fix verified in the ZIP.
+
+The results are recorded in `.tooling/ux-b3-final.log` and `.tooling/ux-b3-final.exit`. Launcher output and errors are in `.tooling/ux-b3-final-launcher.log` and `.tooling/ux-b3-final-launcher.err.log`. The server log is `.tooling/ux-b3-final-postgres.log`. Maven wrote the unit and smoke reports under each module's `target/surefire-reports` and the integration report under `integration-tests/target/failsafe-reports`.
+
+### Milestone 7 completion
+
+Batch 3 and Milestone 7 are complete for all nine planned tasks.
+
+| Task | Verified functionality |
+| --- | --- |
+| UX-01 | User-friendly diagnostics |
+| UX-02 | Data preview |
+| UX-03 | Schema inspection |
+| UX-04 | Execution summaries |
+| UX-05 | Backend consistency |
+| UX-06 | Backend capability validation |
+| UX-07 | Application packaging |
+| UX-08 | Secure credential management |
+| UX-13 | Pipeline visualization |
+
+UX-09, UX-10, UX-11, UX-12, and UX-14 remain outside the completed scope. Existing `validate` and `validate --check-destinations` commands provide the essential validation checks associated with UX-09.
 
 ## Supported operations
 

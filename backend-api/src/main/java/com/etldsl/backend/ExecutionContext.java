@@ -59,6 +59,37 @@ public final class ExecutionContext {
         return sourceDirectory.resolve(endpoint.location()).toAbsolutePath().normalize();
     }
 
+    public void publishVisualization(Path program, Plan plan, Path output, String html) throws IOException {
+        var target = output.toAbsolutePath().normalize();
+        if (sameFile(target, program.toAbsolutePath().normalize())) {
+            throw new IOException("Visualization output would replace the DSL program: " + target);
+        }
+        for (var dataset : plan.datasets()) {
+            if (dataset instanceof Plan.Source source && source.endpoint().format() != Plan.Format.POSTGRESQL) {
+                var endpoint = source.endpoint();
+                boolean matches;
+                if (endpoint.multipleFiles()) {
+                    var selection = SourceFiles.resolve(sourceDirectory, endpoint);
+                    matches = target.getParent() != null && target.getFileName() != null
+                            && selection.matches(target.getFileName()) && sameFile(target.getParent(), selection.directory());
+                } else {
+                    matches = sameFile(target, filePath(endpoint));
+                }
+                if (matches) throw new IOException("Visualization output would replace a pipeline input: " + target);
+            }
+        }
+        for (var destination : plan.outputs()) {
+            var endpoint = destination.endpoint();
+            if (endpoint.format() != Plan.Format.POSTGRESQL && sameFile(target, filePath(endpoint))) {
+                throw new IOException("Visualization output would replace a pipeline destination: " + target);
+            }
+        }
+        try (var stage = new StagedFile(target, "Visualization", ".etl-graph-")) {
+            Files.writeString(stage.temporary(), html);
+            stage.publish();
+        }
+    }
+
     private List<Path> inputFiles(Plan.Endpoint endpoint) throws IOException {
         if (!endpoint.multipleFiles()) return List.of(filePath(endpoint));
         var files = selections.get(endpoint);

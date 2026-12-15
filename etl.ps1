@@ -14,7 +14,7 @@ for ($index = 0; $index -lt $args.Count; $index++) {
 $jvm = @()
 $modules = @('cli', 'backend-api', 'compiler-core')
 $runtime = @('cli')
-if ($backend -in 'hop', 'spark' -and $args[0] -in 'validate', 'explain', 'schema', 'preview', 'run', 'compile') {
+if ($backend -in 'hop', 'spark' -and $args[0] -in 'validate', 'explain', 'schema', 'preview', 'visualize', 'run', 'compile') {
     $module = "backend-$backend"
     $modules += $module
     $runtime += $module
