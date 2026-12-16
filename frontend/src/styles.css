@@ -66,6 +66,10 @@ small,.quiet { color:var(--muted) }
 .file-row.active { border-color:#494070; background:#292341; color:#ede7ff }
 .file-row studio-icon { color:#9aaaff; --icon:14px }
 .file-row small { margin-left:auto; font-size:9px; letter-spacing:.25px; color:#92a1bb }
+.file-menu { position:fixed; inset:auto; margin:0; padding:4px; background:var(--raised); color:var(--text); border:1px solid var(--line); border-radius:7px; box-shadow:0 6px 20px #0007 }
+.file-menu button { display:flex; width:100%; justify-content:flex-start; font-size:12px; color:var(--text) }
+.file-menu button:focus-visible { outline-offset:-2px }
+.file-menu studio-icon { color:var(--muted) }
 .side-empty { color:var(--muted); font-size:12px; padding:8px 4px }
 .dataset-group { margin:2px 0 7px; padding-bottom:5px; border-bottom:1px solid var(--line-soft) }
 .dataset-heading,.dataset-heading h3 { display:flex; align-items:center; gap:5px }

@@ -2,7 +2,7 @@ import { Component, ElementRef, ViewChild, computed, effect, inject, input, sign
 import { FormsModule, NonNullableFormBuilder, ReactiveFormsModule } from '@angular/forms';
 import { NgTemplateOutlet } from '@angular/common';
 import { toSignal } from '@angular/core/rxjs-interop';
-import { BackendId, cellText, Diagnostic, Quality, WorkspaceFile } from './core/api';
+import { BackendId, cellText, Diagnostic, diagnosticsOf, Quality, StudioApi, WorkspaceFile } from './core/api';
 import { relativePath } from './core/dsl';
 import { Inspection, Workspace } from './core/workspace';
 import { DslEditor } from './editor/dsl-editor';
@@ -32,6 +32,7 @@ export class StudioIcon {
 })
 export class Studio {
   readonly state = inject(Workspace);
+  private readonly api = inject(StudioApi);
   readonly cellText = cellText;
   readonly sections: { name: Section; icon: string }[] = [
     { name: 'Workspace', icon: 'folder' }, { name: 'Examples', icon: 'book' }, { name: 'Data sources', icon: 'database' },
@@ -85,6 +86,9 @@ export class Studio {
   @ViewChild(DslEditor) private editor?: DslEditor;
   @ViewChild(PipelineGraph) graph?: PipelineGraph;
   @ViewChild('modal', { static: true }) private modal!: ElementRef<HTMLDialogElement>;
+  @ViewChild('fileMenu', { static: true }) private fileMenu!: ElementRef<HTMLElement>;
+  private menuFile?: WorkspaceFile;
+  private menuTrigger?: HTMLElement;
   private replacement?: () => void;
   private noticeTimer?: ReturnType<typeof setTimeout>;
 
@@ -98,6 +102,60 @@ export class Studio {
     const files = Array.from(input.files ?? []);
     input.value = '';
     if (await this.state.uploadDatasets(files)) this.search.set('');
+  }
+
+  openFileMenu(event: Event, file: WorkspaceFile) {
+    event.preventDefault();
+    const menu = this.fileMenu.nativeElement;
+    this.menuFile = file;
+    this.menuTrigger = event.currentTarget as HTMLElement;
+    const trigger = this.menuTrigger.getBoundingClientRect();
+    const pointer = event instanceof MouseEvent && event.button === 2;
+    menu.showPopover();
+    menu.style.left = `${Math.max(4, Math.min(pointer ? event.clientX : trigger.left, window.innerWidth - menu.offsetWidth - 4))}px`;
+    menu.style.top = `${Math.max(4, Math.min(pointer ? event.clientY : trigger.bottom, window.innerHeight - menu.offsetHeight - 4))}px`;
+    menu.querySelector('button')?.focus();
+  }
+
+  fileMenuKey(event: KeyboardEvent) {
+    if (event.key === 'Escape') {
+      event.preventDefault();
+      this.closeFileMenu();
+      return;
+    }
+    if (!['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)) return;
+    event.preventDefault();
+    const items = Array.from(this.fileMenu.nativeElement.querySelectorAll('button'));
+    const index = items.indexOf(document.activeElement as HTMLButtonElement);
+    const next = event.key === 'Home' ? 0 : event.key === 'End' ? items.length - 1
+      : (index + (event.key === 'ArrowDown' ? 1 : -1) + items.length) % items.length;
+    items[next]?.focus();
+  }
+
+  private closeFileMenu() {
+    this.fileMenu.nativeElement.hidePopover();
+    this.menuTrigger?.focus({ preventScroll: true });
+  }
+
+  async fileAction(action: 'show' | 'copy' | 'download') {
+    const file = this.menuFile;
+    if (!file) return;
+    this.closeFileMenu();
+    try {
+      if (action === 'download') {
+        const link = document.createElement('a');
+        link.href = this.api.downloadFileUrl(file.path);
+        link.download = this.fileName(file.path);
+        link.click();
+      } else if (action === 'copy') {
+        await this.copy((await this.api.absoluteFilePath(file.path)).path);
+      } else {
+        await this.api.showInExplorer(file.path);
+        this.message('Opening the containing folder');
+      }
+    } catch (error) {
+      this.message(diagnosticsOf(error)[0].message);
+    }
   }
   switchBackend(value: string) { this.state.setBackend(value ? value as BackendId : undefined); }
   limitChanged(value: string) { this.state.limit.set(value === '' ? 0 : Number(value)); }

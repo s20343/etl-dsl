@@ -32,6 +32,15 @@ export class StudioApi {
   health() { return firstValueFrom(this.http.get<{ status: string }>('/api/health')); }
   backends() { return firstValueFrom(this.http.get<Backend[]>('/api/backends')); }
   files() { return firstValueFrom(this.http.get<Listing>('/api/workspace/files')); }
+  absoluteFilePath(path: string) {
+    return firstValueFrom(this.http.get<{ path: string }>('/api/workspace/absolute-path', { params: { path } }));
+  }
+  showInExplorer(path: string) {
+    return firstValueFrom(this.http.post<void>('/api/workspace/show-in-explorer', { path }));
+  }
+  downloadFileUrl(path: string) {
+    return `/api/workspace/download?path=${encodeURIComponent(path)}`;
+  }
   uploadDataset(file: File) {
     return firstValueFrom(this.http.post<WorkspaceFile>('/api/workspace/datasets', file, {
       params: { filename: file.name }, headers: { 'Content-Type': 'application/octet-stream' },

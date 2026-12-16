@@ -34,6 +34,8 @@
           <ng-template #fileRows let-files>
             @for (file of files; track file.path) {
               <button class="file-row" [class.active]="file.path === state.document().path" [title]="file.path" [attr.aria-label]="file.path"
+                aria-haspopup="menu" (contextmenu)="openFileMenu($event, file)" (keydown.shift.f10)="openFileMenu($event, file)"
+                (keydown.contextmenu)="openFileMenu($event, file)"
                 [disabled]="!!state.busy()" (click)="file.kind === 'etl' ? openFile(file) : startSource(file)">
                 <studio-icon [name]="file.kind === 'etl' ? 'file' : 'table'"/><span>{{ fileName(file.path) }}</span><small>{{ file.kind.toUpperCase() }}</small>
               </button>
@@ -261,6 +263,12 @@
     </article>
   } @empty { <p class="empty">{{ state.validation() === 'valid' ? 'No validation issues.' : 'Diagnostics will appear after a request reports an issue.' }}</p> }
 </ng-template>
+
+<div #fileMenu popover="auto" class="file-menu" role="menu" aria-label="Workspace file actions" (keydown)="fileMenuKey($event)">
+  <button type="button" class="subtle" role="menuitem" (click)="fileAction('show')"><studio-icon name="folder"/> Show in File Explorer</button>
+  <button type="button" class="subtle" role="menuitem" (click)="fileAction('copy')"><studio-icon name="copy"/> Copy absolute file path</button>
+  <button type="button" class="subtle" role="menuitem" (click)="fileAction('download')"><studio-icon name="download"/> Download file</button>
+</div>
 
 <dialog #modal aria-labelledby="dialog-heading" (cancel)="$event.preventDefault(); dismiss()">
   <header class="dialog-header"><h2 id="dialog-heading">{{ dialog() === 'source' ? 'Configure source' : dialog() === 'parameters' ? 'Pipeline parameters'

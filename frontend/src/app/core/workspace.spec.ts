@@ -9,6 +9,24 @@ const graph: Graph = { pipeline: 'Report', nodes: [{ id: 'output', label: 'Outpu
 const source = 'PIPELINE Report\nPARAM marker STRING DEFAULT "test"\nSOURCE rows FROM CSV "sample.csv" SCHEMA (id LONG)\nOUTPUT rows TO CSV "out.csv"';
 
 describe('REST requests', () => {
+  it('uses the same workspace path for all file menu actions', async () => {
+    TestBed.configureTestingModule({ providers: [provideHttpClient(), provideHttpClientTesting()] });
+    const api = TestBed.inject(StudioApi);
+    const http = TestBed.inject(HttpTestingController);
+    const path = 'output/Revenue & costs.csv';
+    const absolute = api.absoluteFilePath(path);
+    const request = http.expectOne({ method: 'GET', url: '/api/workspace/absolute-path?path=output/Revenue%20%26%20costs.csv' });
+    request.flush({ path: 'C:\\workspace\\output\\Revenue & costs.csv' });
+    expect(await absolute).toEqual({ path: 'C:\\workspace\\output\\Revenue & costs.csv' });
+    const show = api.showInExplorer(path);
+    const post = http.expectOne({ method: 'POST', url: '/api/workspace/show-in-explorer' });
+    expect(post.request.body).toEqual({ path });
+    post.flush(null, { status: 204, statusText: 'No Content' });
+    await show;
+    expect(api.downloadFileUrl(path)).toBe('/api/workspace/download?path=output%2FRevenue%20%26%20costs.csv');
+    http.verify();
+  });
+
   it('uses the documented URLs, encodes paths and keeps nullable parameter values', async () => {
     TestBed.configureTestingModule({ providers: [provideHttpClient(), provideHttpClientTesting()] });
     const api = TestBed.inject(StudioApi);

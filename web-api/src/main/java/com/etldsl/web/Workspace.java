@@ -241,7 +241,7 @@ final class Workspace {
                 if (entry.isDirectory()) list(child, depth + 1, examplesOnly, results);
                 else {
                     var kind = extension(child);
-                    if (kind.equals("etl") || !examplesOnly && (kind.equals("csv") || kind.equals("json"))) {
+                    if (examplesOnly ? kind.equals("etl") : isWorkspaceFile(kind)) {
                         results.add(new FileEntry(relative(child), kind));
                     }
                 }
@@ -258,6 +258,21 @@ final class Workspace {
             if (bytes.length > RequestBoundary.MAX_BODY) throw new ApiFailure(413, "REQUEST_LIMIT", "The example is too large.");
             return new Example(relative(path), relative(path.getParent()), new String(bytes, java.nio.charset.StandardCharsets.UTF_8));
         }
+    }
+
+    Path workspaceFile(String location) {
+        var path = resolve(root, location, null);
+        if (!relative(path).equals(location) || !isWorkspaceFile(extension(path))) {
+            throw denied("Choose a workspace CSV, JSON or ETL file.", null);
+        }
+        var attributes = inspect(path, null);
+        if (attributes == null) throw new ApiFailure(404, "FILE_NOT_FOUND", "This workspace file is no longer available.");
+        if (!attributes.isRegularFile()) throw denied("Expected a regular workspace file.", null);
+        return path;
+    }
+
+    private static boolean isWorkspaceFile(String kind) {
+        return kind.equals("etl") || kind.equals("csv") || kind.equals("json");
     }
 
     String relative(Path path) { return root.relativize(path).toString().replace('\\', '/'); }

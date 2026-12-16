@@ -26,6 +26,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.springframework.boot.builder.SpringApplicationBuilder;
 import org.springframework.boot.web.servlet.context.ServletWebServerApplicationContext;
+import org.springframework.http.ContentDisposition;
 import static org.junit.jupiter.api.Assertions.*;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
@@ -85,6 +86,46 @@ final class WebApiIT {
         assertEquals("examples", body(get("examples/source?path=examples/sample.etl"), 200).path("baseDirectory").asText());
         assertFalse(body(get("workspace/files"), 200).toString().contains(".env"));
         assertEquals("WORKSPACE_ACCESS", category(body(get("examples/source?path=.env"), 403)));
+    }
+
+    @Test void resolvesAndDownloadsWorkspaceInputAndOutputFiles() throws Exception {
+        var output = Files.createDirectories(root.resolve("output")).resolve("Résumé & results.json");
+        Files.writeString(output, "[{\"label\":\"Été\"}]\n");
+        for (String location : List.of("values.csv", "output/Résumé & results.json", "examples/sample.etl")) {
+            var path = root.resolve(location);
+            var encoded = URLEncoder.encode(location, StandardCharsets.UTF_8);
+            assertEquals(path.toRealPath().toString(), body(get("workspace/absolute-path?path=" + encoded), 200).path("path").asText());
+            var download = HTTP.send(HttpRequest.newBuilder(api.resolve("workspace/download?path=" + encoded)).GET().build(),
+                    HttpResponse.BodyHandlers.ofByteArray());
+            assertEquals(200, download.statusCode());
+            assertArrayEquals(Files.readAllBytes(path), download.body());
+            var disposition = ContentDisposition.parse(download.headers().firstValue("Content-Disposition").orElseThrow());
+            assertTrue(disposition.isAttachment());
+            assertEquals(path.getFileName().toString(), disposition.getFilename());
+        }
+    }
+
+    @Test void rejectsUnsafePathsForEveryWorkspaceFileAction() throws Exception {
+        Files.writeString(temp.resolve("outside.csv"), "id\n1\n");
+        var folder = Files.createDirectory(root.resolve("directory.csv"));
+        var alias = root.resolve("file-action-alias");
+        boolean linked = linkDirectory(alias, temp);
+        try {
+            var blocked = new java.util.ArrayList<>(List.of("../outside.csv", "examples/../values.csv",
+                    temp.resolve("outside.csv").toString(), ".env", folder.getFileName().toString()));
+            if (linked) blocked.add("file-action-alias/outside.csv");
+            for (String path : blocked) {
+                var encoded = URLEncoder.encode(path, StandardCharsets.UTF_8);
+                assertEquals(403, get("workspace/absolute-path?path=" + encoded).statusCode());
+                assertEquals(403, get("workspace/download?path=" + encoded).statusCode());
+                assertEquals(403, post("workspace/show-in-explorer", JSON.createObjectNode().put("path", path)).statusCode());
+            }
+        } finally {
+            if (linked) Files.delete(alias);
+        }
+        assertEquals(404, get("workspace/download?path=missing.csv").statusCode());
+        assertEquals("UNTRUSTED_ORIGIN", category(body(send("workspace/show-in-explorer", "{\"path\":\"values.csv\"}",
+                "application/json", "http://host.invalid"), 403)));
     }
 
     @Test void uploadsDatasetsAndMakesThemAvailableToPipelines() throws Exception {

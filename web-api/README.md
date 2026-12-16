@@ -22,6 +22,9 @@ The command uses the Maven build directories under the checkout. The CLI ZIP rem
 | `GET /api/health` | `{"status":"UP"}` |
 | `GET /api/backends` | Array of `{id, available, validate, preview, execute, nativeExport}` for `hop` and `spark`. `nativeExport` describes the backend's capability through the CLI. |
 | `GET /api/workspace/files` | `{files:[{path,kind}],truncated}` with workspace-relative `csv`, `json`, and `etl` entries. |
+| `GET /api/workspace/absolute-path?path=output/results.csv` | `{path}` with the validated absolute path. |
+| `GET /api/workspace/download?path=output/results.csv` | Streams the saved file as an attachment. |
+| `POST /api/workspace/show-in-explorer` | Accepts JSON `{"path":"output/results.csv"}` and returns HTTP 204 after starting File Explorer for the containing folder on the API host. |
 | `POST /api/workspace/datasets?filename=orders.csv` | Upload one dataset and return HTTP 201 with `{path,kind}`. |
 | `GET /api/examples` | The same listing shape limited to `etl` files. |
 | `GET /api/examples/source?path=examples/revenue.etl` | `{path,baseDirectory,source}` ready to use as a basis for a pipeline request. |
@@ -103,6 +106,8 @@ Failures carry `diagnostics` with a category, message, optional suggestion, one-
 Use a workspace dedicated to trusted inputs. The listing scans up to eight directory levels and returns at most 500 entries. Examples expose DSL text only for permitted `.etl` files. File sources and destinations use the extension for their connector. Path checks run after parameter binding and before inference for every declared endpoint. They check base directories, wildcard matches, directory inputs, existing file targets and parent paths. Symbolic links and junctions are rejected. The compiler and backend retain their source and destination collision checks. The checks are a local application boundary. Keep operating-system permissions in effect and keep other processes from replacing workspace paths during a run.
 
 For uploads, URL-encode the filename query parameter and send the original file bytes as `application/octet-stream`. The API accepts a single filename up to 150 characters with a `.csv` or `.json` extension, case-insensitively. Each upload is limited to 10 MiB and stored under the workspace's `datasets/` directory. Existing files are preserved. JSON uploads must contain a flat array of objects with scalar or null values and unique property names within each object. CSV uploads retain their original bytes. The CSV connector checks the records using the delimiter, encoding, header, and schema options supplied in the pipeline.
+
+File actions accept the workspace-relative path returned by the listing. Query parameters must be URL-encoded. The API checks that the target is an existing regular CSV, JSON, or ETL file under the workspace root. File Explorer requires the API to run in an interactive Windows desktop session.
 
 Credentials come from the server process environment. The default names are `ETL_PG_HOST`, `ETL_PG_PORT`, `ETL_PG_DATABASE`, `ETL_PG_USER`, and `ETL_PG_PASSWORD`. Named connections may use these same names or a role-qualified allowlist provided by the server operator. For example:
 

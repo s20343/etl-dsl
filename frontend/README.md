@@ -38,6 +38,8 @@ In the **Workspace** explorer, go to **Datasets** and click **+ Add Dataset**. C
 
 Click an uploaded file to open its source configuration, or choose **Add source** and select it from the workspace file list for its connector. JSON uses the existing flat array-of-objects format. Configure the delimiter, encoding, and schema for CSV in **Add source** as needed. For PostgreSQL, select the PostgreSQL connector and configure a database connection in **Add source**.
 
+Right-click a workspace file, including a generated CSV or JSON output, to **Show in File Explorer**, **Copy absolute file path**, or **Download file**. With the file row focused, **Shift+F10** opens the same menu. File Explorer opens the containing folder on the Windows desktop running the API. Downloads contain the saved file on disk.
+
 ## Verify the workspace
 
 1. Open `examples/revenue.etl` from the explorer. Use **Validate** or **Ctrl+Enter** to check the source and refresh the graph and schema.
