@@ -6,6 +6,7 @@ import com.fasterxml.jackson.databind.node.ObjectNode;
 import java.io.ByteArrayInputStream;
 import java.net.Socket;
 import java.net.URI;
+import java.net.URLEncoder;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
@@ -84,6 +85,62 @@ final class WebApiIT {
         assertEquals("examples", body(get("examples/source?path=examples/sample.etl"), 200).path("baseDirectory").asText());
         assertFalse(body(get("workspace/files"), 200).toString().contains(".env"));
         assertEquals("WORKSPACE_ACCESS", category(body(get("examples/source?path=.env"), 403)));
+    }
+
+    @Test void uploadsDatasetsAndMakesThemAvailableToPipelines() throws Exception {
+        String csv = "id;name\r\n1;Jean\r\n";
+        String json = "[{\"id\":2,\"name\":\"Été\"}]";
+        assertEquals("datasets/April & May.CSV", body(upload("April & May.CSV", csv), 201).path("path").asText());
+        assertEquals("json", body(upload("records.json", json), 201).path("kind").asText());
+        assertEquals(csv, Files.readString(root.resolve("datasets/April & May.CSV")));
+        assertEquals(json, Files.readString(root.resolve("datasets/records.json")));
+
+        var files = body(get("workspace/files"), 200).path("files");
+        assertTrue(files.toString().contains("datasets/April & May.CSV"));
+        assertTrue(files.toString().contains("datasets/records.json"));
+        var program = request("""
+                PIPELINE Upload
+                SOURCE imported FROM CSV "datasets/April & May.CSV" DELIMITER ";" SCHEMA INFER
+                SOURCE documents FROM JSON "datasets/records.json" SCHEMA INFER
+                OUTPUT imported TO CSV "imported.csv"
+                OUTPUT documents TO JSON "documents.json"
+                """);
+        assertTrue(body(post("validate", program), 200).path("valid").asBoolean());
+        assertEquals("DATASET_EXISTS", category(body(upload("records.json", "[]"), 409)));
+        assertEquals(json, Files.readString(root.resolve("datasets/records.json")));
+    }
+
+    @Test void rejectsInvalidDatasetUploadsWithoutPublishingFiles() throws Exception {
+        assertEquals("INVALID_FILENAME", category(body(upload("../escape.csv", "id\n"), 400)));
+        assertEquals("INVALID_FILENAME", category(body(upload("folder\\escape.csv", "id\n"), 400)));
+        assertEquals("INVALID_FILENAME", category(body(upload("C:escape.csv", "id\n"), 400)));
+        assertEquals("WORKSPACE_ACCESS", category(body(upload("NUL.csv", "id\n"), 403)));
+        assertEquals("UNSUPPORTED_DATASET", category(body(upload("pipeline.etl", "PIPELINE Example"), 400)));
+        assertEquals("INVALID_DATASET", category(body(upload("invalid.json", "[{\"id\":1,\"id\":2}]"), 422)));
+        assertEquals("INVALID_DATASET", category(body(upload("nested.json", "[{\"id\":[1]}]"), 422)));
+        assertEquals("INVALID_DATASET", category(body(upload("malformed.json", "[{\"id\":"), 422)));
+        assertEquals(415, send("workspace/datasets?filename=wrong-type.csv", "id\n", "text/plain", null).statusCode());
+        assertEquals("UNTRUSTED_ORIGIN", category(body(send("workspace/datasets?filename=blocked.csv", "id\n",
+                "application/octet-stream", "http://host.invalid"), 403)));
+        assertFalse(Files.exists(root.resolve("escape.csv")));
+        assertFalse(Files.exists(root.resolve("datasets/invalid.json")));
+        assertFalse(Files.exists(root.resolve("datasets/nested.json")));
+        assertFalse(Files.exists(root.resolve("datasets/malformed.json")));
+        assertNoStagingFiles();
+    }
+
+    @Test void appliesASeparateSizeLimitToDatasetUploads() throws Exception {
+        String csv = "id\n" + "1\n".repeat(RequestBoundary.MAX_BODY / 2);
+        assertEquals(201, upload("larger.csv", csv).statusCode());
+        assertEquals(csv.length(), Files.size(root.resolve("datasets/larger.csv")));
+
+        var oversized = new byte[Workspace.MAX_DATASET_BYTES + 1];
+        var target = HttpRequest.newBuilder(api.resolve("workspace/datasets?filename=oversized.csv"))
+                .header("Content-Type", "application/octet-stream");
+        var chunked = target.POST(HttpRequest.BodyPublishers.ofInputStream(() -> new ByteArrayInputStream(oversized))).build();
+        assertEquals("REQUEST_LIMIT", category(body(HTTP.send(chunked, HttpResponse.BodyHandlers.ofString()), 413)));
+        assertFalse(Files.exists(root.resolve("datasets/oversized.csv")));
+        assertNoStagingFiles();
     }
 
     @Test void returnsStructuredValidationErrorsAndRejectsBrowserAndBodyAbuse() throws Exception {
@@ -357,6 +414,10 @@ final class WebApiIT {
     }
     private static HttpResponse<String> post(String path, JsonNode body) throws Exception {
         return send(path, JSON.writeValueAsString(body), "application/json", null);
+    }
+    private static HttpResponse<String> upload(String filename, String contents) throws Exception {
+        return send("workspace/datasets?filename=" + URLEncoder.encode(filename, StandardCharsets.UTF_8), contents,
+                "application/octet-stream", "http://localhost:4200");
     }
     private static HttpResponse<String> send(String path, String json, String type, String origin) throws Exception {
         var builder = HttpRequest.newBuilder(api.resolve(path)).timeout(Duration.ofSeconds(150)).header("Content-Type", type);

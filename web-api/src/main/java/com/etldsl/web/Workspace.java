@@ -1,10 +1,13 @@
 package com.etldsl.web;
 
+import com.etldsl.backend.JsonInput;
 import com.etldsl.backend.SourceFiles;
 import com.etldsl.diagnostics.Position;
 import com.etldsl.ir.Plan;
 import com.etldsl.semantic.EtlCompiler.BoundEndpoint;
 import java.io.IOException;
+import java.io.InputStream;
+import java.nio.file.FileAlreadyExistsException;
 import java.nio.file.Files;
 import java.nio.file.InvalidPathException;
 import java.nio.file.LinkOption;
@@ -20,6 +23,8 @@ import org.springframework.stereotype.Component;
 
 @Component
 final class Workspace {
+    static final int MAX_DATASET_BYTES = 10 * 1024 * 1024;
+    static final String DATASET_UPLOAD_PATH = "/workspace/datasets";
     private static final int LIST_LIMIT = 500;
     private static final int LIST_DEPTH = 8;
     private final Path root;
@@ -35,6 +40,71 @@ final class Workspace {
     record Listing(List<FileEntry> files, boolean truncated) {}
 
     Path root() { return root; }
+
+    FileEntry uploadDataset(String filename, InputStream input) throws IOException {
+        if (filename.isBlank() || filename.length() > 150 || !filename.equals(filename.strip())
+                || filename.chars().anyMatch(c -> "/\\:<>|\"?*".indexOf(c) >= 0 || Character.isISOControl(c))) {
+            throw new ApiFailure(400, "INVALID_FILENAME", "Use a simple filename of up to 150 characters without path separators.");
+        }
+        safeName(filename, null);
+        var target = root.resolve("datasets").resolve(filename);
+        var kind = extension(target);
+        if (!(kind.equals("csv") || kind.equals("json"))) {
+            throw new ApiFailure(400, "UNSUPPORTED_DATASET", "Choose a .csv or .json file.");
+        }
+
+        var directory = resolve(root, "datasets", null);
+        check(directory, true, false, null);
+        Files.createDirectories(directory);
+        check(directory, true, true, null);
+        requireNewDataset(target);
+        var staged = Files.createTempFile(directory, ".etl-upload-", ".tmp");
+        try {
+            try (var output = Files.newOutputStream(staged)) {
+                var buffer = new byte[8192];
+                int size = 0;
+                int read;
+                while ((read = input.read(buffer)) != -1) {
+                    size += read;
+                    if (size > MAX_DATASET_BYTES) throw datasetSizeLimit();
+                    output.write(buffer, 0, read);
+                }
+            }
+            if (kind.equals("json")) {
+                try {
+                    JsonInput.validateStructure(staged);
+                } catch (IOException invalid) {
+                    throw new ApiFailure(422, "INVALID_DATASET", "Use valid JSON with an array of flat objects and unique property names.");
+                }
+            }
+            publishDataset(staged, target);
+            return new FileEntry(relative(target), kind);
+        } finally {
+            Files.deleteIfExists(staged);
+        }
+    }
+
+    private synchronized void publishDataset(Path staged, Path target) throws IOException {
+        check(target.getParent(), true, true, null);
+        requireNewDataset(target);
+        try {
+            Files.move(staged, target);
+        } catch (FileAlreadyExistsException conflict) {
+            throw datasetConflict();
+        }
+    }
+
+    private void requireNewDataset(Path target) {
+        if (Files.exists(target, LinkOption.NOFOLLOW_LINKS)) throw datasetConflict();
+    }
+
+    private static ApiFailure datasetConflict() {
+        return new ApiFailure(409, "DATASET_EXISTS", "A dataset with this filename already exists. Rename your file and try again.");
+    }
+
+    static ApiFailure datasetSizeLimit() {
+        return new ApiFailure(413, "REQUEST_LIMIT", "Dataset files can be up to 10 MiB.");
+    }
 
     Path base(String location) {
         var path = resolve(root, location == null ? "." : location, null);

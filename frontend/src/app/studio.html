@@ -27,19 +27,44 @@
         <button class="icon subtle" title="Refresh workspace" aria-label="Refresh workspace" [disabled]="!!state.busy()" (click)="connect()"><studio-icon name="refresh"/></button>
       </div></div>
       <label class="search"><studio-icon name="search"/><input placeholder="Find a workspace file" aria-label="Find a workspace file" [ngModel]="search()" (ngModelChange)="search.set($event)"></label>
+      <input #datasetInput type="file" accept=".csv,.json" multiple hidden (change)="uploadDatasets(datasetInput)">
       <div class="file-list">
         @if (state.connection() === 'offline') { <p class="side-empty">Connect to the local API to browse files.</p> }
         @else {
+          <ng-template #fileRows let-files>
+            @for (file of files; track file.path) {
+              <button class="file-row" [class.active]="file.path === state.document().path" [title]="file.path" [attr.aria-label]="file.path"
+                [disabled]="!!state.busy()" (click)="file.kind === 'etl' ? openFile(file) : startSource(file)">
+                <studio-icon [name]="file.kind === 'etl' ? 'file' : 'table'"/><span>{{ fileName(file.path) }}</span><small>{{ file.kind.toUpperCase() }}</small>
+              </button>
+            }
+          </ng-template>
           @for (group of fileGroups(); track group.directory) {
-            <details open>
-              <summary><studio-icon name="chevron"/><studio-icon name="folder"/><span>{{ group.directory }}</span></summary>
-              @for (file of group.files; track file.path) {
-                <button class="file-row" [class.active]="file.path === state.document().path" [title]="file.path" [attr.aria-label]="file.path"
-                  [disabled]="!!state.busy()" (click)="file.kind === 'etl' ? openFile(file) : startSource(file)">
-                  <studio-icon [name]="file.kind === 'etl' ? 'file' : 'table'"/><span>{{ fileName(file.path) }}</span><small>{{ file.kind.toUpperCase() }}</small>
-                </button>
-              }
-            </details>
+            @if (group.directory === 'datasets' && section() !== 'Examples') {
+              <section class="dataset-group" aria-labelledby="dataset-heading">
+                <div class="dataset-heading">
+                  <h3 id="dataset-heading"><studio-icon name="folder"/> Datasets</h3>
+                  <button type="button" class="tiny" (click)="datasetInput.click()" [disabled]="!!state.busy() || state.connection() !== 'online'">
+                    <studio-icon name="plus"/> Add Dataset
+                  </button>
+                </div>
+                <div aria-live="polite">
+                  @for (message of state.uploadMessages(); track $index) {
+                    <p class="upload-message" [class.upload-error]="message.error">{{ message.text }}</p>
+                  }
+                </div>
+                @if (group.files.length) {
+                  <ng-container *ngTemplateOutlet="fileRows; context: { $implicit: group.files }"/>
+                } @else {
+                  <p class="side-empty">{{ search().trim() ? 'No matching datasets.' : 'No datasets in this folder.' }}</p>
+                }
+              </section>
+            } @else {
+              <details open>
+                <summary><studio-icon name="chevron"/><studio-icon name="folder"/><span>{{ group.directory }}</span></summary>
+                <ng-container *ngTemplateOutlet="fileRows; context: { $implicit: group.files }"/>
+              </details>
+            }
           } @empty { <p class="side-empty">{{ state.connection() === 'checking' ? 'Reading the workspace…' : 'No matching workspace files.' }}</p> }
           @if (state.listing().truncated) { <p class="side-empty">The server limited this listing.</p> }
         }

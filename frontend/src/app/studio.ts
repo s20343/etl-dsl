@@ -64,6 +64,7 @@ export class Studio {
     const listing = this.section() === 'Examples' ? this.state.examples() : this.state.listing();
     const filter = this.search().trim().toLowerCase();
     const groups = new Map<string, WorkspaceFile[]>();
+    if (this.section() !== 'Examples') groups.set('datasets', []);
     for (const file of listing.files) {
       if (this.section() === 'Data sources' && file.kind === 'etl' || !file.path.toLowerCase().includes(filter)) continue;
       const directory = file.path.includes('/') ? file.path.slice(0, file.path.lastIndexOf('/')) : 'Workspace root';
@@ -93,6 +94,11 @@ export class Studio {
   }
 
   connect() { void this.state.connect(true); }
+  async uploadDatasets(input: HTMLInputElement) {
+    const files = Array.from(input.files ?? []);
+    input.value = '';
+    if (await this.state.uploadDatasets(files)) this.search.set('');
+  }
   switchBackend(value: string) { this.state.setBackend(value ? value as BackendId : undefined); }
   limitChanged(value: string) { this.state.limit.set(value === '' ? 0 : Number(value)); }
   fileName(path: string) { return path.split('/').at(-1) || path; }

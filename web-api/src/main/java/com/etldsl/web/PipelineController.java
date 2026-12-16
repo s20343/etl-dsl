@@ -1,9 +1,11 @@
 package com.etldsl.web;
 
+import jakarta.servlet.http.HttpServletRequest;
 import jakarta.validation.Valid;
 import java.io.IOException;
 import java.util.List;
 import java.util.Map;
+import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.*;
@@ -28,6 +30,13 @@ final class PipelineController {
     @GetMapping("/backends") List<EngineRuntimes.Capabilities> backends() { return engines.capabilities(); }
     @GetMapping("/workspace/files") Workspace.Listing files() throws IOException { return listing(false); }
     @GetMapping("/examples") Workspace.Listing examples() throws IOException { return listing(true); }
+
+    @PostMapping(path = Workspace.DATASET_UPLOAD_PATH, consumes = MediaType.APPLICATION_OCTET_STREAM_VALUE)
+    @ResponseStatus(HttpStatus.CREATED)
+    Workspace.FileEntry uploadDataset(@RequestParam("filename") String filename, HttpServletRequest request) throws IOException {
+        var file = workspace.uploadDataset(filename, request.getInputStream());
+        return new Workspace.FileEntry(database.redactor().redactValues(file.path()), file.kind());
+    }
 
     @GetMapping("/examples/source") Workspace.Example example(@RequestParam("path") String path) throws IOException {
         var example = workspace.example(path);

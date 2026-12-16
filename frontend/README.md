@@ -32,6 +32,12 @@ npm run serve:dist
 
 The production server also defaults to port 4200. Set `ETL_STUDIO_API` to another loopback HTTP origin if needed. If you set `ETL_STUDIO_PORT`, add that exact origin to the backend's `ETL_WEB_ORIGINS` setting. Both servers are intended for trusted local use.
 
+## Upload datasets
+
+In the **Workspace** explorer, go to **Datasets** and click **+ Add Dataset**. Choose one or more local `.csv` or `.json` files, up to 10 MiB each. ETL Studio reports the result for each file and refreshes the explorer. Files are saved under `datasets/` in the configured workspace. If a filename is already in use, rename the local file and try again.
+
+Click an uploaded file to open its source configuration, or choose **Add source** and select it from the workspace file list for its connector. JSON uses the existing flat array-of-objects format. Configure the delimiter, encoding, and schema for CSV in **Add source** as needed. For PostgreSQL, select the PostgreSQL connector and configure a database connection in **Add source**.
+
 ## Verify the workspace
 
 1. Open `examples/revenue.etl` from the explorer. Use **Validate** or **Ctrl+Enter** to check the source and refresh the graph and schema.

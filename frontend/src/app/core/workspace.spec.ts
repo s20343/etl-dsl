@@ -24,11 +24,26 @@ describe('REST requests', () => {
     expect((await preview).rows[0][0]).toBe('9007199254740993');
     http.verify();
   });
+
+  it('sends the original file bytes with the filename as an encoded parameter', async () => {
+    TestBed.configureTestingModule({ providers: [provideHttpClient(), provideHttpClientTesting()] });
+    const api = TestBed.inject(StudioApi);
+    const http = TestBed.inject(HttpTestingController);
+    const file = new File(['id\n7\n'], 'orders & refunds.csv', { type: 'text/csv' });
+    const upload = api.uploadDataset(file);
+    const post = http.expectOne({ method: 'POST', url: '/api/workspace/datasets?filename=orders%20%26%20refunds.csv' });
+    expect(post.request.body).toBe(file);
+    expect(post.request.headers.get('Content-Type')).toBe('application/octet-stream');
+    post.flush({ path: 'datasets/orders & refunds.csv', kind: 'csv' });
+    expect((await upload).kind).toBe('csv');
+    http.verify();
+  });
 });
 
 describe('workspace state', () => {
   function setUp() {
     const api = { graph: vi.fn().mockResolvedValue(graph), execute: vi.fn(), files: vi.fn().mockResolvedValue({ files: [], truncated: false }),
+      uploadDataset: vi.fn(),
       validate: vi.fn(), example: vi.fn().mockResolvedValue({ path: 'examples/report.etl', baseDirectory: 'examples', source }) };
     TestBed.configureTestingModule({ providers: [{ provide: StudioApi, useValue: api }] });
     const state = TestBed.inject(Workspace);
@@ -38,6 +53,25 @@ describe('workspace state', () => {
     state.replace('examples/report.etl', 'examples', source);
     return { state, api };
   }
+
+  it('refreshes the shared file listing and reports individual upload failures', async () => {
+    const { state, api } = setUp();
+    const uploaded = { path: 'datasets/new.json', kind: 'json' };
+    api.uploadDataset.mockResolvedValueOnce(uploaded).mockRejectedValueOnce(new HttpErrorResponse({
+      status: 409, error: { diagnostics: [{ category: 'DATASET_EXISTS', message: 'A dataset with this filename already exists.' }] },
+    }));
+    const existing = { path: 'datasets/old.csv', kind: 'csv' };
+    api.files.mockResolvedValue({ files: [existing], truncated: true });
+
+    expect(await state.uploadDatasets([new File(['[]'], 'new.json'), new File(['id\n'], 'old.csv')])).toBe(true);
+    expect(api.files).toHaveBeenCalledOnce();
+    expect(state.listing().files).toEqual([uploaded, existing]);
+    expect(state.uploadMessages()).toEqual([
+      { error: false, text: 'Uploaded new.json.' },
+      { error: true, text: 'old.csv: A dataset with this filename already exists.' },
+    ]);
+    expect(state.busy()).toBeNull();
+  });
 
   it('preserves the base directory and distinguishes defaults, empty strings and null', async () => {
     const { state, api } = setUp();

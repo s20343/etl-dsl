@@ -75,6 +75,20 @@ final class RequestBoundary extends OncePerRequestFilter {
             chain.doFilter(request, response);
             return;
         }
+        if (request.getRequestURI().equals(request.getContextPath() + "/api" + Workspace.DATASET_UPLOAD_PATH)) {
+            if (request.getHeader("Content-Encoding") != null
+                    || !MediaType.APPLICATION_OCTET_STREAM_VALUE.equalsIgnoreCase(request.getContentType())) {
+                reject(response, 415, "INVALID_REQUEST", "Send the original file as an uncompressed upload.");
+                return;
+            }
+            if (request.getContentLengthLong() > Workspace.MAX_DATASET_BYTES) {
+                var limit = Workspace.datasetSizeLimit();
+                reject(response, limit.status, limit.category, limit.getMessage());
+                return;
+            }
+            chain.doFilter(request, response);
+            return;
+        }
         if (!isJson(request)) {
             reject(response, 415, "INVALID_REQUEST", "Send an uncompressed UTF-8 application/json body.");
             return;

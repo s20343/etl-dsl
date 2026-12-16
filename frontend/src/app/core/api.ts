@@ -32,6 +32,11 @@ export class StudioApi {
   health() { return firstValueFrom(this.http.get<{ status: string }>('/api/health')); }
   backends() { return firstValueFrom(this.http.get<Backend[]>('/api/backends')); }
   files() { return firstValueFrom(this.http.get<Listing>('/api/workspace/files')); }
+  uploadDataset(file: File) {
+    return firstValueFrom(this.http.post<WorkspaceFile>('/api/workspace/datasets', file, {
+      params: { filename: file.name }, headers: { 'Content-Type': 'application/octet-stream' },
+    }));
+  }
   examples() { return firstValueFrom(this.http.get<Listing>('/api/examples')); }
   example(path: string) { return firstValueFrom(this.http.get<Example>('/api/examples/source', { params: { path } })); }
   validate(request: PipelineRequest) { return this.post<Validation>('validate', request); }

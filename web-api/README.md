@@ -22,6 +22,7 @@ The command uses the Maven build directories under the checkout. The CLI ZIP rem
 | `GET /api/health` | `{"status":"UP"}` |
 | `GET /api/backends` | Array of `{id, available, validate, preview, execute, nativeExport}` for `hop` and `spark`. `nativeExport` describes the backend's capability through the CLI. |
 | `GET /api/workspace/files` | `{files:[{path,kind}],truncated}` with workspace-relative `csv`, `json`, and `etl` entries. |
+| `POST /api/workspace/datasets?filename=orders.csv` | Upload one dataset and return HTTP 201 with `{path,kind}`. |
 | `GET /api/examples` | The same listing shape limited to `etl` files. |
 | `GET /api/examples/source?path=examples/revenue.etl` | `{path,baseDirectory,source}` ready to use as a basis for a pipeline request. |
 | `POST /api/validate` | `{valid,pipeline,backend,compatible,diagnostics}`. Compiler failures use the same shape with `valid:false`. |
@@ -32,7 +33,7 @@ The command uses the Maven build directories under the checkout. The CLI ZIP rem
 
 ## Requests and exact values
 
-Send UTF-8 `application/json` to POST endpoints. Every pipeline request includes `source` with the DSL text. The optional `baseDirectory` defaults to the workspace root. File locations inside the DSL resolve from that directory. The optional `parameters` object accepts a JSON string or `null` for each declared parameter. Strings are converted using the declared DSL type. An omitted key uses the DSL default or requires a value. An explicit `null` sets a typed NULL. This applies to endpoint parameters as well as scalar values.
+Send UTF-8 `application/json` to pipeline POST endpoints. Every pipeline request includes `source` with the DSL text. The optional `baseDirectory` defaults to the workspace root. File locations inside the DSL resolve from that directory. The optional `parameters` object accepts a JSON string or `null` for each declared parameter. Strings are converted using the declared DSL type. An omitted key uses the DSL default or requires a value. An explicit `null` sets a typed NULL. This applies to endpoint parameters as well as scalar values.
 
 ```json
 {
@@ -92,14 +93,16 @@ Failures carry `diagnostics` with a category, message, optional suggestion, one-
 | 400, 413, 415 | Invalid JSON, unsupported fields, invalid arguments, oversized body or unsupported media type. |
 | 403 | Workspace access, an unapproved database variable, or an untrusted browser origin or host. |
 | 404, 405, 406 | Unknown dataset or route, unsupported HTTP method or unsupported response media type. |
-| 409 | Another pipeline request holds the execution gate. |
+| 409 | Another pipeline request holds the execution gate, or the upload filename already exists. |
 | 422 | DSL compilation or compatibility error, source or conversion failure, validation or threshold failure, or destination error. |
 | 503 | Backend runtime unavailable or PostgreSQL connection configuration or authentication failure. |
 | 500 | Unexpected internal error. Responses omit technical stack traces. |
 
 ## Workspace and database configuration
 
-Use a workspace dedicated to trusted demonstration inputs. The listing scans up to eight directory levels and returns at most 500 entries. Examples expose DSL text only for permitted `.etl` files. File sources and destinations use the extension for their connector. Path checks run after parameter binding and before inference for every declared endpoint. They check base directories, wildcard matches, directory inputs, existing file targets and parent paths. Symbolic links and junctions are rejected. The compiler and backend retain their source and destination collision checks. There are no upload or deletion routes. The checks are a local application boundary. Keep operating-system permissions in effect and keep other processes from replacing workspace paths during a run.
+Use a workspace dedicated to trusted inputs. The listing scans up to eight directory levels and returns at most 500 entries. Examples expose DSL text only for permitted `.etl` files. File sources and destinations use the extension for their connector. Path checks run after parameter binding and before inference for every declared endpoint. They check base directories, wildcard matches, directory inputs, existing file targets and parent paths. Symbolic links and junctions are rejected. The compiler and backend retain their source and destination collision checks. The checks are a local application boundary. Keep operating-system permissions in effect and keep other processes from replacing workspace paths during a run.
+
+For uploads, URL-encode the filename query parameter and send the original file bytes as `application/octet-stream`. The API accepts a single filename up to 150 characters with a `.csv` or `.json` extension, case-insensitively. Each upload is limited to 10 MiB and stored under the workspace's `datasets/` directory. Existing files are preserved. JSON uploads must contain a flat array of objects with scalar or null values and unique property names within each object. CSV uploads retain their original bytes. The CSV connector checks the records using the delimiter, encoding, header, and schema options supplied in the pipeline.
 
 Credentials come from the server process environment. The default names are `ETL_PG_HOST`, `ETL_PG_PORT`, `ETL_PG_DATABASE`, `ETL_PG_USER`, and `ETL_PG_PASSWORD`. Named connections may use these same names or a role-qualified allowlist provided by the server operator. For example:
 
@@ -109,7 +112,7 @@ $env:ETL_WEB_DATABASE_VARIABLES = 'HOST=REPORT_DB_HOST,PORT=REPORT_DB_PORT,DATAB
 
 Set the corresponding environment values before starting the server. An allowlist entry can serve its configured role only. HTTP bodies accept DSL references to these names and contain no database configuration fields. The API filters configured passwords from diagnostics and console output. Read-only query sources use the existing PostgreSQL restrictions and transaction handling. Use a PostgreSQL role with permissions appropriate for the pipelines you intend to run.
 
-The service binds to loopback by default and checks the incoming Host header for loopback names. Cross-origin browser requests are allowed from `http://localhost:4200` and `http://127.0.0.1:4200` by default. Override with a comma-separated set of explicit loopback origins through `ETL_WEB_ORIGINS`. POST operations require JSON, and CORS uses explicit origins without credential sharing. Run the application for a trusted local user. [OWASP browser request guidance](https://cheatsheetseries.owasp.org/cheatsheets/Cross-Site_Request_Forgery_Prevention_Cheat_Sheet.html)
+The service binds to loopback by default and checks the incoming Host header for loopback names. Cross-origin browser requests are allowed from `http://localhost:4200` and `http://127.0.0.1:4200` by default. Override with a comma-separated set of explicit loopback origins through `ETL_WEB_ORIGINS`. Pipeline POST operations require JSON, and the dataset upload route requires uncompressed binary requests. CORS uses explicit origins without credential sharing. Run the application for a trusted local user. [OWASP browser request guidance](https://cheatsheetseries.owasp.org/cheatsheets/Cross-Site_Request_Forgery_Prevention_Cheat_Sheet.html)
 
 ## Manual check
 

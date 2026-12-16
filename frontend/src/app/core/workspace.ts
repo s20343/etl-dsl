@@ -1,7 +1,7 @@
 import { HttpErrorResponse } from '@angular/common/http';
 import { computed, inject, Injectable, signal } from '@angular/core';
 import { Backend, BackendId, Diagnostic, diagnosticsOf, Execution, Graph, Listing, Parameters,
-  PipelineRequest, Preview, Schema, StudioApi } from './api';
+  PipelineRequest, Preview, Schema, StudioApi, WorkspaceFile } from './api';
 import { declarations } from './dsl';
 
 export type Inspection = 'Preview' | 'Schema' | 'Diagnostics' | 'Execution' | 'Quality';
@@ -16,6 +16,7 @@ export class Workspace {
   readonly connection = signal<'checking' | 'online' | 'offline'>('checking');
   readonly backends = signal<Backend[]>([]);
   readonly listing = signal<Listing>({ files: [], truncated: false });
+  readonly uploadMessages = signal<{ text: string; error: boolean }[]>([]);
   readonly examples = signal<Listing>({ files: [], truncated: false });
   readonly document = signal<Document>({ path: '', base: '.', source: '', original: '' });
   readonly dirty = computed(() => this.document().source !== this.document().original);
@@ -40,6 +41,41 @@ export class Workspace {
   readonly currentDatasets = computed(() => this.schema()?.revision === this.revision()
     ? this.schema()?.value.datasets ?? [] : []);
   readonly availableBackend = computed(() => this.backends().find(backend => backend.id === this.backend() && backend.available));
+
+  async uploadDatasets(files: readonly File[]) {
+    if (!files.length || this.busy() || this.connection() !== 'online') return false;
+    this.busy.set('Uploading datasets');
+    this.uploadMessages.set([]);
+    const uploaded: WorkspaceFile[] = [];
+    try {
+      for (const file of files) {
+        try {
+          uploaded.push(await this.api.uploadDataset(file));
+          this.uploadMessages.update(messages => [...messages, { text: `Uploaded ${file.name}.`, error: false }]);
+        } catch (error) {
+          const reason = diagnosticsOf(error)[0].message;
+          this.uploadMessages.update(messages => [...messages, { text: `${file.name}: ${reason}`, error: true }]);
+        }
+      }
+      if (uploaded.length) {
+        let listing = this.listing();
+        try {
+          listing = await this.api.files();
+        } catch {
+          this.uploadMessages.update(messages => [...messages, {
+            text: 'Uploaded files are available. Refresh the workspace to see other changes.', error: true,
+          }]);
+        }
+        const filesByPath = new Map(listing.files.map(file => [file.path, file]));
+        for (const file of uploaded) filesByPath.set(file.path, file);
+        const files = [...filesByPath.values()].sort((a, b) => a.path.localeCompare(b.path));
+        this.listing.set({ ...listing, files });
+      }
+      return uploaded.length > 0;
+    } finally {
+      this.busy.set(null);
+    }
+  }
 
   async connect(initial = false) {
     if (this.busy() || this.confirmation()) return;

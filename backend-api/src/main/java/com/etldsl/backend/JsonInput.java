@@ -21,6 +21,15 @@ public final class JsonInput implements Iterator<Object[]>, AutoCloseable {
         this.failOnConversion = failOnConversion;
     }
 
+    /** Checks the connector's JSON format without inferring a schema or converting values. */
+    public static void validateStructure(Path path) throws IOException {
+        try (var records = new JsonRecords(path)) {
+            while (records.next() != null) {
+                // Reading each record checks its structure.
+            }
+        }
+    }
+
     @Override public boolean hasNext() {
         if (pending != null) return true;
         try {

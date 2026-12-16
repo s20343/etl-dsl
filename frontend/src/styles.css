@@ -67,6 +67,13 @@ small,.quiet { color:var(--muted) }
 .file-row studio-icon { color:#9aaaff; --icon:14px }
 .file-row small { margin-left:auto; font-size:9px; letter-spacing:.25px; color:#92a1bb }
 .side-empty { color:var(--muted); font-size:12px; padding:8px 4px }
+.dataset-group { margin:2px 0 7px; padding-bottom:5px; border-bottom:1px solid var(--line-soft) }
+.dataset-heading,.dataset-heading h3 { display:flex; align-items:center; gap:5px }
+.dataset-heading { justify-content:space-between; flex-wrap:wrap; padding:3px 1px }
+.dataset-heading h3 { font-size:12px; font-weight:600; color:#c5d0e0; margin:0 }
+.dataset-heading h3 studio-icon { --icon:14px }
+.upload-message { margin:4px 1px; color:#92edce; font-size:12px; overflow-wrap:anywhere }
+.upload-message.upload-error { color:#ffadba }
 .explorer-footer { display:flex; align-items:center; gap:7px; border-top:1px solid var(--line-soft); padding:9px 12px; color:var(--muted); font-size:11px }
 main { min-height:0; min-width:0; display:grid; grid-template-rows:49px minmax(0,1fr); background:#101620 }
 .toolbar { min-width:0; display:flex; gap:12px; align-items:center; justify-content:space-between; padding:0 13px; border-bottom:1px solid var(--line-soft) }
