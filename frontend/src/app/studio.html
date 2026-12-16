@@ -1,0 +1,332 @@
+<header class="app-bar">
+  <div class="brand"><span class="brand-icon"><studio-icon name="layers"/></span><strong>ETL Studio</strong><span class="brand-divider"></span><span class="brand-context">Pipeline workspace</span></div>
+  <div class="app-actions">
+    <button class="api-state" (click)="connect()" [disabled]="!!state.busy()" title="Check API connectivity">
+      <i class="dot" [class.online]="state.connection() === 'online'" [class.offline]="state.connection() === 'offline'"></i>
+      API {{ state.connection() === 'online' ? 'connected' : state.connection() === 'offline' ? 'offline' : 'connecting' }}
+    </button>
+    <button class="icon subtle" aria-label="Settings" title="Settings" (click)="openDialog('settings')"><studio-icon name="settings"/></button>
+    <button class="icon subtle" aria-label="Documentation" title="Documentation" (click)="openDialog('help')"><studio-icon name="help"/></button>
+  </div>
+</header>
+
+<div class="workspace-shell" [class.sidebar-closed]="!sidebar()">
+  <nav class="rail" aria-label="Workspace sections">
+    @for (item of sections; track item.name) {
+      <button class="icon" [class.selected]="section() === item.name && sidebar()" [attr.aria-label]="item.name" [title]="item.name"
+        (click)="section.set(item.name); sidebar.set(true); search.set('')"><studio-icon [name]="item.icon"/></button>
+    }
+    <div class="rail-spacer"></div>
+    <button class="icon" title="Toggle explorer" aria-label="Toggle explorer" [attr.aria-expanded]="sidebar()" (click)="sidebar.set(!sidebar())"><studio-icon name="sidebar"/></button>
+  </nav>
+
+  @if (sidebar()) {
+    <aside class="explorer">
+      <div class="explorer-title"><h2>{{ section() }}</h2><div class="inline">
+        <button class="icon subtle" title="New pipeline" aria-label="New pipeline" [disabled]="!!state.busy()" (click)="newPipeline()"><studio-icon name="plus"/></button>
+        <button class="icon subtle" title="Refresh workspace" aria-label="Refresh workspace" [disabled]="!!state.busy()" (click)="connect()"><studio-icon name="refresh"/></button>
+      </div></div>
+      <label class="search"><studio-icon name="search"/><input placeholder="Find a workspace file" aria-label="Find a workspace file" [ngModel]="search()" (ngModelChange)="search.set($event)"></label>
+      <div class="file-list">
+        @if (state.connection() === 'offline') { <p class="side-empty">Connect to the local API to browse files.</p> }
+        @else {
+          @for (group of fileGroups(); track group.directory) {
+            <details open>
+              <summary><studio-icon name="chevron"/><studio-icon name="folder"/><span>{{ group.directory }}</span></summary>
+              @for (file of group.files; track file.path) {
+                <button class="file-row" [class.active]="file.path === state.document().path" [title]="file.path" [attr.aria-label]="file.path"
+                  [disabled]="!!state.busy()" (click)="file.kind === 'etl' ? openFile(file) : startSource(file)">
+                  <studio-icon [name]="file.kind === 'etl' ? 'file' : 'table'"/><span>{{ fileName(file.path) }}</span><small>{{ file.kind.toUpperCase() }}</small>
+                </button>
+              }
+            </details>
+          } @empty { <p class="side-empty">{{ state.connection() === 'checking' ? 'Reading the workspace…' : 'No matching workspace files.' }}</p> }
+          @if (state.listing().truncated) { <p class="side-empty">The server limited this listing.</p> }
+        }
+      </div>
+      <div class="explorer-footer"><studio-icon name="folder"/><span title="Current base directory">{{ state.document().base === '.' ? 'Workspace root' : state.document().base }}</span></div>
+    </aside>
+  }
+
+  <main>
+    <div class="toolbar">
+      <div class="pipeline-title"><studio-icon name="file"/><span>{{ state.structure().pipeline || filename() }}</span>@if(state.dirty()) { <i class="dot dirty" title="Unsaved edits" aria-label="Unsaved edits"></i> }</div>
+      <div class="tools">
+        <label class="backend-select"><studio-icon name="bolt"/><select aria-label="Execution backend" [ngModel]="state.backend() || ''" (ngModelChange)="switchBackend($event)" [disabled]="!!state.busy()">
+          @if (!state.backend()) { <option value="">Select backend</option> }
+          @for (backend of state.backends(); track backend.id) { <option [value]="backend.id" [disabled]="!backend.available">{{ backendName(backend.id) }}{{ !backend.available ? ' unavailable' : '' }}</option> }
+        </select></label>
+        <button [disabled]="!ready()" (click)="inspector.set(true); state.validate()" title="Validate DSL (Ctrl+Enter)"><studio-icon name="check"/> Validate</button>
+        <button [disabled]="!ready() || !state.availableBackend()?.preview" (click)="preview()"><studio-icon name="table"/> Preview</button>
+        <button class="primary" [disabled]="!ready() || !state.availableBackend()?.execute" (click)="state.prepareRun()"><studio-icon name="play"/> Run pipeline</button>
+      </div>
+    </div>
+
+    <div class="workbench" [class.inspector-closed]="!inspector()" [style.--inspection]="inspectorHeight() + '%'">
+      <div class="upper" [class.single]="layout() !== 'both'" [style.--editor]="editorWidth() + '%'">
+        <section class="pane editor-pane" [hidden]="layout() === 'graph'">
+          <div class="pane-header"><div class="pane-name"><studio-icon name="code"/><strong>DSL editor</strong><span class="quiet file-caption">{{ filename() }}</span></div>
+            <div class="inline pane-actions">
+              <button class="icon subtle" title="Copy DSL" aria-label="Copy DSL" [disabled]="!state.document().source" (click)="copy(state.document().source)"><studio-icon name="copy"/></button>
+              <button class="icon subtle" title="Download .etl" aria-label="Download .etl" [disabled]="!state.document().source" (click)="download()"><studio-icon name="download"/></button>
+              <button class="icon subtle" title="Toggle editor focus" aria-label="Toggle editor focus" (click)="layout.set(layout() === 'editor' ? 'both' : 'editor')"><studio-icon name="maximize"/></button>
+            </div>
+          </div>
+          <div class="editor-body"><studio-editor [source]="state.document().source" [documentId]="state.document().path + epoch()" [markers]="state.diagnostics()"
+            [columns]="columns()" [wrap]="wrap()" (change)="state.edit($event)" (validate)="state.validate()" (cursor)="cursor.set($event)"/></div>
+          <div class="pane-footer">
+            <button class="tiny subtle" (click)="startSource()" [disabled]="!state.structure().pipeline || !!state.busy()"><studio-icon name="plus"/> Add source</button>
+            <button class="tiny subtle" (click)="openDialog('parameters')" [disabled]="!!state.busy()"><studio-icon name="sliders"/> Parameters <span class="counter">{{ state.structure().parameters.length }}</span></button>
+          </div>
+        </section>
+        @if(layout() === 'both') { <div class="split vertical" role="separator" aria-label="Resize editor and graph" aria-orientation="vertical" tabindex="0"
+          [attr.aria-valuenow]="editorWidth()" (pointerdown)="resize($event, 'horizontal')" (keydown)="resizeKey($event, 'horizontal')"></div> }
+        <section class="pane graph-pane" [hidden]="layout() === 'editor'">
+          <div class="pane-header"><div class="pane-name"><studio-icon name="graph"/><strong>Pipeline graph</strong></div>
+            <div class="inline pane-actions">
+              <button class="icon subtle" title="Compile graph" aria-label="Compile graph" [disabled]="!ready()" (click)="state.inspectGraph()"><studio-icon name="refresh"/></button>
+              <button class="icon subtle" title="Zoom out" aria-label="Zoom out" [disabled]="!state.graph()" (click)="graph?.zoom(0.78)"><studio-icon name="minus"/></button>
+              <button class="icon subtle" title="Zoom in" aria-label="Zoom in" [disabled]="!state.graph()" (click)="graph?.zoom(1.28)"><studio-icon name="plus"/></button>
+              <button class="icon subtle" title="Fit graph" aria-label="Fit graph" [disabled]="!state.graph()" (click)="graph?.fit()"><studio-icon name="target"/></button>
+              <button class="icon subtle" title="Reset graph layout" aria-label="Reset graph layout" [disabled]="!state.graph()" (click)="graph?.reset()"><studio-icon name="reset"/></button>
+              <button class="icon subtle" title="Toggle graph focus" aria-label="Toggle graph focus" (click)="layout.set(layout() === 'graph' ? 'both' : 'graph')"><studio-icon name="maximize"/></button>
+            </div>
+          </div>
+          <div class="graph-body">
+            <studio-graph [graph]="state.graph()?.value" (nodeSelected)="state.selectNode($event)"/>
+            @if (!state.graph()) { <div class="graph-empty"><studio-icon name="graph"/><strong>{{ state.busy() || 'No compiled graph' }}</strong><span>Validate or compile the pipeline to inspect its data flow.</span></div> }
+            @else if (!compiled()) { <span class="graph-stale">Outdated graph · compile to refresh</span> }
+          </div>
+          @if (node(); as selected) {
+            <div class="node-details">
+              <div><strong>{{ selected.label }}</strong><span>{{ selected.operation }} · {{ selected.columns.length }} columns</span></div>
+              @if (currentDataset()?.name === selected.label) {
+                <button class="tiny" (click)="openNodeSchema()">Schema</button><button class="tiny" (click)="preview()" [disabled]="!ready()">Preview</button>
+              }
+              @if (state.structure().datasets.has(selected.label)) { <button class="tiny" (click)="locateNode()">Go to DSL</button> }
+              <button class="icon subtle" aria-label="Close node details" (click)="state.selectedNode.set(undefined)"><studio-icon name="close"/></button>
+            </div>
+          }
+          <div class="pane-footer legend"><span><i class="source-color"></i>Source</span><span><i class="transform-color"></i>Transform</span><span><i class="quality-color"></i>Quality</span><span><i class="reject-color"></i>Rejected</span><span><i class="output-color"></i>Output</span></div>
+        </section>
+      </div>
+
+      @if (inspector()) { <div class="split horizontal" role="separator" aria-label="Resize inspection panel" aria-orientation="horizontal"
+        tabindex="0" [attr.aria-valuenow]="inspectorHeight()" (pointerdown)="resize($event, 'vertical')" (keydown)="resizeKey($event, 'vertical')"></div> }
+      <section class="pane inspection">
+        <div class="inspection-tabs">
+          <nav aria-label="Inspection views">
+            @for (item of tabs; track item.name) {
+              <button [class.current]="state.tab() === item.name && inspector()" [attr.aria-current]="state.tab() === item.name && inspector() ? 'page' : null"
+                (click)="showInspector(item.name)"><studio-icon [name]="item.icon"/>{{ item.name }}
+                @if (item.name === 'Diagnostics' && state.diagnostics().length) { <span class="error-count">{{ state.diagnostics().length }}</span> }
+              </button>
+            }
+          </nav>
+          <button class="icon subtle" aria-label="Toggle inspection panel" title="Toggle inspection panel" [attr.aria-expanded]="inspector()" (click)="inspector.set(!inspector())"><studio-icon [name]="inspector() ? 'minus' : 'plus'"/></button>
+        </div>
+
+        @if (inspector()) {
+          <div class="inspection-body">
+            @switch(state.tab()) {
+              @case ('Schema') {
+                <div class="inspect-toolbar"><div><strong>Dataset schema</strong>
+                  @if (currentDataset(); as dataset) { <small>{{ dataset.operation }} · {{ dataset.columns.length }} columns</small> }
+                </div><div class="inline">
+                  <label class="inline">Dataset <select aria-label="Schema dataset" [ngModel]="state.dataset()" (ngModelChange)="state.dataset.set($event)">
+                    @if (!datasets().length) { <option value="">No datasets</option> }
+                    @for (dataset of datasets(); track dataset.name) { <option [value]="dataset.name">{{ dataset.name }}</option> }
+                  </select></label>
+                  <button class="tiny" (click)="schema()" [disabled]="!ready()"><studio-icon name="refresh"/> Inspect</button>
+                </div></div>
+                @if (currentDataset(); as dataset) {
+                  <div class="table-wrap"><table aria-label="Dataset schema"><thead><tr><th>#</th><th>Column</th><th>Data type</th><th>Precision</th><th>Scale</th><th>Length</th></tr></thead><tbody>
+                    @for (column of dataset.columns; track $index) { <tr><td class="quiet">{{ $index + 1 }}</td><td class="mono">{{ column.name }}</td><td><span class="type">{{ column.type }}</span></td><td>{{ column.precision ?? '—' }}</td><td>{{ column.scale ?? '—' }}</td><td>{{ column.length ?? '—' }}</td></tr> }
+                  </tbody></table></div>
+                } @else { <p class="empty">{{ state.busy() || 'Inspect the current DSL to list its datasets and columns.' }}</p> }
+              }
+              @case ('Preview') {
+                <div class="inspect-toolbar"><div><strong>Data preview</strong><small>Reads upstream data without publishing destinations.</small></div><div class="inline">
+                  <label class="inline">Dataset <select aria-label="Preview dataset" [ngModel]="state.dataset()" (ngModelChange)="state.dataset.set($event)">
+                    @if (!datasets().length) { <option value="">Choose after inspection</option> }
+                    @for (dataset of datasets(); track dataset.name) { <option [value]="dataset.name">{{ dataset.name }}</option> }
+                  </select></label>
+                  <label class="inline">Limit <input class="limit" type="number" aria-label="Row limit" min="1" max="100" [value]="state.limit()" (input)="limitChanged($any($event.target).value)"></label>
+                  <button class="tiny" (click)="preview()" [disabled]="!ready() || !state.availableBackend()?.preview"><studio-icon name="refresh"/> Refresh</button>
+                </div></div>
+                <ng-container [ngTemplateOutlet]="dataTable" [ngTemplateOutletContext]="{result: state.preview(), requested: state.dataset()}"/>
+              }
+              @case ('Diagnostics') {
+                <div class="inspect-toolbar"><div><strong>Pipeline diagnostics</strong><small>{{ state.validation() === 'valid' ? 'Validation passed' : 'Review messages from the compiler and runtime' }}</small></div></div>
+                <ng-container [ngTemplateOutlet]="issues" [ngTemplateOutletContext]="{items: state.diagnostics(), navigable: true}"/>
+              }
+              @case ('Execution') {
+                @if (state.run(); as run) {
+                  <div class="inspect-toolbar"><div><strong>{{ run.execution?.pipeline || run.submitted.graph.pipeline }}</strong><small>{{ backendName(run.submitted.request.backend) }} · {{ run.submitted.revision === state.revision() ? 'Submitted pipeline' : 'Earlier editor revision' }}</small></div>
+                    <span class="status" [class]="category(run.execution?.status || '')">{{ run.execution?.status || (run.unknown ? 'OUTCOME UNKNOWN' : state.busy() ? 'RUNNING' : 'REQUEST FAILED') }}</span>
+                  </div>
+                  @if (run.unknown) { <p class="inline-warning">The server may have modified destinations. Check them before submitting another run.</p> }
+                  @else if (!run.execution && state.busy() === 'Running pipeline') { <p class="empty">Waiting for the backend. A browser disconnect may leave execution running.</p> }
+                  @if (run.execution; as execution) {
+                    <div class="measurements"><span>Duration <strong>{{ elapsed(execution.durationMs) }}</strong></span>
+                      @for (source of pairs(execution.sources); track source[0]) { <span>Source {{ source[0] }} <strong>{{ source[1] }}</strong></span> }
+                      @for (stage of pairs(execution.stages); track stage[0]) { <span>Stage {{ stage[0] }} <strong>{{ stage[1] }}</strong></span> }
+                    </div>
+                    <div class="table-wrap"><table aria-label="Destination outcomes"><thead><tr><th>Destination</th><th>Connector</th><th>Mode</th><th>Outcome</th><th>Staged rows</th></tr></thead><tbody>
+                      @for (destination of execution.destinations; track $index) { <tr><td class="mono">{{ destination.location }}</td><td>{{ destination.connector }}</td><td>{{ destination.mode ?? '—' }}</td><td><span class="status" [class]="category(destination.status)">{{ destination.status }}</span></td><td>{{ destination.stagedRecords ?? 'Unavailable' }}</td></tr> }
+                    </tbody></table></div>
+                  }
+                  @if(run.diagnostics.length) { <ng-container [ngTemplateOutlet]="issues" [ngTemplateOutletContext]="{items: run.diagnostics, navigable: run.submitted.revision === state.revision()}"/> }
+                } @else { <p class="empty">Run a pipeline to see its execution and destination outcomes.</p> }
+              }
+              @case ('Quality') {
+                <div class="inspect-toolbar"><div><strong>Quality inspection</strong><small>Preview a report or rejected dataset.</small></div><div class="inline">
+                  <select aria-label="Quality dataset" [ngModel]="state.qualityDataset()" (ngModelChange)="state.qualityDataset.set($event)">
+                    @if (!qualityDatasets().length) { <option value="">No quality datasets</option> }
+                    @for (dataset of qualityDatasets(); track dataset.name) { <option [value]="dataset.name">{{ dataset.name }}</option> }
+                  </select>
+                  <button class="tiny" (click)="preview(true)" [disabled]="!ready() || !state.availableBackend()?.preview"><studio-icon name="table"/> Preview report</button>
+                </div></div>
+                @if (state.run()?.execution; as execution) {
+                  @if (qualityPairs(execution.quality).length) {
+                    <div class="table-wrap"><table aria-label="Execution quality counts"><thead><tr><th>Stage</th><th>Accepted</th><th>Rejected</th><th>Skipped</th></tr></thead><tbody>
+                      @for (entry of qualityPairs(execution.quality); track entry[0]) { <tr><td>{{ entry[0] }}</td><td>{{ entry[1].accepted }}</td><td>{{ entry[1].rejected }}</td><td>{{ entry[1].skipped }}</td></tr> }
+                    </tbody></table></div>
+                  }
+                }
+                <ng-container [ngTemplateOutlet]="dataTable" [ngTemplateOutletContext]="{result: state.qualityPreview(), requested: state.qualityDataset(), quality: true}"/>
+              }
+            }
+          </div>
+        }
+      </section>
+    </div>
+  </main>
+</div>
+
+<footer class="status-bar">
+  <span role="status"><i class="dot" [class.online]="state.validation() === 'valid'" [class.offline]="state.validation() === 'invalid'"></i>{{ state.busy() || notice() || (state.validation() === 'valid' ? 'Validated' : state.validation() === 'invalid' ? 'Validation failed' : state.validation() === 'stale' ? 'Validation outdated' : 'Ready') }}</span>
+  <span class="status-right"><span>{{ backendName(state.backend()) }}</span><span>Ln {{ cursor().line }}, Col {{ cursor().column }}</span><span>UTF-8</span></span>
+</footer>
+
+<ng-template #dataTable let-result="result" let-requested="requested" let-quality="quality">
+  @if (result) {
+    <div class="table-caption"><strong>{{ result.value.dataset }}</strong><span>{{ result.value.returnedRecords }} returned · {{ backendName(result.value.backend) }}</span>
+      @if (result.revision !== state.revision() || requested !== result.value.dataset || result.limit !== state.limit()) { <span class="warning-text">Previous preview</span> }
+    </div>
+    @if (result.value.rows.length) {
+      <div class="table-wrap"><table [attr.aria-label]="quality ? 'Quality data' : 'Preview rows'"><thead><tr><th>#</th>
+        @for (column of result.value.columns; track $index) { <th>{{ column.name }} <small>{{ column.type }}</small></th> }
+      </tr></thead><tbody>
+        @for (row of result.value.rows; track $index; let number = $index) { <tr><td class="quiet">{{ number + 1 }}</td>
+          @for (column of result.value.columns; track $index; let index = $index) { <td class="mono cell" [class.null-cell]="row[index] === null" [title]="cellText(row[index])">{{ cellText(row[index]) }}</td> }
+        </tr> }
+      </tbody></table></div>
+    } @else { <p class="empty">The backend returned zero rows.</p> }
+  } @else { <p class="empty">{{ state.busy() || (quality ? 'Choose a quality or rejected dataset from a compiled pipeline.' : 'Select a dataset and preview it to see returned rows.') }}</p> }
+</ng-template>
+
+<ng-template #issues let-items="items" let-navigable="navigable">
+  @for (issue of items; track $index) {
+    <article class="diagnostic"><studio-icon name="alert"/><div><strong>{{ issue.category }}</strong><p>{{ issue.message }}</p>
+      @if (issue.suggestion) { <p class="quiet">{{ issue.suggestion }}</p> }
+      @if (issue.sqlState) { <span class="quiet mono">SQLSTATE {{ issue.sqlState }}</span> }
+    </div>
+    @if (issue.line && navigable) { <button class="tiny" (click)="navigate(issue)">Line {{ issue.line }}, col {{ issue.column || 1 }}</button> }
+    </article>
+  } @empty { <p class="empty">{{ state.validation() === 'valid' ? 'No validation issues.' : 'Diagnostics will appear after a request reports an issue.' }}</p> }
+</ng-template>
+
+<dialog #modal aria-labelledby="dialog-heading" (cancel)="$event.preventDefault(); dismiss()">
+  <header class="dialog-header"><h2 id="dialog-heading">{{ dialog() === 'source' ? 'Configure source' : dialog() === 'parameters' ? 'Pipeline parameters'
+    : dialog() === 'run' ? 'Run pipeline' : dialog() === 'replace' ? 'Discard unsaved edits?' : dialog() === 'help' ? 'ETL Studio help' : 'Workspace settings' }}</h2>
+    <button class="icon subtle" aria-label="Close dialog" (click)="dismiss()"><studio-icon name="close"/></button></header>
+  <div class="dialog-body">
+    @switch (dialog()) {
+      @case ('source') {
+        <form [formGroup]="form" class="source-form" (submit)="$event.preventDefault(); insertSource()">
+          <label>Dataset name<input formControlName="name" placeholder="orders"></label>
+          <label>Connector<select formControlName="connector" (change)="connectorChanged()"><option value="CSV">CSV</option><option value="JSON">JSON</option><option value="POSTGRESQL">PostgreSQL</option></select></label>
+          <label>Input type<select formControlName="mode">
+            @if (form.controls.connector.value === 'POSTGRESQL') { <option value="table">Table</option><option value="query">Read-only query</option> }
+            @else { <option value="file">File</option><option value="directory">Directory</option><option value="pattern">Filename pattern</option> }
+          </select></label>
+          <label>Schema<select formControlName="schema"><option value="infer">Infer schema</option><option value="explicit">Explicit schema</option></select></label>
+          @if (form.controls.connector.value !== 'POSTGRESQL' && form.controls.mode.value === 'file') {
+            <label class="wide">Workspace file<select #workspaceFile (change)="pickSource(workspaceFile.value)"><option value="">Choose a workspace file</option>
+              @for (file of state.listing().files; track file.path) {
+                @if (file.kind.toUpperCase() === form.controls.connector.value) { <option [value]="file.path">{{ file.path }}</option> }
+              }
+            </select></label>
+          }
+          <label class="wide">{{ form.controls.mode.value === 'query' ? 'SQL query' : form.controls.mode.value === 'table' ? 'Table name' : 'Source path' }}
+            @if (form.controls.mode.value === 'query') { <textarea rows="3" formControlName="location"></textarea> }
+            @else { <input formControlName="location" [placeholder]="form.controls.mode.value === 'table' ? 'public.orders' : '../datasets/orders.csv'"> }
+          </label>
+          @if (form.controls.connector.value === 'POSTGRESQL') {
+            <label class="wide">Connection<select formControlName="connection"><option value="">Default server connection</option>
+              @for (connection of state.structure().connections; track connection) { <option>{{ connection }}</option> }
+            </select></label>
+          }
+          @if (form.controls.connector.value === 'CSV') {
+            <label>Delimiter<input formControlName="delimiter" placeholder="Comma (default)"></label>
+            <label>Header<select formControlName="header"><option value="default">Default</option><option value="true">Present</option><option value="false">Absent</option></select></label>
+            <label>Encoding<input formControlName="encoding" placeholder="UTF-8 (default)"></label>
+            <label>NULL markers<textarea formControlName="nulls" rows="1" placeholder="One marker per line"></textarea></label>
+          }
+          <label class="wide">{{ form.controls.schema.value === 'infer' ? 'Type overrides (optional)' : 'Schema fields' }}
+            <textarea formControlName="fields" rows="2" placeholder="id INTEGER&#10;amount DECIMAL(12,2)"></textarea></label>
+          <div class="wide generated"><strong>Generated DSL</strong>
+            @if (generated().text; as text) { <pre>{{ text }}</pre> } @else { <p class="quiet">{{ generated().error }}</p> }
+          </div>
+          <div class="wide dialog-actions"><button type="button" (click)="dismiss()">Cancel</button><button type="button" [disabled]="!generated().text" (click)="copy(generated().text || '')">Copy declaration</button>
+            <button type="submit" class="primary" [disabled]="!generated().text || !state.structure().pipeline">Insert into editor</button></div>
+        </form>
+      }
+      @case ('parameters') {
+        <p class="quiet">Overrides apply to the current pipeline request.</p>
+        @for (param of state.structure().parameters; track param.name) {
+          <div class="parameter-row">
+            <div><strong>{{ param.name }}</strong> <span class="type">{{ param.type }}</span>
+              <small>{{ param.defaultValue === undefined ? 'Required' : 'Default ' + param.defaultValue }}</small></div>
+            <label>Mode <select [attr.aria-label]="param.name + ' mode'" [ngModel]="parameterMode(param.name)"
+              (ngModelChange)="state.setParameter(param.name, $event)">
+              <option value="default">Use default</option><option value="value">Override</option><option value="null">Explicit NULL</option></select>
+            </label>
+            @if (parameterMode(param.name) === 'value') { <label>Value<input [attr.aria-label]="param.name + ' value'" [ngModel]="state.parameters()[param.name]" (ngModelChange)="state.setParameter(param.name, 'value', $event)"></label> }
+          </div>
+        } @empty { <p class="empty">This pipeline declares no parameters.</p> }
+        <div class="dialog-actions"><button class="primary" (click)="dismiss()">Done</button></div>
+      }
+      @case ('settings') {
+        <label class="setting-row">Wrap long editor lines <input type="checkbox" [ngModel]="wrap()" (ngModelChange)="wrap.set($event)"></label>
+        <label class="setting-row">Workspace-relative base directory <input aria-label="Base directory" [ngModel]="state.document().base" (ngModelChange)="state.setBase($event)"></label>
+        <div class="dialog-actions"><button class="primary" (click)="dismiss()">Done</button></div>
+      }
+      @case ('help') {
+        <div class="help-content"><p>Open an example or start a pipeline. Use Add source to insert a CSV, JSON, or PostgreSQL source declaration.</p>
+          <p>Validate with Ctrl+Enter. Select a graph node to locate its declaration, inspect its schema, or preview its dataset.</p>
+          <p>Preview reads data without publishing outputs. Run pipeline can modify destinations and requires confirmation. Export edited DSL with Download .etl.</p>
+          <p>PostgreSQL credentials are configured on the local server. A disconnected client may leave execution running.</p></div>
+        <div class="dialog-actions"><button class="primary" (click)="dismiss()">Done</button></div>
+      }
+      @case ('replace') {
+        <p>Opening another pipeline will replace the edits to {{ filename() }}.</p>
+        <div class="dialog-actions"><button (click)="dismiss()">Keep editing</button><button class="danger" (click)="discard()">Discard edits</button></div>
+      }
+      @case ('run') {
+        @if (state.confirmation(); as submission) {
+          <p class="run-title"><strong>{{ submission.graph.pipeline }}</strong><span>{{ backendName(submission.request.backend) }}</span></p>
+          <p class="inline-warning">This run may create or modify files and database tables.</p>
+          <ul class="destination-list">
+            @for (node of submission.graph.nodes; track node.id) {
+              @if (node.kind === 'DESTINATION') { <li><studio-icon name="database"/><span>{{ node.label }}</span><small>{{ node.operation }}</small></li> }
+            }
+          </ul>
+          <p class="quiet">The compiled graph describes destination types and available modes. Destination paths and table names are in the DSL.</p>
+          <div class="dialog-actions"><button (click)="dismiss()">Back</button><button class="primary" (click)="confirmRun()"><studio-icon name="play"/> Confirm and run</button></div>
+        }
+      }
+    }
+  </div>
+</dialog>

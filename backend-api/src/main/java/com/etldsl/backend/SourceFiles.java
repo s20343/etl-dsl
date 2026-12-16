@@ -18,8 +18,8 @@ import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 
 /** Resolves one local input selection without opening any data records. */
-record SourceFiles(Path directory, String suffix, Pattern pattern, String description) {
-    static SourceFiles resolve(Path base, Plan.Endpoint endpoint) {
+public record SourceFiles(Path directory, String suffix, Pattern pattern, String description) {
+    public static SourceFiles resolve(Path base, Plan.Endpoint endpoint) {
         var format = endpoint.format();
         var suffix = "." + format.name().toLowerCase(Locale.ROOT);
         var location = endpoint.location();
@@ -34,7 +34,7 @@ record SourceFiles(Path directory, String suffix, Pattern pattern, String descri
         return new SourceFiles(directory, suffix, Pattern.compile(pattern, Pattern.DOTALL), format + " pattern '" + location + "'");
     }
 
-    boolean matches(Path fileName) {
+    public boolean matches(Path fileName) {
         var name = fileName.toString();
         return name.toLowerCase(Locale.ROOT).endsWith(suffix) && pattern.matcher(name).matches();
     }

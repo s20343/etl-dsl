@@ -1,13 +1,11 @@
-package com.etldsl.cli;
-
-import com.etldsl.backend.CredentialRedactor;
+package com.etldsl.backend;
 import java.io.ByteArrayOutputStream;
 import java.io.OutputStream;
 import java.io.PrintStream;
 import java.util.regex.Pattern;
 
-/** Filters application and framework output sent through the CLI's console streams. */
-final class CliOutput extends OutputStream {
+/** Filters application and framework output sent through console streams. */
+public final class RedactedOutput extends OutputStream {
     private static final Pattern FRAME = Pattern.compile(
             "(?:\\d{4}/\\d{2}/\\d{2} [^\\r\\n]*? - .*? - )?\\s*(?:at [\\w.$/<>]+\\([^\\r\\n]*\\)|\\.\\.\\. \\d+ more)\\s*");
     private final PrintStream target;
@@ -15,13 +13,13 @@ final class CliOutput extends OutputStream {
     private final boolean debug;
     private final ByteArrayOutputStream line = new ByteArrayOutputStream();
 
-    CliOutput(PrintStream target, CredentialRedactor credentials, boolean debug) {
+    public RedactedOutput(PrintStream target, CredentialRedactor credentials, boolean debug) {
         this.target = target;
         this.credentials = credentials;
         this.debug = debug;
     }
 
-    PrintStream stream() {
+    public PrintStream stream() {
         return new PrintStream(this, true, target.charset());
     }
 
@@ -43,7 +41,7 @@ final class CliOutput extends OutputStream {
         line.write(bytes, start, end - start);
     }
 
-    synchronized void finishLine() {
+    public synchronized void finishLine() {
         if (line.size() == 0) return;
         var text = line.toString(target.charset());
         line.reset();

@@ -363,7 +363,7 @@ The archive `output/distribution/etl-dsl-0.1.0-SNAPSHOT.zip` was produced with `
 
 The build is recorded in `.tooling/ux07-package-rebuild.log`. The extracted-package check is recorded in `.tooling/ux07-extracted.log`, `.tooling/ux07-extracted-launcher.log`, and `.tooling/ux07-extracted.exit` (0).
 
-The ZIP was checked against the final clean build. All compiled classes and resources in the five application JARs matched, including `SparkBackend.class`. The runtime dependency JARs, launchers, JVM configuration, and packaged README also matched. The ZIP's SHA-256 is `467ae2d98cabaa082b9b93177e335933a1eed25211e10e2acd98a24864d3d5f4`. The recorded smoke results apply to this distribution.
+At Milestone 7 closeout, the ZIP was checked against that clean build. All compiled classes and resources in the five application JARs matched, including `SparkBackend.class`. The runtime dependency JARs, launchers, JVM configuration, and packaged README also matched. That build's SHA-256 was `467ae2d98cabaa082b9b93177e335933a1eed25211e10e2acd98a24864d3d5f4`.
 
 ### UX-05 consistency verification
 
@@ -404,6 +404,70 @@ Batch 3 and Milestone 7 are complete for all nine planned tasks.
 | UX-13 | Pipeline visualization |
 
 UX-09, UX-10, UX-11, UX-12, and UX-14 remain outside the completed scope. Existing `validate` and `validate --check-destinations` commands provide the essential validation checks associated with UX-09.
+
+## Milestone 8 Batch 1 Spring Boot backend
+
+ADV-07 adds `web-api` on Spring Boot 3.5.13 and Java 21. The Spring dependency set is local to the new module. The backend runtime JARs remain separate, with the compiler, backend API and PostgreSQL JDBC shared across the runtime loaders. The initial module build and dependency resolution completed successfully in `.tooling/adv07-dependencies.log`.
+
+The CLI uses `PipelineApplication.java` for parsing, compilation, schema selection, preview and execution. Shared diagnostics and console filtering are in `FailureDetails.java` and `RedactedOutput.java`. The compiler's endpoint preflight lets the web service inspect bound paths before schema inference, using the existing file-selection matcher. Native Hop runtime failures now carry the throwable from the running pipeline for structured API diagnostics.
+
+The web endpoints cover health, backend capabilities, workspace files, example source, validation, schemas, preview, graph and execution. The web module contains the controllers, response models, execution gate, workspace and database policy, and centralized errors. `web.ps1` starts the Java 21 application. See [the API reference](web-api/README.md) for request examples and local security boundaries.
+
+The first PostgreSQL-enabled REST run exercised both engines and found two issues in failure verification. Hop clears the throwable from a log message after listeners return, so the adapter now captures it while the active pipeline emits the event. The API test checks Hop's native publication outcomes against the files on disk and asserts declaration-order outcomes on Spark. See `.tooling/adv07-focused.log` and the successful web-module results in `.tooling/adv07-combined.log`.
+
+The focused web module passed one unit test and six HTTP integration tests with PostgreSQL 17.7 and SCRAM enabled. These covered both engines, exact typed previews, named PostgreSQL reads and commits, rollback, failure classifications, upstream isolation, a Windows directory alias to an external directory, credential redaction, request limits, allowed origins and the execution gate. The production Windows launcher started successfully and returned SQLSTATE `28P01` for an invalid named-connection password without exposing that password in responses or logs. See `.tooling/adv07-web-launcher-check.log`, `.tooling/adv07-web-server.log` and `.tooling/adv07-web-server.err.log`. The related CLI, packaged application, standalone Hop and full-reactor checkpoints follow.
+
+The regenerated CLI ZIP was verified from an unrelated temporary installation with spaces in the path. Packaged Hop and Spark produced the expected revenue rows and exact PostgreSQL values. Visualization, native export, invalid-input diagnostics and password redaction also passed. See `.tooling/adv07-packaged.log` and `.tooling/adv07-packaged.exit` (0). The current CLI ZIP is at `output/distribution/etl-dsl-0.1.0-SNAPSHOT.zip`. Its SHA-256 is `169c605736c8ff933a5bcbdb3720986c037f7504c52ec7285a17fbbbeac21100`.
+
+Standalone Hop 2.20.0 matched the two independently expected revenue rows from both CLI backends. All three invocations returned 1 for the invalid INTEGER and preserved the published CSV. See `.tooling/adv07-native.log` and `.tooling/adv07-native.exit` (0).
+
+The combined regression passed on 15 December 2026 in 5 minutes 33 seconds. All eight Maven reactor modules succeeded. The 52 focused tests included 35 compiler, two backend smoke, one CLI unit, one web unit, six REST integration and seven selected CLI integration tests. PostgreSQL 17.7 ran with SCRAM and `ETL_VERIFY_PG=1`. There were zero failures, errors or skips. See `.tooling/adv07-combined.log`, `.tooling/adv07-combined.exit` (0), and the XML snapshots in `.tooling/adv07-focused-reports`. The selection was `WebApiIT,PipelineIT#visualizesCompiledBranchesWithoutExecutionOrCredentialDisclosure+previewsTypedBranchesAndQualityWithoutPublishing+reportsFailedAndIndependentPublicationOutcomesAccurately+presentsConsistentCliDiagnosticsWithAnOptionalTrace+protectsPostgresCredentialsDuringValidationExecutionAndExport+runtimeConversionErrorsPreserveExistingOutput+reconcilesReceiptFilesWithPostgresReferenceAndQualityOnBothBackends`.
+
+#### Batch file inventory
+
+- The new Maven module is `web-api/`, including its application properties, REST controllers and models, services and safety checks, API reference, unit test and HTTP integration tests. Startup from the checkout uses `web.ps1`. The reactor definition is in `pom.xml`.
+- Shared orchestration, diagnostics, console filtering and file selection are in `PipelineApplication.java`, `FailureDetails.java`, `RedactedOutput.java`, `CredentialRedactor.java`, `Backend.java` and `SourceFiles.java` in `backend-api`. `EtlCompiler.java` provides preflight on bound endpoints. `HopBackend.java` captures the cause of an active pipeline failure.
+- `Etl.java` and `CliDiagnostics.java` call the shared services. `CliOutput.java` moved to `backend-api` as `RedactedOutput.java`. Project instructions and verification checkpoints are in `README.md` and `PROGRESS.md`.
+
+#### Final PostgreSQL verification
+
+The independent command `pwsh -NoProfile -File .tooling/verify-adv07.ps1 full` ran offline `mvn -B -o -Dmaven.repo.local=.tooling/repository clean verify` with `ETL_VERIFY_PG=1` against a disposable PostgreSQL 17.7 SCRAM fixture. PowerShell PID **10008** started on **15 December 2026 at 12:03:00 CET**. Maven finished at **12:58:03 CET**, reporting a build duration of **54 minutes 56 seconds**. The launcher stopped PostgreSQL and recorded exit code **0**.
+
+All eight reactor modules succeeded. Fresh Surefire and Failsafe reports confirm **132 passing tests**: 35 compiler, two backend smoke, one CLI unit, one web unit, six REST integration, and 87 CLI integration tests. There were **zero failures, errors, or skips**. The web and CLI PostgreSQL cases ran, and the web report includes the workspace alias escape check. The clean build covered the current executable sources and configuration.
+
+The CLI ZIP matched the clean build's compiled classes and resources, runtime dependency JARs, launchers, and JVM configuration. The recorded launcher, packaged CLI and standalone Hop 2.20.0 results were reused. The REST endpoint paths, request limits, response fields, and workspace and security boundaries in the API reference were checked against the verified implementation.
+
+The results are recorded in `.tooling/adv07-full.log`, `.tooling/adv07-full.exit`, `.tooling/adv07-full-launcher.log`, `.tooling/adv07-full-launcher.err.log`, and `.tooling/adv07-full-postgres.log`. Unit and smoke reports are under the module-specific `target/surefire-reports` directories. Integration reports are under `web-api/target/failsafe-reports` and `integration-tests/target/failsafe-reports`.
+
+**ADV-07 and Milestone 8 Batch 1 are complete.** The closeout updated `README.md`, `PROGRESS.md`, and `web-api/README.md`.
+
+## Milestone 8 Batch 2 ETL Studio
+
+- **Stage A.** The Angular 21 workspace is in `frontend/`. Angular Signals track the document revision and request state. The typed HttpClient adapter uses the existing REST routes and keeps exact server values. The explorer uses the live workspace and example listings. The installation is locked in `frontend/package-lock.json`.
+- **Stage B.** The locally bundled Monaco editor uses the ANTLR vocabulary, DSL snippets, declared parameter and dataset completions, current schema columns, and server diagnostic positions. The graph uses Cytoscape and lays out the compiled DAG returned by the API. Its node handling does not change DSL semantics.
+- **Stage C.** The source form generates CSV, JSON, or PostgreSQL declarations. The parameter panel retains the difference between default, empty, and explicit NULL. The schema and preview panels keep the API column order and exact numeric strings.
+- **Stage D.** Execution confirms the compiled destinations and freezes the submitted request. The result view records publication outcomes and unknown transport outcomes. Quality inspection reads existing report and reject datasets. Use the backend selector to preview the same dataset sequentially on Hop and Spark.
+- **Stage E.** The production build and all 11 Angular tests passed on 16 December 2026. Angular 21.2.27, Monaco 0.55.1, Cytoscape 3.35.1 and Playwright 1.66.0 were installed from the lockfile. See `.tooling/adv08-build.log` and `.tooling/adv08-angular-tests.log`.
+
+### Browser and CLI verification
+
+Six Playwright scenarios passed on the production frontend in Edge against the actual Spring API, Apache Hop, Apache Spark, and a disposable SCRAM PostgreSQL 17.7 instance. The scenarios covered the two exact revenue rows on both engines, CSV publication, live autocomplete, explicit NULL parameters, diagnostic markers and navigation, source declaration insertion, quality and rejected records, and successful and failed PostgreSQL destinations. PostgreSQL preview left the target table absent. The failed overwrite preserved ID 99 and reported the independently published JSON destination alongside the database failure.
+
+The browser work verified the Monaco stylesheet and line numbers. The reflowed graph kept the revenue labels readable. The revenue retest checked both panel dividers and horizontal page overflow at 1366×768 and 1920×1080, and the main workflow was exercised at 1440×900. Five scenarios passed in `.tooling/studio-browser-20261216-102555131/playwright.log`. The resize assertion in the revenue scenario initially read the DOM before Angular rendered. The focused rerun waited for the updated controls and passed in `.tooling/studio-browser-20261216-102702802/playwright.log` with exit code 0.
+
+The working application was captured under [docs/screenshots](docs/screenshots/). The six captures show the workspace and schema, data preview, graphical source configuration, execution, diagnostics and quality. The frontend is served locally, keeps editor drafts in memory, and uses the existing workspace and credential restrictions. Large graphs can be inspected with zoom and graph focus. A disconnected request can leave the outcome unknown while the server continues executing. [Setup and test instructions](frontend/README.md)
+
+The CLI and standalone Hop 2.20.0 matched the revenue fixture. Invalid INTEGER input returned exit code 1 and preserved the published CSV through both CLI backends and standalone Hop. See `.tooling/adv08-native.log` and `.tooling/adv08-native.exit` (0). The preceding verified CLI ZIP remains applicable to the Java build.
+
+### Final Batch 2 PostgreSQL verification
+
+The independent command `pwsh -NoProfile -File .tooling/verify-adv08.ps1 full` ran offline `mvn -B -o -Dmaven.repo.local=.tooling/repository clean verify` with `ETL_VERIFY_PG=1` against disposable PostgreSQL 17.7 using SCRAM. PowerShell PID **32852** started on **16 December 2026 at 10:28:10 CET**. Maven finished at **11:22:54 CET** and reported a build duration of **54 minutes 40 seconds**. The launcher stopped PostgreSQL and recorded exit code **0**.
+
+All eight reactor modules succeeded. Fresh Surefire and Failsafe reports confirm **132 passing tests**: 35 compiler, two backend smoke, one CLI unit, one web unit, six REST integration, and 87 CLI integration tests. There were **zero failures, errors, or skips**. The executable sources and frontend build configuration predate the final run. The separate Angular, browser and standalone Hop evidence above applies to the current implementation.
+
+The results are recorded in `.tooling/adv08-full.log`, `.tooling/adv08-full.exit`, `.tooling/adv08-full-launcher.log`, `.tooling/adv08-full-launcher.err.log`, and `.tooling/adv08-full-postgres.log`.
+
+**ADV-08, ADV-09 and ADV-10 are complete.** With ADV-07, this closes all four planned tasks in Milestone 8.
 
 ## Supported operations
 

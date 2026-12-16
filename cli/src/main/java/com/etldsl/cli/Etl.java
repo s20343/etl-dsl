@@ -4,10 +4,10 @@ import com.etldsl.backend.Backend;
 import com.etldsl.backend.CredentialRedactor;
 import com.etldsl.backend.ExecutionContext;
 import com.etldsl.backend.ExecutionSummary;
+import com.etldsl.backend.PipelineApplication;
+import com.etldsl.backend.RedactedOutput;
 import com.etldsl.ir.Plan;
 import com.etldsl.ir.PipelineGraph;
-import com.etldsl.parser.AstParser;
-import com.etldsl.semantic.EtlCompiler;
 
 import java.io.IOException;
 import java.nio.file.Files;
@@ -41,8 +41,8 @@ public final class Etl implements Runnable {
                 .anyMatch(argument -> argument.equals("--debug") || argument.equals("--debug=true"));
         var originalOut = System.out;
         var originalErr = System.err;
-        var output = new CliOutput(originalOut, application.credentials, debug);
-        var errors = new CliOutput(originalErr, application.credentials, debug);
+        var output = new RedactedOutput(originalOut, application.credentials, debug);
+        var errors = new RedactedOutput(originalErr, application.credentials, debug);
         int status;
         try {
             System.setOut(output.stream());
@@ -86,7 +86,7 @@ public final class Etl implements Runnable {
 
         Plan plan(ExecutionContext context) throws IOException {
             var application = (Etl) command.root().userObject();
-            var program = new AstParser().parse(Files.readString(file));
+            var program = PipelineApplication.parse(Files.readString(file));
             var passwords = new java.util.HashSet<String>();
             passwords.add(context.environment().get("ETL_PG_PASSWORD"));
             for (var connection : program.connections()) {
@@ -103,7 +103,7 @@ public final class Etl implements Runnable {
                             .anyMatch(parameter -> passwords.contains(parameter.defaultValue().value())))) {
                 throw parameterError("A pipeline parameter contains a PostgreSQL password. Use a connection environment reference instead.");
             }
-            return new EtlCompiler().compile(program, context::inferSchema, overrides);
+            return PipelineApplication.compile(program, context, overrides);
         }
 
         private Map<String, String> parameters() {
@@ -146,20 +146,19 @@ public final class Etl implements Runnable {
         }
 
         Plan checkedPlan(ExecutionContext context, Backend backend) throws IOException {
-            var compiled = plan(context);
-            if (backend != null) backend.validatePlan(compiled);
-            return compiled;
+            return PipelineApplication.checked(plan(context), backend);
         }
 
         List<Plan.Dataset> declaredDatasets(Plan plan) {
-            return plan.datasets().stream().filter(dataset -> !dataset.name().startsWith("$")).toList();
+            return PipelineApplication.datasets(plan);
         }
 
         Plan.Dataset dataset(Plan plan, String name) {
-            var available = declaredDatasets(plan);
-            return available.stream().filter(dataset -> dataset.name().equals(name)).findFirst()
-                    .orElseThrow(() -> parameterError("Unknown dataset '" + name + "'.\nAvailable datasets: "
-                            + String.join(", ", available.stream().map(Plan.Dataset::name).toList())));
+            try {
+                return PipelineApplication.dataset(plan, name);
+            } catch (PipelineApplication.UnknownDataset failure) {
+                throw parameterError(failure.getMessage());
+            }
         }
     }
 
@@ -262,9 +261,8 @@ public final class Etl implements Runnable {
             var backend = backend(true);
             var plan = plan(context);
             var selected = dataset(plan, selection);
-            backend.validatePlan(ExecutionContext.forPreview(plan, selected));
             PreviewTable.print(command.commandLine().getOut(), selected,
-                    backend.preview(plan, context, selected, limit), limit);
+                    PipelineApplication.preview(backend, plan, context, selected, limit), limit);
             return 0;
         }
     }
@@ -316,7 +314,7 @@ public final class Etl implements Runnable {
             long started = System.nanoTime();
             boolean success = false;
             try {
-                backend.run(plan, context, summary);
+                PipelineApplication.execute(backend, plan, context, summary);
                 success = true;
             } finally {
                 RunSummary.print(out, plan, backend.name(), summary, success, System.nanoTime() - started);

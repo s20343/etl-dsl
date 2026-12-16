@@ -23,6 +23,10 @@ import org.apache.hop.core.HopEnvironment;
 import org.apache.hop.core.database.DatabaseMeta;
 import org.apache.hop.core.encryption.Encr;
 import org.apache.hop.core.logging.LogLevel;
+import org.apache.hop.core.logging.HopLogStore;
+import org.apache.hop.core.logging.IHopLoggingEventListener;
+import org.apache.hop.core.logging.LogMessage;
+import org.apache.hop.core.logging.LoggingRegistry;
 import org.apache.hop.core.variables.Variables;
 import org.apache.hop.metadata.api.IHopMetadataProvider;
 import org.apache.hop.metadata.serializer.json.JsonMetadataProvider;
@@ -158,11 +162,28 @@ public final class HopBackend implements Backend.NativeCompiler {
     }
 
     private void execute(IPipelineEngine<?> engine) throws Exception {
-        engine.execute();
-        engine.waitUntilFinished();
-        if (engine.getErrors() != 0 || !engine.getResult().getResult()) {
-            throw new IllegalStateException("Hop execution failed with " + engine.getErrors()
-                    + " errors. See the transform log above.");
+        var detail = new java.util.concurrent.atomic.AtomicReference<Throwable>();
+        IHopLoggingEventListener listener = event -> {
+            if (event.getMessage() instanceof LogMessage message && message.getThrowable() != null) {
+                // Hop assigns its execution channel during startup.
+                String channel = engine.getLogChannelId();
+                if (channel.equals(message.getLogChannelId()) || LoggingRegistry.getInstance()
+                        .getLogChannelChildren(channel).contains(message.getLogChannelId())) {
+                    detail.compareAndSet(null, message.getThrowable());
+                }
+            }
+        };
+        var logging = HopLogStore.getAppender();
+        logging.addLoggingEventListener(listener);
+        try {
+            engine.execute();
+            engine.waitUntilFinished();
+            if (engine.getErrors() != 0 || !engine.getResult().getResult()) {
+                throw new Backend.ExecutionFailure("Hop execution failed with " + engine.getErrors()
+                        + " errors. See the transform log above.", detail.get());
+            }
+        } finally {
+            logging.removeLoggingEventListener(listener);
         }
     }
 

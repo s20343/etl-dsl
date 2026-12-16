@@ -8,8 +8,9 @@ import java.io.IOException;
 import java.io.PrintWriter;
 import java.io.UncheckedIOException;
 import java.sql.SQLException;
-import java.util.Objects;
 import picocli.CommandLine;
+import static com.etldsl.backend.FailureDetails.cause;
+import static com.etldsl.backend.FailureDetails.message;
 
 final class CliDiagnostics {
     private CliDiagnostics() {}
@@ -67,16 +68,4 @@ final class CliDiagnostics {
         return status;
     }
 
-    private static String message(Throwable failure) {
-        var message = Objects.toString(failure.getMessage(), failure.getClass().getSimpleName());
-        int trace = message.indexOf("\n\tat ");
-        return trace < 0 ? message : message.substring(0, trace);
-    }
-
-    private static <T extends Throwable> T cause(Throwable failure, Class<T> type) {
-        for (var current = failure; current != null; current = current.getCause()) {
-            if (type.isInstance(current)) return type.cast(current);
-        }
-        return null;
-    }
 }

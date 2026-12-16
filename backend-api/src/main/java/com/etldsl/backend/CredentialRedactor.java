@@ -29,6 +29,12 @@ public final class CredentialRedactor {
         if (text == null) return null;
         text = USER_INFO.matcher(text).replaceAll("$1" + MASK + "@");
         text = PASSWORD_FIELD.matcher(text).replaceAll("$1" + MASK);
+        return redactValues(text);
+    }
+
+    /** Use when literal application data must otherwise be preserved. */
+    public String redactValues(String text) {
+        if (text == null) return null;
         for (String value : values) text = text.replace(value, MASK);
         return text;
     }

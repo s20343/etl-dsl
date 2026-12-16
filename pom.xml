@@ -10,6 +10,7 @@
         <module>backend-hop</module>
         <module>backend-spark</module>
         <module>cli</module>
+        <module>web-api</module>
         <module>integration-tests</module>
     </modules>
     <properties>

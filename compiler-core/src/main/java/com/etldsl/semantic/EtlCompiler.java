@@ -42,6 +42,25 @@ public final class EtlCompiler {
         return new Analysis(schemas, PipelineParameters.bind(program, overrides)).compile(program);
     }
 
+    /** Checks all bound endpoints before any schema resolver can open a source. */
+    public Plan compile(Ast.Program program, SourceSchemaResolver schemas, Map<String, String> overrides,
+                        java.util.function.Consumer<BoundEndpoint> preflight) {
+        var analysis = new Analysis(schemas, PipelineParameters.bind(program, overrides));
+        program.connections().forEach(analysis::connection);
+        for (var statement : program.statements()) {
+            switch (statement) {
+                case Ast.Source source -> preflight.accept(new BoundEndpoint(
+                        analysis.endpoint(source.endpoint(), true), true, source.position()));
+                case Ast.Output output -> preflight.accept(new BoundEndpoint(
+                        analysis.endpoint(output.endpoint(), false), false, output.position()));
+                case Ast.Transform ignored -> { }
+            }
+        }
+        return analysis.compileStatements(program);
+    }
+
+    public record BoundEndpoint(Plan.Endpoint endpoint, boolean source, Position position) {}
+
     private static CompilationException error(Position position, String detail) {
         return new CompilationException("Semantic", position, detail);
     }
@@ -61,6 +80,10 @@ public final class EtlCompiler {
 
         Plan compile(Ast.Program program) {
             program.connections().forEach(this::connection);
+            return compileStatements(program);
+        }
+
+        private Plan compileStatements(Ast.Program program) {
             for (var statement : program.statements()) {
                 switch (statement) {
                     case Ast.Source source -> define(source.name(), source.position(), source(source));
@@ -331,7 +354,9 @@ public final class EtlCompiler {
             try {
                 inferred = schemas.infer(endpoint, Map.copyOf(overrides));
             } catch (IOException | IllegalArgumentException failure) {
-                throw error(source.position(), "Cannot infer schema for '" + source.name() + "'. " + failure.getMessage());
+                var diagnostic = error(source.position(), "Cannot infer schema for '" + source.name() + "'. " + failure.getMessage());
+                diagnostic.initCause(failure);
+                throw diagnostic;
             }
             var resolved = new LinkedHashMap<String, Field>();
             for (var field : inferred.fields()) {

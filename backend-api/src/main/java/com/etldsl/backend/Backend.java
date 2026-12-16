@@ -34,6 +34,16 @@ public interface Backend {
         public String suggestion() { return suggestion; }
     }
 
+    /** Engine failure with diagnostic details captured from the active run. */
+    final class ExecutionFailure extends IllegalStateException {
+        private final Throwable detail;
+        public ExecutionFailure(String message, Throwable detail) {
+            super(message);
+            this.detail = detail;
+        }
+        public Throwable detail() { return detail; }
+    }
+
     interface NativeCompiler extends Backend {
         Path compile(Plan plan, ExecutionContext context) throws Exception;
     }

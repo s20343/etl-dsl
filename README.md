@@ -63,7 +63,26 @@ The command accepts typed parameters and optional backend checking. Compilation 
 
 Milestone 7 is complete. On 15 December 2026, `mvn clean verify` with `ETL_VERIFY_PG=1` against SCRAM-authenticated PostgreSQL 17.7 passed **125 tests** across seven Maven modules. The suite included 35 compiler tests, two backend smoke tests, one CLI unit test, and 87 integration tests. Maven finished in 49 minutes 38 seconds with zero failures, errors, or skips. The independent launcher recorded exit code `0`. [Full verification record](PROGRESS.md#final-postgresql-regression)
 
-Hop and Spark matched independently specified results for typed records, quality metrics, rejects, and transaction outcomes. The verified ZIP matches the application code and runtime dependencies from the final build, including the Spark CSV fix for paths with spaces. Standalone Hop 2.20.0 matched the revenue output from both CLI backends and preserved the published CSV when an invalid integer caused execution to fail. [Backend consistency report](BACKEND-CONSISTENCY.md)
+Hop and Spark matched independently specified results for typed records, quality metrics, rejects, and transaction outcomes. At Milestone 7 closeout, the ZIP matched the clean build's application code and runtime dependencies, including the Spark CSV fix for paths with spaces. Standalone Hop 2.20.0 matched the revenue output from both CLI backends and preserved the published CSV when an invalid integer caused execution to fail. [Backend consistency report](BACKEND-CONSISTENCY.md)
+
+## Local Spring Boot API
+
+The `web-api` module runs the compiler and both existing execution backends behind a loopback REST API. Build and start it from the checkout with Java 21.
+
+```powershell
+mvn -pl web-api -am package -DskipTests
+.\web.ps1
+```
+
+In another terminal, run `Invoke-RestMethod http://127.0.0.1:8080/api/health`. The API supports validation, schemas, preview, structured graphs, execution, and workspace example discovery. Its default workspace is `output/web-workspace`. The API reference includes the revenue walkthrough, exact preview values, server-side database configuration and error and execution response contracts. [REST API reference](web-api/README.md)
+
+Milestone 8 Batch 1 (ADV-07) is complete. On 15 December 2026, `mvn clean verify` with `ETL_VERIFY_PG=1` against SCRAM-authenticated PostgreSQL 17.7 passed **132 tests across eight Maven modules** in **54 minutes 56 seconds**. The suite included 35 compiler tests, two backend smoke tests, one CLI unit test, one web unit test, six REST integration tests, and 87 CLI integration tests. There were zero failures, errors, or skips, and the launcher recorded exit code `0`. The production web launcher, rebuilt CLI ZIP, and standalone Hop 2.20.0 checks passed separately. [Final verification record](PROGRESS.md#final-postgresql-verification)
+
+## ETL Studio
+
+Start the backend from the repository root with `.\web.ps1`. Then run `npm ci` and `npm start` in `frontend/`, and open `http://127.0.0.1:4200`. The dark workspace combines a DSL editor, compiled graph, schema and preview tables, diagnostics, and execution outcomes. Use the backend selector to preview or run the same pipeline with Apache Hop or Apache Spark. [Frontend setup and walkthrough](frontend/README.md)
+
+Milestone 8 is complete for ADV-07 through ADV-10. The production Angular build, 11 Angular tests, and six real browser scenarios passed. The browser checks covered both backends and disposable PostgreSQL, including preview safety and partial execution outcomes. On 16 December 2026, the full `mvn clean verify` with `ETL_VERIFY_PG=1` passed **132 tests across eight Maven modules** in **54 minutes 40 seconds**. PostgreSQL 17.7 ran with SCRAM. The launcher recorded exit code `0`, with zero test failures, errors, or skips. [Working application screenshots](docs/screenshots/) · [Verification record](PROGRESS.md#final-batch-2-postgresql-verification)
 
 ## Diagnosing a pipeline
 
