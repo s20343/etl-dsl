@@ -74,6 +74,10 @@ final class ApiErrors {
 
         Throwable detail = failure instanceof Backend.ExecutionFailure engine && engine.detail() != null
                 ? engine.detail() : failure;
+        if (failure instanceof Backend.ExecutionFailure) {
+            var ruleFailure = runtimeRuleFailure(detail);
+            if (ruleFailure != null) return ruleFailure;
+        }
         var compilation = cause(detail, CompilationException.class);
         var sql = cause(detail, SQLException.class);
         var state = sql == null ? findState(detail) : sql.getSQLState();
@@ -130,6 +134,16 @@ final class ApiErrors {
         }
         org.slf4j.LoggerFactory.getLogger(ApiErrors.class).error("Unhandled pipeline API failure ({})", failure.getClass().getName());
         return error(500, "INTERNAL_ERROR", "The server could not complete this request.", null, null, null);
+    }
+
+    private Classified runtimeRuleFailure(Throwable detail) {
+        for (var current = detail; current != null; current = current.getCause()) {
+            String reason = message(current);
+            // These are the DSL failure messages from Plan.Lookup and Plan.Validate.
+            if (reason.startsWith("LOOKUP '")) return error(422, "LOOKUP_FAILURE", reason, null, null, null);
+            if (reason.startsWith("VALIDATE '")) return error(422, "DATA_VALIDATION", reason, null, null, null);
+        }
+        return null;
     }
 
     private String findState(Throwable detail) {

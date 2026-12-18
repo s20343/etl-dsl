@@ -24,6 +24,8 @@ import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.boot.builder.SpringApplicationBuilder;
 import org.springframework.boot.web.servlet.context.ServletWebServerApplicationContext;
 import org.springframework.http.ContentDisposition;
@@ -86,6 +88,50 @@ final class WebApiIT {
         assertEquals("examples", body(get("examples/source?path=examples/sample.etl"), 200).path("baseDirectory").asText());
         assertFalse(body(get("workspace/files"), 200).toString().contains(".env"));
         assertEquals("WORKSPACE_ACCESS", category(body(get("examples/source?path=.env"), 403)));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"hop", "spark"})
+    void reportsDslRuntimeFailuresInPreviewAndRun(String backend) throws Exception {
+        var repository = Path.of(System.getProperty("etl.web.repository"));
+        var datasets = Files.createDirectories(root.resolve("datasets"));
+        for (String file : List.of("lookup-orders.csv", "lookup-accounts.csv", "transactions.csv")) {
+            Files.copy(repository.resolve("datasets").resolve(file), datasets.resolve(file),
+                    java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+        }
+        record Scenario(String example, String dataset, String output, String category, String reason) {}
+        var scenarios = List.of(
+                new Scenario("lookup-fail-duplicate.etl", "enriched", "lookup-fail-duplicate.csv", "LOOKUP_FAILURE",
+                        "LOOKUP 'enriched': multiple matching reference rows in 'accounts' for source keys [account_id, region]."),
+                new Scenario("lookup-fail-unmatched.etl", "enriched", "lookup-fail-unmatched.csv", "LOOKUP_FAILURE",
+                        "LOOKUP 'enriched': no match in 'accounts' for source keys [account_id, region]."),
+                new Scenario("validation-failure.etl", "verified", "invalid-transactions.csv", "DATA_VALIDATION",
+                        "VALIDATE 'verified' on dataset 'transactions', rule 'customer_required': "
+                                + "Required field 'customer' is NULL. Enter the customer name."));
+        var outputs = Files.createDirectories(root.resolve("output"));
+        assertAll(scenarios.stream().map(scenario -> (org.junit.jupiter.api.function.Executable) () -> {
+            var source = Files.readString(repository.resolve("examples").resolve(scenario.example()));
+            var input = request(source).put("baseDirectory", "examples").put("backend", backend);
+            var output = outputs.resolve(scenario.output());
+            Files.writeString(output, "previous output\n");
+            assertAll(scenario.example(),
+                    () -> assertRuntimeDiagnostic(post("preview", input.deepCopy().put("dataset", scenario.dataset())),
+                            scenario.category(), scenario.reason()),
+                    () -> {
+                        var run = assertRuntimeDiagnostic(post("execute", input), scenario.category(), scenario.reason());
+                        assertEquals("FAILED", run.path("status").asText());
+                    },
+                    () -> assertEquals("previous output\n", Files.readString(output)));
+        }));
+    }
+
+    private static JsonNode assertRuntimeDiagnostic(HttpResponse<String> response, String category, String reason) throws Exception {
+        var result = body(response, 422);
+        var issue = result.at("/diagnostics/0");
+        assertEquals(category, issue.path("category").asText(), response.body());
+        assertEquals(reason, issue.path("message").asText());
+        assertTrue(issue.path("sqlState").isNull());
+        return result;
     }
 
     @Test void resolvesAndDownloadsWorkspaceInputAndOutputFiles() throws Exception {

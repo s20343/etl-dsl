@@ -1,6 +1,6 @@
 # ETL DSL implementation progress
 
-Updated 12 December 2026.
+Updated 17 December 2026.
 
 ## Milestones
 
@@ -468,6 +468,22 @@ All eight reactor modules succeeded. Fresh Surefire and Failsafe reports confirm
 The results are recorded in `.tooling/adv08-full.log`, `.tooling/adv08-full.exit`, `.tooling/adv08-full-launcher.log`, `.tooling/adv08-full-launcher.err.log`, and `.tooling/adv08-full-postgres.log`.
 
 **ADV-08, ADV-09 and ADV-10 are complete.** With ADV-07, this closes all four planned tasks in Milestone 8.
+
+## BUG-03 Runtime diagnostic propagation
+
+The API now reads the DSL reason from Hop's captured exception chain and from Spark's structured `USER_RAISED_EXCEPTION` payload. Both Preview and Run return HTTP 422 with `LOOKUP_FAILURE` or `DATA_VALIDATION`, using the existing Studio diagnostics display. The response preserves the transformation, key and rule names and the custom validation message. It uses existing credential and workspace-path redaction and omits engine error metadata and stack traces.
+
+The focused Maven build passed in 1 minute 30 seconds. Four REST tests and one credential-handling unit test passed with zero failures, errors or skips. The new regression exercised 12 failing requests across the three examples, both backends and both actions. It checked the exact diagnostics and verified existing destination files survived. The related REST tests covered compiler and request errors, successful exact-value preview and execution on both engines, and a conversion failure. Logs are in `.tooling/bug03-baseline.log` and `.tooling/bug03-focused.log`.
+
+An automated Edge smoke check confirmed that Hop Preview showed the duplicate lookup reason in **Diagnostics** and Spark Run showed the named validation rule and custom message in **Execution**. See `.tooling/bug03-edge-check.log`.
+
+**Status: FIXED and MANUALLY VERIFIED.** On 17 December 2026, all 12 combinations passed in ETL Studio. Each case showed the expected diagnostic in **Diagnostics** after Preview and **Execution** after Run on Apache Hop and Apache Spark.
+
+| Case | Example and preview dataset | Verified message | Hop Preview | Hop Run | Spark Preview | Spark Run |
+| --- | --- | --- | --- | --- | --- | --- |
+| M3-S14 | `examples/lookup-fail-duplicate.etl`, `enriched` | `LOOKUP 'enriched'` reports multiple matching rows in `accounts` for `[account_id, region]`. | PASS | PASS | PASS | PASS |
+| M3-S15 | `examples/lookup-fail-unmatched.etl`, `enriched` | `LOOKUP 'enriched'` reports no match in `accounts` for `[account_id, region]`. | PASS | PASS | PASS | PASS |
+| M4-S21 | `examples/validation-failure.etl`, `verified` | `VALIDATE 'verified'` reports rule `customer_required`, the NULL `customer` field, and “Enter the customer name.” | PASS | PASS | PASS | PASS |
 
 ## Supported operations
 

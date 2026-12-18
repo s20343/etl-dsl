@@ -7,6 +7,7 @@ import com.etldsl.backend.CsvRecords;
 import com.etldsl.backend.DestinationStage;
 import com.etldsl.backend.ExecutionContext;
 import com.etldsl.backend.ExecutionSummary;
+import com.etldsl.backend.FailureDetails;
 import com.etldsl.backend.FileRows;
 import com.etldsl.backend.PgRead;
 import com.etldsl.backend.PgSettings;
@@ -41,6 +42,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.NoSuchElementException;
 import java.util.function.Predicate;
+import org.apache.spark.SparkThrowable;
 import org.apache.spark.TaskContext;
 import org.apache.spark.api.java.JavaSparkContext;
 import org.apache.spark.sql.Column;
@@ -208,6 +210,18 @@ public final class SparkBackend implements Backend {
                     throw failure;
                 }
             }
+        } catch (Exception failure) {
+            for (Throwable current = failure; current != null; current = current.getCause()) {
+                if (current instanceof SparkThrowable raised && "USER_RAISED_EXCEPTION".equals(raised.getCondition())) {
+                    // raise_error puts the DSL text in the parameter, separate from Spark's error class and SQLSTATE.
+                    String reason = raised.getMessageParameters().get("errorMessage");
+                    if (reason != null) {
+                        throw new Backend.ExecutionFailure(FailureDetails.message(failure),
+                                new IllegalArgumentException(reason, failure));
+                    }
+                }
+            }
+            throw failure;
         }
         return List.of();
     }
